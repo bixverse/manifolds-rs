@@ -15,6 +15,17 @@ pub use crate::training::umap_csr::UmapCsrGraph;
 use crate::training::umap_csr::*;
 use crate::training::umap_optimisers::UmapOptimParams;
 use crate::utils::density::{correlation_stats, DENS_EPS};
+use crate::utils::math::hilbert_order;
+
+////////////
+// Consts //
+////////////
+
+/// Node count from which the optimiser relabels nodes along a Hilbert curve.
+/// Below it the whole embedding stays in cache anyway and the reorder buys
+/// little, and small runs keep the input labels, so their results do not
+/// change at a given seed. Not tuned.
+const HILBERT_MIN_N: usize = 100_000;
 
 ///////////
 // Enums //
@@ -1156,6 +1167,12 @@ where
 /// Adam step, edge-schedule advancement) and the embedding is read back once
 /// at the end.
 ///
+/// Without densMAP and from [`HILBERT_MIN_N`] nodes, the nodes are relabelled
+/// along a Hilbert curve over the initial layout before upload and mapped back
+/// on readback. Same result in
+/// distribution, but the negative-sampling stream differs from an unordered
+/// run at the same seed.
+///
 /// ### Params
 ///
 /// * `embd` - Initial embedding `[n][n_dim]`, modified in place with the
@@ -1193,9 +1210,20 @@ where
     let n_dim = embd[0].len();
     let verbosity = parse_verbosity_level(verbose);
 
-    let csr = UmapCsrGraph::from_graph(graph)?;
+    // Relabel nodes along a Hilbert curve over the starting layout, so graph
+    // neighbours sit close in memory and the attraction gathers hit cache.
+    // densMAP state is indexed in the input labels, so it keeps them.
+    let order = (dens.is_none() && n_dim >= 2 && n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
+    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
     let client = device.client();
-    let state = UmapGpuState::<T>::upload(embd, &csr, params, dens, &client)?;
+    let state = match &order {
+        Some(order) => {
+            let embd_ordered: Vec<Vec<T>> = order.iter().map(|&old| embd[old].clone()).collect();
+            UmapGpuState::<T>::upload(&embd_ordered, &csr, params, dens, &client)?
+        }
+        None => UmapGpuState::<T>::upload(embd, &csr, params, dens, &client)?,
+    };
+    drop(csr);
 
     // seed fits in u32; upper bits of a u64 seed are unused.
     let seed_u32 = seed as u32;
@@ -1228,9 +1256,9 @@ where
     }
 
     let final_flat = state.embd.read(&client)?;
-    for (i, point) in embd.iter_mut().enumerate() {
-        let base = i * n_dim;
-        point.copy_from_slice(&final_flat[base..base + n_dim]);
+    for (new, row) in final_flat.chunks_exact(n_dim).take(n).enumerate() {
+        let old = order.as_ref().map_or(new, |o| o[new]);
+        embd[old].copy_from_slice(row);
     }
 
     Ok(())

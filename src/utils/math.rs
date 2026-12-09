@@ -28,6 +28,11 @@ const VNE_SLQ_STEPS: usize = 50;
 /// Seed for the SLQ probes
 const VNE_SLQ_SEED: u64 = 42;
 
+/// Bits per axis of the Hilbert grid used to order points. 2^16 cells per
+/// axis separates neighbouring points well beyond the scale any embedding
+/// optimiser cares about; not tuned.
+const HILBERT_BITS: u32 = 16;
+
 /// Rows handled per parallel chunk in the Lanczos sparse matrix-vector product.
 ///
 /// Sized to keep a chunk's working set in L2 while still balancing across
@@ -43,6 +48,103 @@ pub(crate) const SPMV_ROW_CHUNK: usize = 512;
 /// dominate the arithmetic. Going serial is bit-identical: neither the matvec
 /// nor `normalise` reduces across rows.
 pub(crate) const PARALLEL_VEC_MIN: usize = 4096;
+
+//////////////////////
+// Hilbert ordering //
+//////////////////////
+
+/// Hilbert curve index of a cell on a `side x side` grid.
+///
+/// ### Params
+///
+/// * `side` - Grid side length, a power of two
+/// * `x` - Cell column, `< side`
+/// * `y` - Cell row, `< side`
+///
+/// ### Returns
+///
+/// Position of `(x, y)` along the Hilbert curve, in `[0, side^2)`.
+///
+/// ### References
+///
+/// Hilbert, Mathematische Annalen, 1891
+fn hilbert_index(side: u32, mut x: u32, mut y: u32) -> u64 {
+    let mut d = 0u64;
+    let mut s = side / 2;
+    while s > 0 {
+        let rx = ((x & s) > 0) as u32;
+        let ry = ((y & s) > 0) as u32;
+        d += (s as u64) * (s as u64) * ((3 * rx) ^ ry) as u64;
+        if ry == 0 {
+            if rx == 1 {
+                x = side - 1 - x;
+                y = side - 1 - y;
+            }
+            std::mem::swap(&mut x, &mut y);
+        }
+        s /= 2;
+    }
+    d
+}
+
+/// Order points along a Hilbert curve over their first two coordinates.
+///
+/// Points close in the layout end up close in the order, so relabelling a
+/// graph with it turns most neighbour gathers into near-contiguous reads.
+///
+/// ### Params
+///
+/// * `embd` - Points `[n][n_dim]`, `n_dim >= 2`. Only the first two
+///   coordinates are used.
+///
+/// ### Returns
+///
+/// Permutation `order[new] = old`.
+pub fn hilbert_order<T>(embd: &[Vec<T>]) -> Vec<usize>
+where
+    T: ManifoldsFloat,
+{
+    let side = 1u32 << HILBERT_BITS;
+    let (lo, hi) = embd
+        .par_iter()
+        .fold(
+            || ([T::infinity(); 2], [T::neg_infinity(); 2]),
+            |(mut lo, mut hi), p| {
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                (lo, hi)
+            },
+        )
+        .reduce(
+            || ([T::infinity(); 2], [T::neg_infinity(); 2]),
+            |(a_lo, a_hi), (b_lo, b_hi)| {
+                (
+                    [a_lo[0].min(b_lo[0]), a_lo[1].min(b_lo[1])],
+                    [a_hi[0].max(b_hi[0]), a_hi[1].max(b_hi[1])],
+                )
+            },
+        );
+
+    let max_cell = T::from(side - 1).expect("grid side fits any float");
+    let cell = |v: T, k: usize| {
+        let span = hi[k] - lo[k];
+        if span > T::zero() {
+            ((v - lo[k]) / span * max_cell).to_u32().unwrap_or(0)
+        } else {
+            0
+        }
+    };
+
+    let keys: Vec<u64> = embd
+        .par_iter()
+        .map(|p| hilbert_index(side, cell(p[0], 0), cell(p[1], 1)))
+        .collect();
+    let mut order: Vec<usize> = (0..embd.len()).collect();
+    order.par_sort_unstable_by_key(|&i| keys[i]);
+    order
+}
 
 ////////////////////
 // Randomised SVD //
