@@ -433,12 +433,20 @@ struct IbGrid<T: ManifoldsFloatGpu> {
     k_re: GpuTensor<T>,
     /// Kernel spectra, imaginary
     k_im: GpuTensor<T>,
+    /// Spatial kernels for a refill, real `[2 * n_fft^2]`; clobbered
+    spatial_re: GpuTensor<T>,
+    /// Spatial kernels for a refill, imaginary
+    spatial_im: GpuTensor<T>,
+    /// Batched FFT plan for the two kernels
+    plan_2: Fft2dPlan,
     /// One cube per `wg` grid elements
     cubes_grid: CubeCount,
+    /// One cube per `wg` elements of the two kernels
+    cubes_kernel: CubeCount,
 }
 
 impl<T: ManifoldsFloatGpu> IbGrid<T> {
-    /// Allocate the grid and compute the kernel spectra on the device.
+    /// Allocate the grid for a box count and compute the kernel spectra.
     ///
     /// ### Params
     ///
@@ -462,12 +470,13 @@ impl<T: ManifoldsFloatGpu> IbGrid<T> {
         let nn = nf * nf;
         let (cubes_grid, _) = plan_cubes("ibumap_charge_grid", nn, wg, limits)?;
         let (cubes_kernel, _) = plan_cubes("ibumap_kernel_fill", 2 * nn, wg, limits)?;
-        let grid = Self {
+        let mut grid = Self {
             n_boxes,
             level,
             width,
             n_fft: nf,
             plan_1: Fft2dPlan::new(nf, 1, limits)?,
+            plan_2: Fft2dPlan::new(nf, 2, limits)?,
             box_count: GpuTensor::from_slice(
                 &vec![0u32; n_boxes * n_boxes],
                 vec![n_boxes * n_boxes],
@@ -479,21 +488,45 @@ impl<T: ManifoldsFloatGpu> IbGrid<T> {
             tmp_im: GpuTensor::empty(vec![nn], client)?,
             k_re: GpuTensor::empty(vec![2 * nn], client)?,
             k_im: GpuTensor::empty(vec![2 * nn], client)?,
+            spatial_re: GpuTensor::empty(vec![2 * nn], client)?,
+            spatial_im: GpuTensor::empty(vec![2 * nn], client)?,
             cubes_grid,
+            cubes_kernel,
         };
+        grid.refill(width, level, params, wg, client);
+        Ok(grid)
+    }
 
+    /// Recompute the kernel spectra for a new box width, keeping the buffers.
+    ///
+    /// ### Params
+    ///
+    /// * `width`, `level` - From [`ibfft_grid_size`], same box count
+    /// * `params` - Supplies `a`, `b` and `gamma`
+    /// * `wg` - Workgroup width
+    /// * `client` - CubeCL compute client
+    fn refill(
+        &mut self,
+        width: f64,
+        level: i64,
+        params: &UmapOptimParams<T>,
+        wg: u32,
+        client: &Client,
+    ) {
+        self.width = width;
+        self.level = level;
+        let nf = self.n_fft;
+        let nn = nf * nf;
         let f = |v: f64| T::from_f64(v).unwrap();
-        let spatial_re = GpuTensor::<T>::empty(vec![2 * nn], client)?;
-        let spatial_im = GpuTensor::<T>::empty(vec![2 * nn], client)?;
         let b = params.b.to_f64().unwrap();
         unsafe {
             ibumap_kernel_fill::launch_unchecked::<T>(
                 client,
-                cubes_kernel,
+                self.cubes_kernel.clone(),
                 CubeDim::new_1d(wg),
-                spatial_re.into_tensor_arg(),
-                spatial_im.into_tensor_arg(),
-                n_boxes as u32,
+                self.spatial_re.into_tensor_arg(),
+                self.spatial_im.into_tensor_arg(),
+                self.n_boxes as u32,
                 f(width),
                 f(1.0 / nn as f64),
                 params.a,
@@ -505,15 +538,8 @@ impl<T: ManifoldsFloatGpu> IbGrid<T> {
                 wg,
             );
         }
-        Fft2dPlan::new(nf, 2, limits)?.forward_transposed(
-            client,
-            &spatial_re,
-            &spatial_im,
-            &grid.k_re,
-            &grid.k_im,
-            nf,
-        );
-        Ok(grid)
+        self.plan_2
+            .forward_transposed(client, &self.spatial_re, &self.spatial_im, &self.k_re, &self.k_im, nf);
     }
 
     /// Enqueue the field for the positions in `pos`, leaving `F_x` in
@@ -735,11 +761,15 @@ where
             });
         }
         let size = ibfft_grid_size(n, hi - lo, IBFFT_MAX_BOXES_GPU);
-        if grid
-            .as_ref()
-            .is_none_or(|g| g.n_boxes != size.0 || g.level != size.2)
-        {
-            grid = Some(IbGrid::new(size, params, wg, &limits, &client)?);
+        // the quantised width moves most epochs: refill the spectra in place
+        // and reallocate only when the box count changes
+        match grid.as_mut() {
+            Some(g) if g.n_boxes == size.0 => {
+                if g.level != size.2 {
+                    g.refill(size.1, size.2, params, wg, &client);
+                }
+            }
+            _ => grid = Some(IbGrid::new(size, params, wg, &limits, &client)?),
         }
         let g = grid.as_ref().expect("grid built above");
         g.enqueue_field(&client, &st, lo);

@@ -13,6 +13,7 @@ use crate::prelude::*;
 use crate::training::ibumap_optimiser::*;
 use crate::training::umap_csr::{UmapCsrGraph, GRAD_CLIP_VAL, GRAD_REP_EPS};
 use crate::training::umap_optimisers::UmapOptimParams;
+use crate::utils::math::hilbert_order;
 
 ////////////
 // Consts //
@@ -27,6 +28,10 @@ const N_EPOCH_PARAMS: usize = 10;
 
 /// Epochs between progress lines at normal verbosity.
 const PRINT_EVERY: usize = 50;
+
+/// Node count from which the nodes are relabelled along a Hilbert curve, so
+/// graph neighbours sit close in memory. Same threshold as the cubecl path.
+const HILBERT_MIN_N: usize = 100_000;
 
 ////////////////////
 // Kernel sources //
@@ -148,6 +153,32 @@ const UPDATE_SOURCE: &str = r#"
     }
 "#;
 
+/// Spatial kernels `[K dx, K dy]`, element `(r, c)` holding the kernel at
+/// offset `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero elsewhere.
+///
+/// `ku = [m, nf]`, `kf = [h, a, b, 2 gamma b, eps, cap]`.
+const KERNEL_SOURCE: &str = r#"
+    uint idx = thread_position_in_grid.x;
+    uint m = ku[0];
+    uint nf = ku[1];
+    uint nn = nf * nf;
+    if (idx >= 2 * nn) return;
+    uint t = idx / nn;
+    uint r = (idx % nn) / nf;
+    uint c = idx % nf;
+    float v = 0.0f;
+    if (r >= 1 && r < 2 * m && c >= 1 && c < 2 * m) {
+        float dx = ((float)c - (float)m) * kf[0];
+        float dy = ((float)r - (float)m) * kf[0];
+        float d2 = dx * dx + dy * dy;
+        if (d2 > 0.0f) {
+            float k = min(kf[3] / ((kf[4] + d2) * (kf[1] * pow(d2, kf[2]) + 1.0f)), kf[5]);
+            v = t == 0 ? k * dx : k * dy;
+        }
+    }
+    kern[idx] = v;
+"#;
+
 /// Edge schedule advance, one thread per edge.
 ///
 /// `gu = [n, nb, nf, n_groups, n_edges]`, `fp` see [`UPDATE_SOURCE`].
@@ -206,14 +237,15 @@ struct Grid {
 }
 
 impl Grid {
-    /// Build the spatial kernels on the host and transform them on the
-    /// device. Element `(r, c)` holds the kernel at offset
-    /// `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero elsewhere.
+    /// Build the spatial kernels with [`KERNEL_SOURCE`] and transform them,
+    /// all on the device: the quantised width moves most epochs, so the
+    /// spectra are rebuilt often.
     ///
     /// ### Params
     ///
     /// * `n_boxes`, `width`, `level` - From [`ibfft_grid_size`]
     /// * `a`, `b`, `gamma` - Kernel parameters
+    /// * `k` - Kernel set
     /// * `s` - Stream to run on
     ///
     /// ### Returns
@@ -224,28 +256,30 @@ impl Grid {
         a: f64,
         b: f64,
         gamma: f64,
+        k: &Kernels,
         s: &Stream,
     ) -> Result<Self, ManifoldsError> {
         let nf = (2 * n_boxes).next_power_of_two();
-        let nn = nf * nf;
-        let m = n_boxes;
-        let mut k = vec![0.0f32; 2 * nn];
-        for r in 1..2 * m {
-            for c in 1..2 * m {
-                let dx = (c as f64 - m as f64) * width;
-                let dy = (r as f64 - m as f64) * width;
-                let d2 = dx * dx + dy * dy;
-                if d2 > 0.0 {
-                    let kv = (2.0 * gamma * b / ((GRAD_REP_EPS + d2) * (a * d2.powf(b) + 1.0)))
-                        .min(IBFFT_KERNEL_CLIP);
-                    k[r * nf + c] = (kv * dx) as f32;
-                    k[nn + r * nf + c] = (kv * dy) as f32;
-                }
-            }
-        }
         let nfi = nf as i32;
-        let kspec = Array::from_f32(&k, &[2, nfi, nfi]).rfft2([nfi, nfi], s)?;
-        eval_all(&[&kspec], false)?;
+        let ku = Array::from_u32(&[n_boxes as u32, nf as u32], &[2]);
+        let kf = Array::from_f32(
+            &[
+                width as f32,
+                a as f32,
+                b as f32,
+                (2.0 * gamma * b) as f32,
+                GRAD_REP_EPS as f32,
+                IBFFT_KERNEL_CLIP as f32,
+            ],
+            &[6],
+        );
+        let (g, tg) = launch_1d(2 * nf * nf);
+        let kspec = k
+            .kernel
+            .apply(&[&ku, &kf], &[spec(&[2, nfi, nfi], MLX_FLOAT32)], g, tg, &[], s)?
+            .pop()
+            .expect("kernel fill has one output")
+            .rfft2([nfi, nfi], s)?;
         Ok(Self {
             n_boxes,
             level,
@@ -266,6 +300,8 @@ struct Kernels {
     update: MetalKernel,
     /// [`SCHEDULE_SOURCE`]
     schedule: MetalKernel,
+    /// [`KERNEL_SOURCE`]
+    kernel: MetalKernel,
 }
 
 impl Kernels {
@@ -313,6 +349,13 @@ impl Kernels {
                 &["cursor_out"],
                 "",
                 SCHEDULE_SOURCE,
+            ),
+            kernel: MetalKernel::new(
+                "manifolds_ibumap_kernel",
+                &["ku", "kf"],
+                &["kern"],
+                "",
+                KERNEL_SOURCE,
             ),
         }
     }
@@ -368,7 +411,8 @@ where
     let verbosity = parse_verbosity_level(verbose);
     let f = |x: T| x.to_f32().unwrap();
 
-    let csr = UmapCsrGraph::from_graph(graph)?;
+    let order = (n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
+    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
     let degrees: Vec<T> = (0..n)
         .map(|i| {
             let (s, e) = (csr.node_edge_offsets[i] as usize, csr.node_edge_offsets[i + 1] as usize);
@@ -382,7 +426,12 @@ where
     let damp: Vec<f32> = damp.into_iter().map(f).collect();
     let eps: Vec<f32> = csr.epochs_per_sample.iter().map(|&x| f(x)).collect();
 
-    let pos: Vec<f32> = embd.iter().flat_map(|p| [f(p[0]), f(p[1])]).collect();
+    let pos: Vec<f32> = (0..n)
+        .flat_map(|k| {
+            let p = &embd[order.as_ref().map_or(k, |o| o[k])];
+            [f(p[0]), f(p[1])]
+        })
+        .collect();
     let (mut lo, mut hi) = pos.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| {
         (l.min(v as f64), h.max(v as f64))
     });
@@ -424,7 +473,7 @@ where
             .as_ref()
             .is_none_or(|g| g.n_boxes != size.0 || g.level != size.2)
         {
-            grid = Some(Grid::new(size, a, b, gamma, &s)?);
+            grid = Some(Grid::new(size, a, b, gamma, &k, &s)?);
         }
         let g = grid.as_ref().expect("grid built above");
         let (nb, nf) = (g.n_boxes, g.n_fft);
@@ -482,6 +531,9 @@ where
             .rfft2([nfi, nfi], &s)?
             .multiply(&g.kspec, &s)?
             .irfft2([nfi, nfi], &s)?;
+        // submit the field as its own command buffer; batched with the update
+        // the epoch runs markedly slower, a split after the count does not help
+        eval_all(&[&conv], true)?;
         let mut out = k
             .update
             .apply(
@@ -540,9 +592,10 @@ where
 
     eval_all(&[&pos], false)?;
     let out = pos.as_f32()?;
-    for (i, p) in embd.iter_mut().enumerate() {
-        p[0] = T::from(out[2 * i]).unwrap();
-        p[1] = T::from(out[2 * i + 1]).unwrap();
+    for k in 0..n {
+        let p = &mut embd[order.as_ref().map_or(k, |o| o[k])];
+        p[0] = T::from(out[2 * k]).unwrap();
+        p[1] = T::from(out[2 * k + 1]).unwrap();
     }
     drop(pos);
     drop(grid);
