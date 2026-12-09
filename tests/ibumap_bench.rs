@@ -1,0 +1,226 @@
+#![cfg(all(
+    feature = "gpu",
+    feature = "fft_tsne",
+    feature = "large_scale_diagnostics"
+))]
+
+//! Timing and quality harness for the ibUMAP optimisers against `adam_gpu`,
+//! driven by environment variables so one binary covers every run.
+//!
+//! ```sh
+//! # full pipeline on a row sample of an (n x d) f32 .npy
+//! IB_DATA=~/Desktop/test_data/pca_wgpu_fix.npy IB_N=1000000 IB_OPT=ibumap_gpu \
+//!   IB_SEED=42 IB_OUT=/tmp/embd.npy IB_KNN_CACHE=/tmp/knn \
+//!   cargo test --release --features gpu,fft_tsne,mlx,large_scale_diagnostics \
+//!   --test ibumap_bench ibumap_pipeline -- --nocapture --ignored
+//!
+//! # repulsive field of a fixed (n x 2) embedding, both forms
+//! IB_FIELD_IN=y.npy IB_FIELD_OUT=f IB_A=.. IB_B=.. cargo test ... ibumap_field_dump
+//! ```
+//!
+//! The kNN graph is computed once per `(n, k)` with `IB_ANN` (default
+//! `ivf_mlx`) and cached under `IB_KNN_CACHE`, so its time is reported once and
+//! every optimiser run starts from the same graph.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::time::Instant;
+
+use cubecl::wgpu::WgpuDevice;
+use faer::Mat;
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+
+use manifolds_rs::prelude::*;
+use manifolds_rs::training::ibumap_optimiser::{ibfft_field, IbumapField, IBFFT_MAX_BOXES_CPU};
+use manifolds_rs::*;
+
+/// Neighbours per point, the UMAP default.
+const K: usize = 15;
+
+/////////
+// npy //
+/////////
+
+/// Read a C-order little-endian f32 `.npy` with two dimensions.
+fn read_npy_f32(path: &str) -> (Vec<f32>, usize, usize) {
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .unwrap_or_else(|e| panic!("open {path}: {e}"))
+        .read_to_end(&mut buf)
+        .unwrap();
+    assert_eq!(&buf[..6], b"\x93NUMPY", "not an npy file");
+    let (hlen, hstart) = if buf[6] == 1 {
+        (u16::from_le_bytes([buf[8], buf[9]]) as usize, 10)
+    } else {
+        (u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize, 12)
+    };
+    let header = std::str::from_utf8(&buf[hstart..hstart + hlen]).unwrap();
+    assert!(header.contains("'<f4'"), "need float32: {header}");
+    assert!(header.contains("'fortran_order': False"), "need C order");
+    let shape = header.split("'shape': (").nth(1).unwrap();
+    let shape = &shape[..shape.find(')').unwrap()];
+    let dims: Vec<usize> = shape
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    assert_eq!(dims.len(), 2);
+    let data: Vec<f32> = buf[hstart + hlen..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(data.len(), dims[0] * dims[1]);
+    (data, dims[0], dims[1])
+}
+
+/// Write a C-order f32 `.npy` of shape `(rows, cols)`.
+fn write_npy_f32(path: &str, data: &[f32], rows: usize, cols: usize) {
+    let mut header =
+        format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({rows}, {cols}), }}");
+    while (10 + header.len() + 1) % 64 != 0 {
+        header.push(' ');
+    }
+    header.push('\n');
+    let mut f = fs::File::create(path).unwrap();
+    f.write_all(b"\x93NUMPY\x01\x00").unwrap();
+    f.write_all(&(header.len() as u16).to_le_bytes()).unwrap();
+    f.write_all(header.as_bytes()).unwrap();
+    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    f.write_all(&bytes).unwrap();
+}
+
+/// Environment variable or a default.
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+/////////
+// kNN //
+/////////
+
+/// kNN of `data`, from the cache or computed and cached.
+fn knn_cached(data: &Mat<f32>, tag: &str) -> (Vec<Vec<usize>>, Vec<Vec<f32>>) {
+    let n = data.nrows();
+    let dir = env_or("IB_KNN_CACHE", "/tmp/ibumap_knn");
+    fs::create_dir_all(&dir).unwrap();
+    let path = format!("{dir}/{tag}_{n}_{K}.bin");
+    if let Ok(bytes) = fs::read(&path) {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let (idx, dst) = words.split_at(n * K);
+        println!("kNN: cached ({path})");
+        return (
+            idx.chunks(K)
+                .map(|r| r.iter().map(|&v| v as usize).collect())
+                .collect(),
+            dst.chunks(K)
+                .map(|r| r.iter().map(|&v| f32::from_bits(v)).collect())
+                .collect(),
+        );
+    }
+    let ann = env_or("IB_ANN", "ivf_mlx");
+    let start = Instant::now();
+    let (idx, dst) = run_ann_search::<f32>(
+        data.as_ref(),
+        K,
+        ann.clone(),
+        &NearestNeighbourParams::default(),
+        42,
+        1,
+    )
+    .unwrap();
+    println!("kNN: {ann} in {:.2?}", start.elapsed());
+    let mut words: Vec<u32> = Vec::with_capacity(2 * n * K);
+    words.extend(idx.iter().flatten().map(|&v| v as u32));
+    words.extend(dst.iter().flatten().map(|v| v.to_bits()));
+    let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fs::write(&path, bytes).unwrap();
+    (idx, dst)
+}
+
+///////////
+// Tests //
+///////////
+
+/// End-to-end UMAP on a row sample with one optimiser; prints the stage
+/// times and writes the embedding.
+#[test]
+#[ignore]
+fn ibumap_pipeline() {
+    let path = env_or("IB_DATA", "");
+    let (raw, rows, cols) = read_npy_f32(&shellexpand(&path));
+    let n: usize = env_or("IB_N", &rows.to_string()).parse().unwrap();
+    let seed: usize = env_or("IB_SEED", "42").parse().unwrap();
+    let opt = env_or("IB_OPT", "adam_gpu");
+    let epochs: usize = env_or("IB_EPOCHS", "500").parse().unwrap();
+
+    // fixed row sample, independent of the optimiser seed
+    let mut rows_idx: Vec<usize> = (0..rows).collect();
+    if n < rows {
+        rows_idx.shuffle(&mut StdRng::seed_from_u64(0));
+        rows_idx.truncate(n);
+        rows_idx.sort_unstable();
+    }
+    let data = Mat::<f32>::from_fn(n, cols, |i, j| raw[rows_idx[i] * cols + j]);
+    drop(raw);
+
+    let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
+
+    let params = UmapParamsGpu::<f32> {
+        optimiser: opt.clone(),
+        optim_params: UmapOptimParams {
+            n_epochs: epochs,
+            ..UmapOptimParams::default_2d()
+        },
+        ..UmapParamsGpu::default()
+    };
+    let start = Instant::now();
+    let embd = umap_gpu(
+        data.as_ref(),
+        Some(knn),
+        &params,
+        WgpuDevice::default().into(),
+        seed,
+        1,
+    )
+    .unwrap();
+    println!("{opt}: total {:.2?} (n = {n}, seed {seed})", start.elapsed());
+
+    let out = env_or("IB_OUT", "/tmp/ibumap_embd.npy");
+    let flat: Vec<f32> = (0..n).flat_map(|i| [embd[0][i], embd[1][i]]).collect();
+    write_npy_f32(&out, &flat, n, 2);
+    // row sample, so the caller can line the embedding up with the data
+    let idx: Vec<f32> = rows_idx.iter().map(|&i| i as f32).collect();
+    write_npy_f32(&format!("{out}.rows.npy"), &idx, n, 1);
+}
+
+/// Repulsive field of a fixed embedding, both forms, for the check against
+/// the ibUMAP Python code.
+#[test]
+#[ignore]
+fn ibumap_field_dump() {
+    let (y, n, d) = read_npy_f32(&env_or("IB_FIELD_IN", ""));
+    assert_eq!(d, 2);
+    let a: f32 = env_or("IB_A", "1.0").parse().unwrap();
+    let b: f32 = env_or("IB_B", "1.0").parse().unwrap();
+    let xs: Vec<f32> = y.chunks(2).map(|p| p[0]).collect();
+    let ys: Vec<f32> = y.chunks(2).map(|p| p[1]).collect();
+    let out = env_or("IB_FIELD_OUT", "/tmp/ibumap_field");
+    for (field, tag) in [
+        (IbumapField::Moments, "moments"),
+        (IbumapField::Displacement, "displacement"),
+    ] {
+        let f = ibfft_field(&xs, &ys, field, a, b, 1.0, IBFFT_MAX_BOXES_CPU);
+        write_npy_f32(&format!("{out}_{tag}.npy"), &f, n, 2);
+    }
+}
+
+/// Expand a leading `~` to the home directory.
+fn shellexpand(p: &str) -> String {
+    match p.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap()),
+        None => p.to_string(),
+    }
+}

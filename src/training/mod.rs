@@ -1,8 +1,10 @@
 //! The optimisers behind PHATE (MDS), t-SNE, UMAP (including the umap-learn 0.6
 //! Adam), PaCMAP, LocalMAP, ForceAtlas2 and NCVis, with the GPU variants of the UMAP
-//! (uwot-style and 0.6 Adam) and t-SNE ones.
+//! (uwot-style and 0.6 Adam) and t-SNE ones, and ibUMAP's FFT field optimiser.
 
 pub mod fa2_optimiser;
+#[cfg(feature = "fft_tsne")]
+pub mod ibumap_optimiser;
 pub mod mds_optimiser;
 pub mod ncvis_optimiser;
 pub mod pacmap_optimiser;

@@ -569,6 +569,8 @@ where
                 UmapOptimiser::AdamMlx => "Adam (MLX)",
                 #[cfg(mlx_available)]
                 UmapOptimiser::AdamV06Mlx => "Adam (umap-learn 0.6, MLX)",
+                #[cfg(feature = "fft_tsne")]
+                UmapOptimiser::Ibumap(_) => "ibUMAP (FFT field repulsion)",
             },
             umap_params.optim_params.n_epochs,
             n_edges.separate_with_underscores()
@@ -657,6 +659,22 @@ where
                 &umap_params.optim_params,
                 dens_state.as_ref(),
                 seed as u64,
+                verbose,
+            )?;
+        }
+        #[cfg(feature = "fft_tsne")]
+        UmapOptimiser::Ibumap(field) => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "densMAP",
+                    context: "the ibUMAP optimisers",
+                });
+            }
+            crate::training::ibumap_optimiser::optimise_embedding_ibumap(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
+                field,
                 verbose,
             )?;
         }
@@ -5772,6 +5790,8 @@ where
                 UmapOptimiserGpu::AdamMlx => "Adam (MLX)",
                 #[cfg(mlx_available)]
                 UmapOptimiserGpu::AdamV06Mlx => "Adam (umap-learn 0.6, MLX)",
+                #[cfg(feature = "fft_tsne")]
+                UmapOptimiserGpu::Ibumap(_) => "ibUMAP (FFT field repulsion, CPU)",
             },
             umap_params.optim_params.n_epochs,
             n_edges.separate_with_underscores()
@@ -5825,6 +5845,22 @@ where
                 &umap_params.optim_params,
                 dens_state.as_ref(),
                 seed as u64,
+                verbose,
+            )?;
+        }
+        #[cfg(feature = "fft_tsne")]
+        UmapOptimiserGpu::Ibumap(field) => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "densMAP",
+                    context: "the ibUMAP optimisers",
+                });
+            }
+            crate::training::ibumap_optimiser::optimise_embedding_ibumap(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
+                field,
                 verbose,
             )?;
         }

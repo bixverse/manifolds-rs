@@ -55,6 +55,9 @@ pub enum UmapOptimiserGpu {
     /// umap-learn 0.6 Adam on MLX (Apple Silicon); the kNN graph stays on wgpu
     #[cfg(mlx_available)]
     AdamV06Mlx,
+    /// ibUMAP's FFT field repulsion on the CPU (`fft_tsne` feature)
+    #[cfg(feature = "fft_tsne")]
+    Ibumap(crate::training::ibumap_optimiser::IbumapField),
 }
 
 /// Parse the UMAP Optimiser to use
@@ -64,7 +67,8 @@ pub enum UmapOptimiserGpu {
 /// * `s` - String defining the optimiser. Choice of `"adam"`, `"adam_parallel"`,
 ///   `"sgd"`, `"sgd_parallel"`, `"adam_v06"` (umap-learn 0.6 Adam, CPU),
 ///   `"adam_v06_gpu"` (the same on the GPU) or `"adam_gpu"` (default), plus
-///   `"adam_mlx"` and `"adam_v06_mlx"` when the MLX backend is compiled in.
+///   `"adam_mlx"` and `"adam_v06_mlx"` when the MLX backend is compiled in, and
+///   the CPU `"ibumap"` and `"ibumap_moments"` with the `fft_tsne` feature.
 ///
 /// ### Returns
 ///
@@ -82,6 +86,14 @@ pub fn parse_umap_optimiser_gpu(s: &str) -> Option<UmapOptimiserGpu> {
         "adam_mlx" => Some(UmapOptimiserGpu::AdamMlx),
         #[cfg(mlx_available)]
         "adam_v06_mlx" => Some(UmapOptimiserGpu::AdamV06Mlx),
+        #[cfg(feature = "fft_tsne")]
+        "ibumap" => Some(UmapOptimiserGpu::Ibumap(
+            crate::training::ibumap_optimiser::IbumapField::Displacement,
+        )),
+        #[cfg(feature = "fft_tsne")]
+        "ibumap_moments" => Some(UmapOptimiserGpu::Ibumap(
+            crate::training::ibumap_optimiser::IbumapField::Moments,
+        )),
         _ => None,
     }
 }

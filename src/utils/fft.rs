@@ -1000,64 +1000,84 @@ impl<T: FftFloat> FftKernels3k<T> {
     ///
     /// The three spectra.
     pub fn new(grid: &FftGrid<T>) -> Self {
-        let xc = &grid.global_x_coords;
-        let yc = &grid.global_y_coords;
-        let m = xc.len() as isize;
-        let n_fft = grid.n_fft;
-        let norm = T::one() / T::from_usize(n_fft * n_fft).unwrap();
-
-        // signed node offsets for d in -(m - 1)..m, index d + m - 1
-        let offsets = |c: &[T]| -> Vec<T> {
-            (-(m - 1)..m)
-                .map(|d| {
-                    let v = c[d.unsigned_abs()] - c[0];
-                    if d < 0 {
-                        -v
-                    } else {
-                        v
-                    }
-                })
-                .collect()
-        };
-        let (ox, oy) = (offsets(xc), offsets(yc));
-
-        // spatial kernels, filled in parallel over rows. Row index carries
-        // the y offset, column the x offset.
-        // spatial kernels, filled in parallel over rows. Row index carries
-        // the y offset, column the x offset. Rows past the 2m - 1 offsets are
-        // padding up to `n_fft`.
-        let reals: Vec<Vec<T>> = (0..3)
-            .map(|t| {
-                let mut real = vec![T::zero(); n_fft * n_fft];
-                real.par_chunks_mut(n_fft).enumerate().for_each(|(r, row)| {
-                    if r == 0 || r > oy.len() {
-                        return;
-                    }
-                    let q_y = oy[r - 1];
-                    for (col, &q_x) in ox.iter().enumerate() {
-                        let q = T::one() / (T::one() + q_x * q_x + q_y * q_y);
-                        row[col + 1] = match t {
-                            0 => q,
-                            1 => q * q * q_x,
-                            _ => q * q * q_y,
-                        };
-                    }
-                });
-                real
-            })
-            .collect();
-
-        // [k][u] with the normalisation folded in
-        let plans = FftPlans::new(n_fft);
-        let spectra: Vec<Vec<Complex<T>>> = reals
-            .iter()
-            .map(|real| r2c_2d_transposed(real, n_fft, &plans, norm))
-            .collect();
-
         Self {
-            spectra: spectra.try_into().expect("three spectra"),
+            spectra: kernel_spectra(grid, |q_x, q_y| {
+                let q = T::one() / (T::one() + q_x * q_x + q_y * q_y);
+                [q, q * q * q_x, q * q * q_y]
+            }),
         }
     }
+}
+
+/// Spectra of `K` translation-invariant kernels on a grid's node offsets.
+///
+/// Each kernel is sampled at every signed node offset `(dx, dy)`, target
+/// minus source, and transformed into the layout the convolutions in this
+/// module expect. Works for the 4-term path (`grid.fft_kernel`) as well as
+/// the three-kernel one.
+///
+/// ### Params
+///
+/// * `grid` - FFT grid supplying node coordinates and `n_fft`
+/// * `f` - Kernel values at offset `(dx, dy)`, one per kernel
+///
+/// ### Returns
+///
+/// One spectrum per kernel, column-major `[k][u]`, pre-scaled by
+/// `1 / n_fft^2`.
+pub fn kernel_spectra<T: FftFloat, const K: usize>(
+    grid: &FftGrid<T>,
+    f: impl Fn(T, T) -> [T; K] + Sync,
+) -> [Vec<Complex<T>>; K] {
+    let xc = &grid.global_x_coords;
+    let yc = &grid.global_y_coords;
+    let m = xc.len() as isize;
+    let n_fft = grid.n_fft;
+    let norm = T::one() / T::from_usize(n_fft * n_fft).unwrap();
+
+    // signed node offsets for d in -(m - 1)..m, index d + m - 1
+    let offsets = |c: &[T]| -> Vec<T> {
+        (-(m - 1)..m)
+            .map(|d| {
+                let v = c[d.unsigned_abs()] - c[0];
+                if d < 0 {
+                    -v
+                } else {
+                    v
+                }
+            })
+            .collect()
+    };
+    let (ox, oy) = (offsets(xc), offsets(yc));
+
+    // spatial kernels, kernel-minor, filled in parallel over rows. Row index
+    // carries the y offset, column the x offset. Row and column 0 and rows
+    // past the 2m - 1 offsets are padding up to `n_fft`.
+    let mut reals = vec![T::zero(); K * n_fft * n_fft];
+    reals
+        .par_chunks_mut(K * n_fft)
+        .enumerate()
+        .for_each(|(r, row)| {
+            if r == 0 || r > oy.len() {
+                return;
+            }
+            let q_y = oy[r - 1];
+            for (col, &q_x) in ox.iter().enumerate() {
+                for (t, v) in f(q_x, q_y).into_iter().enumerate() {
+                    row[t * n_fft + col + 1] = v;
+                }
+            }
+        });
+
+    // [k][u] with the normalisation folded in
+    let plans = FftPlans::new(n_fft);
+    std::array::from_fn(|t| {
+        let real: Vec<T> = reals
+            .chunks(K * n_fft)
+            .flat_map(|row| row[t * n_fft..(t + 1) * n_fft].iter().copied())
+            .collect();
+        r2c_2d_transposed(&real, n_fft, &plans, norm)
+    })
 }
 
 /// Reusable buffers for [`n_body_fft_2d_3k`].
