@@ -25,7 +25,7 @@ use crate::utils::math::hilbert_order;
 /// Below it the whole embedding stays in cache anyway and the reorder buys
 /// little, and small runs keep the input labels, so their results do not
 /// change at a given seed. Not tuned.
-const HILBERT_MIN_N: usize = 100_000;
+pub(crate) const HILBERT_MIN_N: usize = 100_000;
 
 ///////////
 // Enums //
@@ -58,6 +58,11 @@ pub enum UmapOptimiserGpu {
     /// ibUMAP's FFT field repulsion on the CPU (`fft_tsne` feature)
     #[cfg(feature = "fft_tsne")]
     Ibumap(crate::training::ibumap_optimiser::IbumapField),
+    /// ibUMAP's FFT field repulsion on the GPU
+    IbumapGpu,
+    /// ibUMAP's FFT field repulsion on MLX (Apple Silicon)
+    #[cfg(mlx_available)]
+    IbumapMlx,
 }
 
 /// Parse the UMAP Optimiser to use
@@ -68,7 +73,8 @@ pub enum UmapOptimiserGpu {
 ///   `"sgd"`, `"sgd_parallel"`, `"adam_v06"` (umap-learn 0.6 Adam, CPU),
 ///   `"adam_v06_gpu"` (the same on the GPU) or `"adam_gpu"` (default), plus
 ///   `"adam_mlx"` and `"adam_v06_mlx"` when the MLX backend is compiled in, and
-///   the CPU `"ibumap"` and `"ibumap_moments"` with the `fft_tsne` feature.
+///   the CPU `"ibumap"` and `"ibumap_moments"` with the `fft_tsne` feature,
+///   `"ibumap_gpu"`, and `"ibumap_mlx"` with MLX.
 ///
 /// ### Returns
 ///
@@ -94,6 +100,9 @@ pub fn parse_umap_optimiser_gpu(s: &str) -> Option<UmapOptimiserGpu> {
         "ibumap_moments" => Some(UmapOptimiserGpu::Ibumap(
             crate::training::ibumap_optimiser::IbumapField::Moments,
         )),
+        "ibumap_gpu" => Some(UmapOptimiserGpu::IbumapGpu),
+        #[cfg(mlx_available)]
+        "ibumap_mlx" => Some(UmapOptimiserGpu::IbumapMlx),
         _ => None,
     }
 }

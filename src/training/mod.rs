@@ -3,8 +3,10 @@
 //! (uwot-style and 0.6 Adam) and t-SNE ones, and ibUMAP's FFT field optimiser.
 
 pub mod fa2_optimiser;
-#[cfg(feature = "fft_tsne")]
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
 pub mod ibumap_optimiser;
+#[cfg(feature = "gpu")]
+pub mod ibumap_optimiser_gpu;
 pub mod mds_optimiser;
 pub mod ncvis_optimiser;
 pub mod pacmap_optimiser;

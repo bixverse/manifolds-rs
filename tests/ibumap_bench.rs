@@ -167,29 +167,94 @@ fn ibumap_pipeline() {
     drop(raw);
 
     let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
-
-    let params = UmapParamsGpu::<f32> {
-        optimiser: opt.clone(),
-        optim_params: UmapOptimParams {
-            n_epochs: epochs,
-            ..UmapOptimParams::default_2d()
-        },
-        ..UmapParamsGpu::default()
+    let optim = UmapOptimParams::<f32> {
+        n_epochs: epochs,
+        ..UmapOptimParams::default_2d()
     };
+    let defaults = UmapParamsGpu::<f32>::default();
+    let device = WgpuDevice::default();
     let start = Instant::now();
-    let embd = umap_gpu(
+
+    let t = Instant::now();
+    let (graph, _, _) = construct_umap_graph_gpu(
         data.as_ref(),
         Some(knn),
-        &params,
-        WgpuDevice::default().into(),
+        K,
+        defaults.ann_type.clone(),
+        &defaults.graph_params,
+        &defaults.nn_params,
+        epochs,
+        device.clone().into(),
         seed,
-        1,
+        0,
     )
     .unwrap();
-    println!("{opt}: total {:.2?} (n = {n}, seed {seed})", start.elapsed());
+    println!("graph: {:.2?}", t.elapsed());
+
+    // the same start for every optimiser: a saved init if given, else spectral
+    let t = Instant::now();
+    let mut embd: Vec<Vec<f32>> = match std::env::var("IB_INIT") {
+        Ok(p) => {
+            let (v, rows, _) = read_npy_f32(&p);
+            assert_eq!(rows, n);
+            v.chunks(2).map(|c| c.to_vec()).collect()
+        }
+        Err(_) => {
+            let init = parse_initialisation::<f32>("spectral", false, None).unwrap();
+            initialise_embedding(&init, 2, seed as u64, &graph, data.as_ref()).unwrap()
+        }
+    };
+    println!("init: {:.2?}", t.elapsed());
+    if let Ok(p) = std::env::var("IB_INIT_OUT") {
+        let flat: Vec<f32> = embd.iter().flatten().copied().collect();
+        write_npy_f32(&p, &flat, n, 2);
+    }
+
+    let graph_adj = manifolds_rs::data::graph::coo_to_adjacency_list(&graph);
+    drop(graph);
+    let t = Instant::now();
+    match opt.as_str() {
+        "adam_gpu" => manifolds_rs::training::umap_optimiser_gpu::optimise_embedding_adam_gpu(
+            &mut embd,
+            &graph_adj,
+            &optim,
+            None,
+            device.clone().into(),
+            seed as u64,
+            0,
+        )
+        .unwrap(),
+        "ibumap" | "ibumap_moments" => {
+            let field = if opt == "ibumap" {
+                IbumapField::Displacement
+            } else {
+                IbumapField::Moments
+            };
+            manifolds_rs::training::ibumap_optimiser::optimise_embedding_ibumap(
+                &mut embd, &graph_adj, &optim, field, 0,
+            )
+            .unwrap()
+        }
+        "ibumap_gpu" => manifolds_rs::training::ibumap_optimiser_gpu::optimise_embedding_ibumap_gpu(
+            &mut embd,
+            &graph_adj,
+            &optim,
+            device.clone().into(),
+            0,
+        )
+        .unwrap(),
+        #[cfg(mlx_available)]
+        "ibumap_mlx" => manifolds_rs::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
+            &mut embd, &graph_adj, &optim, 0,
+        )
+        .unwrap(),
+        other => panic!("unknown IB_OPT {other}"),
+    }
+    println!("optimiser {opt}: {:.2?}", t.elapsed());
+    println!("{opt}: graph+init+optimiser {:.2?} (n = {n}, seed {seed})", start.elapsed());
 
     let out = env_or("IB_OUT", "/tmp/ibumap_embd.npy");
-    let flat: Vec<f32> = (0..n).flat_map(|i| [embd[0][i], embd[1][i]]).collect();
+    let flat: Vec<f32> = embd.iter().flatten().copied().collect();
     write_npy_f32(&out, &flat, n, 2);
     // row sample, so the caller can line the embedding up with the data
     let idx: Vec<f32> = rows_idx.iter().map(|&i| i as f32).collect();

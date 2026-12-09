@@ -19,8 +19,11 @@
 use rayon::prelude::*;
 
 use crate::prelude::*;
+#[cfg(feature = "fft_tsne")]
 use crate::training::umap_csr::{GRAD_CLIP_VAL, GRAD_REP_EPS};
+#[cfg(feature = "fft_tsne")]
 use crate::training::umap_optimisers::UmapOptimParams;
+#[cfg(feature = "fft_tsne")]
 use crate::utils::fft::*;
 
 ///////////////
@@ -36,7 +39,12 @@ pub(crate) const IBFFT_BOX_SIZES: [usize; 37] = [
 ];
 
 /// Largest box count per side on the CPU, ibUMAP's cap.
+#[cfg(feature = "fft_tsne")]
 pub const IBFFT_MAX_BOXES_CPU: usize = 6912;
+
+/// Largest box count per side on the GPU backends: the padded grid of
+/// `2 n_boxes` nodes must fit the largest cubecl FFT, `FFT2D_MAX_N`.
+pub const IBFFT_MAX_BOXES_GPU: usize = 512;
 
 /// Lower bound on the box count per side, ibUMAP's `min_num_intervals`.
 const IBFFT_MIN_BOXES: f64 = 100.0;
@@ -68,9 +76,10 @@ pub(crate) const IBFFT_DAMPING_QUANTILE: f64 = 0.99;
 pub(crate) const IBFFT_DAMPING_POWER: f64 = 0.5;
 
 /// Guard on the norm in the repulsion clip.
-const IBFFT_NORM_EPS: f64 = 1e-12;
+pub(crate) const IBFFT_NORM_EPS: f64 = 1e-12;
 
 /// Epochs between progress lines at normal verbosity.
+#[cfg(feature = "fft_tsne")]
 const PRINT_EVERY: usize = 50;
 
 ///////////
@@ -88,6 +97,7 @@ pub enum IbumapField {
 
 /// Grid geometry and the spectra built for it, reused while the box count
 /// and the quantised width stay the same.
+#[cfg(feature = "fft_tsne")]
 struct IbfftGrid<T: FftFloat> {
     /// Box count per side
     n_boxes: usize,
@@ -133,7 +143,7 @@ pub(crate) fn ibfft_grid_size(n: usize, span: f64, max_boxes: usize) -> (usize, 
     let n_boxes = allowed
         .clone()
         .find(|&b| b > target)
-        .or_else(|| allowed.last())
+        .or_else(|| allowed.clone().next_back())
         .unwrap_or(IBFFT_BOX_SIZES[0]);
     let raw = span.max(f64::MIN_POSITIVE) / n_boxes as f64;
     let level = (raw.log2() * IBFFT_QUANT_STEPS).ceil() as i64;
@@ -153,6 +163,7 @@ pub(crate) fn ibfft_grid_size(n: usize, span: f64, max_boxes: usize) -> (usize, 
 ///
 /// Kernel value.
 #[inline]
+#[cfg(feature = "fft_tsne")]
 pub(crate) fn ibfft_kernel<T: ManifoldsFloat>(d2: T, a: T, b: T, gamma: T) -> T {
     let two = T::from_f64(2.0).unwrap();
     let eps = T::from_f64(GRAD_REP_EPS).unwrap();
@@ -230,6 +241,7 @@ pub(crate) fn ibfft_point_weights<T: ManifoldsFloat>(
 /// * `field` - Field form, picks which spectra are built
 /// * `max_boxes` - Upper bound on the box count per side
 /// * `kernel` - The repulsion kernel as a function of the squared distance
+#[cfg(feature = "fft_tsne")]
 fn update_grid<T, F>(
     cache: &mut Option<IbfftGrid<T>>,
     xs: &[T],
@@ -308,6 +320,7 @@ fn update_grid<T, F>(
 /// * `scratch` - Grid output, resized to `3 n`
 /// * `out` - Field, `[fx, fy]` per point, length `2 n`
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "fft_tsne")]
 fn repulsive_field<T>(
     xs: &[T],
     ys: &[T],
@@ -373,6 +386,7 @@ fn repulsive_field<T>(
 /// ### Returns
 ///
 /// `[fx, fy]` per point, length `2 n`.
+#[cfg(feature = "fft_tsne")]
 pub fn ibfft_field<T>(
     xs: &[T],
     ys: &[T],
@@ -442,6 +456,7 @@ where
 ///
 /// Chen et al., arXiv:2610.01445, 2026 (ibUMAP); McInnes, Healy & Melville,
 /// arXiv, 2018 (UMAP).
+#[cfg(feature = "fft_tsne")]
 pub fn optimise_embedding_ibumap<T>(
     embd: &mut [Vec<T>],
     graph: &[Vec<(usize, T)>],
@@ -476,6 +491,7 @@ where
 /// ### Returns
 ///
 /// See [`optimise_embedding_ibumap`].
+#[cfg(feature = "fft_tsne")]
 fn ibumap_impl<T>(
     embd: &mut [Vec<T>],
     graph: &[Vec<(usize, T)>],
@@ -626,7 +642,7 @@ where
 // Tests //
 ///////////
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fft_tsne"))]
 mod tests {
     use super::*;
     use rand::{rngs::StdRng, Rng, SeedableRng};
