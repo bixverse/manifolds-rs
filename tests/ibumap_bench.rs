@@ -52,7 +52,10 @@ fn read_npy_f32(path: &str) -> (Vec<f32>, usize, usize) {
     let (hlen, hstart) = if buf[6] == 1 {
         (u16::from_le_bytes([buf[8], buf[9]]) as usize, 10)
     } else {
-        (u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize, 12)
+        (
+            u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize,
+            12,
+        )
     };
     let header = std::str::from_utf8(&buf[hstart..hstart + hlen]).unwrap();
     assert!(header.contains("'<f4'"), "need float32: {header}");
@@ -235,14 +238,16 @@ fn ibumap_pipeline() {
             )
             .unwrap()
         }
-        "ibumap_gpu" => manifolds_rs::training::ibumap_optimiser_gpu::optimise_embedding_ibumap_gpu(
-            &mut embd,
-            &graph_adj,
-            &optim,
-            device.clone().into(),
-            0,
-        )
-        .unwrap(),
+        "ibumap_gpu" => {
+            manifolds_rs::training::ibumap_optimiser_gpu::optimise_embedding_ibumap_gpu(
+                &mut embd,
+                &graph_adj,
+                &optim,
+                device.clone().into(),
+                0,
+            )
+            .unwrap()
+        }
         #[cfg(mlx_available)]
         "ibumap_mlx" => manifolds_rs::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
             &mut embd, &graph_adj, &optim, 0,
@@ -251,7 +256,10 @@ fn ibumap_pipeline() {
         other => panic!("unknown IB_OPT {other}"),
     }
     println!("optimiser {opt}: {:.2?}", t.elapsed());
-    println!("{opt}: graph+init+optimiser {:.2?} (n = {n}, seed {seed})", start.elapsed());
+    println!(
+        "{opt}: graph+init+optimiser {:.2?} (n = {n}, seed {seed})",
+        start.elapsed()
+    );
 
     let out = env_or("IB_OUT", "/tmp/ibumap_embd.npy");
     let flat: Vec<f32> = embd.iter().flatten().copied().collect();

@@ -135,9 +135,11 @@ struct IbfftGrid<T: FftFloat> {
 /// `(n_boxes, width, level)` with `width = 2^(level / IBFFT_QUANT_STEPS)`.
 pub(crate) fn ibfft_grid_size(n: usize, span: f64, max_boxes: usize) -> (usize, f64, i64) {
     let nf = (n.max(2)) as f64;
-    let target = (IBFFT_UPPER_FACTOR * nf)
-        .sqrt()
-        .min((IBFFT_DENSITY_FACTOR * nf / nf.ln()).sqrt().max(IBFFT_MIN_BOXES.max(span)));
+    let target = (IBFFT_UPPER_FACTOR * nf).sqrt().min(
+        (IBFFT_DENSITY_FACTOR * nf / nf.ln())
+            .sqrt()
+            .max(IBFFT_MIN_BOXES.max(span)),
+    );
     let target = target as usize;
     let allowed = IBFFT_BOX_SIZES.iter().copied().filter(|&b| b <= max_boxes);
     let n_boxes = allowed
@@ -345,14 +347,11 @@ fn repulsive_field<T>(
     match field {
         IbumapField::Moments => {
             let mut charges = vec![T::zero(); 3 * n];
-            charges
-                .par_chunks_mut(3)
-                .enumerate()
-                .for_each(|(i, ch)| {
-                    ch[0] = T::one();
-                    ch[1] = xs[i];
-                    ch[2] = ys[i];
-                });
+            charges.par_chunks_mut(3).enumerate().for_each(|(i, ch)| {
+                ch[0] = T::one();
+                ch[1] = xs[i];
+                ch[2] = ys[i];
+            });
             let ws = c.ws.as_mut().expect("moments workspace");
             n_body_fft_2d(xs, ys, &charges, 3, &c.grid, ws, scratch);
             out.par_chunks_mut(2).enumerate().for_each(|(i, o)| {
@@ -468,7 +467,10 @@ where
     T: ManifoldsFloat,
 {
     let c = |v: T| v.to_f32().unwrap();
-    let mut embd32: Vec<Vec<f32>> = embd.iter().map(|p| p.iter().map(|&v| c(v)).collect()).collect();
+    let mut embd32: Vec<Vec<f32>> = embd
+        .iter()
+        .map(|p| p.iter().map(|&v| c(v)).collect())
+        .collect();
     let graph32: Vec<Vec<(usize, f32)>> = graph
         .iter()
         .map(|row| row.iter().map(|&(j, w)| (j, c(w))).collect())
@@ -626,7 +628,9 @@ where
         std::mem::swap(&mut xs, &mut xs_new);
         std::mem::swap(&mut ys, &mut ys_new);
 
-        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs) {
+        if verbosity.normal_verbosity()
+            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        {
             println!("  Epoch {}/{}", epoch + 1, params.n_epochs);
         }
     }
@@ -704,7 +708,11 @@ mod tests {
             errs.sort_by(|p, q| p.partial_cmp(q).unwrap());
             let median = errs[errs.len() / 2];
             // grid error, not rounding: the displacement form is the tighter
-            let bound = if field == IbumapField::Displacement { 0.1 } else { 0.5 };
+            let bound = if field == IbumapField::Displacement {
+                0.1
+            } else {
+                0.5
+            };
             assert!(median < bound, "{field:?}: median rel err {median}");
         }
     }

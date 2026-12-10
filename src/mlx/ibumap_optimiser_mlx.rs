@@ -276,7 +276,14 @@ impl Grid {
         let (g, tg) = launch_1d(2 * nf * nf);
         let kspec = k
             .kernel
-            .apply(&[&ku, &kf], &[spec(&[2, nfi, nfi], MLX_FLOAT32)], g, tg, &[], s)?
+            .apply(
+                &[&ku, &kf],
+                &[spec(&[2, nfi, nfi], MLX_FLOAT32)],
+                g,
+                tg,
+                &[],
+                s,
+            )?
             .pop()
             .expect("kernel fill has one output")
             .rfft2([nfi, nfi], s)?;
@@ -415,7 +422,10 @@ where
     let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
     let degrees: Vec<T> = (0..n)
         .map(|i| {
-            let (s, e) = (csr.node_edge_offsets[i] as usize, csr.node_edge_offsets[i + 1] as usize);
+            let (s, e) = (
+                csr.node_edge_offsets[i] as usize,
+                csr.node_edge_offsets[i + 1] as usize,
+            );
             csr.csr_edge_idx[s..e]
                 .iter()
                 .fold(T::zero(), |acc, &k| acc + csr.mu[k as usize])
@@ -432,9 +442,11 @@ where
             [f(p[0]), f(p[1])]
         })
         .collect();
-    let (mut lo, mut hi) = pos.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| {
-        (l.min(v as f64), h.max(v as f64))
-    });
+    let (mut lo, mut hi) = pos
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| {
+            (l.min(v as f64), h.max(v as f64))
+        });
 
     install_error_handler();
     let s = Stream::default_gpu();
@@ -463,7 +475,9 @@ where
             eval_all(&[e], false)?;
             (lo, hi) = e
                 .as_f32()?
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| {
                     (l.min(c[0] as f64), h.max(c[1] as f64))
                 });
@@ -579,7 +593,9 @@ where
         cursor = cursor_next;
         ext = Some(ext_next);
 
-        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs) {
+        if verbosity.normal_verbosity()
+            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        {
             println!(
                 "  Epoch {}/{} | span = {:.1} | n_boxes = {}",
                 epoch + 1,
@@ -614,6 +630,7 @@ mod tests {
 
     /// Two clusters of `n / 2` points with random within-cluster edges and a
     /// jittered square start.
+    #[allow(clippy::type_complexity)]
     fn two_clusters(n: usize) -> (Vec<Vec<f32>>, Vec<Vec<(usize, f32)>>) {
         let mut rng = StdRng::seed_from_u64(3);
         let half = n / 2;
@@ -630,7 +647,12 @@ mod tests {
             }
         }
         let embd = (0..n)
-            .map(|_| vec![rng.random_range(-10.0f32..10.0), rng.random_range(-10.0f32..10.0)])
+            .map(|_| {
+                vec![
+                    rng.random_range(-10.0f32..10.0),
+                    rng.random_range(-10.0f32..10.0),
+                ]
+            })
             .collect();
         (embd, graph)
     }

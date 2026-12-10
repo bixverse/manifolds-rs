@@ -538,8 +538,14 @@ impl<T: ManifoldsFloatGpu> IbGrid<T> {
                 wg,
             );
         }
-        self.plan_2
-            .forward_transposed(client, &self.spatial_re, &self.spatial_im, &self.k_re, &self.k_im, nf);
+        self.plan_2.forward_transposed(
+            client,
+            &self.spatial_re,
+            &self.spatial_im,
+            &self.k_re,
+            &self.k_im,
+            nf,
+        );
     }
 
     /// Enqueue the field for the positions in `pos`, leaving `F_x` in
@@ -582,8 +588,14 @@ impl<T: ManifoldsFloatGpu> IbGrid<T> {
             );
         }
         // only the first nb rows hold charges and only rows nb..2nb are read
-        self.plan_1
-            .forward_transposed(client, &self.g_re, &self.g_im, &self.tmp_re, &self.tmp_im, self.n_boxes);
+        self.plan_1.forward_transposed(
+            client,
+            &self.g_re,
+            &self.g_im,
+            &self.tmp_re,
+            &self.tmp_im,
+            self.n_boxes,
+        );
         unsafe {
             ibumap_hadamard::launch_unchecked::<T>(
                 client,
@@ -700,7 +712,10 @@ where
     let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
     let degrees: Vec<T> = (0..n)
         .map(|i| {
-            let (s, e) = (csr.node_edge_offsets[i] as usize, csr.node_edge_offsets[i + 1] as usize);
+            let (s, e) = (
+                csr.node_edge_offsets[i] as usize,
+                csr.node_edge_offsets[i + 1] as usize,
+            );
             csr.csr_edge_idx[s..e]
                 .iter()
                 .fold(T::zero(), |acc, &k| acc + csr.mu[k as usize])
@@ -735,7 +750,11 @@ where
         offsets: GpuTensor::from_slice(&csr.node_edge_offsets, vec![n + 1], &client)?,
         edge_idx: GpuTensor::from_slice(&csr.csr_edge_idx, vec![2 * csr.n_edges], &client)?,
         other: GpuTensor::from_slice(&csr.csr_other_node, vec![2 * csr.n_edges], &client)?,
-        epochs_per_sample: GpuTensor::from_slice(&csr.epochs_per_sample, vec![csr.n_edges], &client)?,
+        epochs_per_sample: GpuTensor::from_slice(
+            &csr.epochs_per_sample,
+            vec![csr.n_edges],
+            &client,
+        )?,
         next_sample: GpuTensor::from_slice(&csr.epochs_per_sample, vec![csr.n_edges], &client)?,
         rep_weight: GpuTensor::from_slice(&rep_weight, vec![n], &client)?,
         damp: GpuTensor::from_slice(&damp, vec![n], &client)?,
@@ -756,9 +775,13 @@ where
     for epoch in 0..params.n_epochs {
         if epoch > 0 {
             let ext = st.ext_partial.clone().read(&client)?;
-            (lo, hi) = ext.chunks_exact(2).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| {
-                (l.min(c[0].to_f64().unwrap()), h.max(c[1].to_f64().unwrap()))
-            });
+            (lo, hi) = ext
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| {
+                    (l.min(c[0].to_f64().unwrap()), h.max(c[1].to_f64().unwrap()))
+                });
         }
         let size = ibfft_grid_size(n, hi - lo, IBFFT_MAX_BOXES_GPU);
         // the quantised width moves most epochs: refill the spectra in place
@@ -820,7 +843,9 @@ where
         }
         std::mem::swap(&mut st.pos_a, &mut st.pos_b);
 
-        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs) {
+        if verbosity.normal_verbosity()
+            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        {
             println!(
                 "  Epoch {}/{} | span = {:.1} | n_boxes = {}",
                 epoch + 1,
@@ -832,7 +857,7 @@ where
     }
 
     let out = st.pos_a.read(&client)?;
-    for (k, xy) in out.chunks_exact(2).enumerate() {
+    for (k, xy) in out.as_chunks::<2>().0.iter().enumerate() {
         let old = order.as_ref().map_or(k, |o| o[k]);
         embd[old][0] = xy[0];
         embd[old][1] = xy[1];
@@ -852,6 +877,7 @@ mod tests {
 
     /// Two clusters of `n / 2` points with random within-cluster kNN-like
     /// edges, and a jittered square start.
+    #[allow(clippy::type_complexity)]
     fn two_clusters(n: usize) -> (Vec<Vec<f32>>, Vec<Vec<(usize, f32)>>) {
         let mut rng = StdRng::seed_from_u64(3);
         let half = n / 2;
@@ -868,7 +894,12 @@ mod tests {
             }
         }
         let embd = (0..n)
-            .map(|_| vec![rng.random_range(-10.0f32..10.0), rng.random_range(-10.0f32..10.0)])
+            .map(|_| {
+                vec![
+                    rng.random_range(-10.0f32..10.0),
+                    rng.random_range(-10.0f32..10.0),
+                ]
+            })
             .collect();
         (embd, graph)
     }
@@ -885,8 +916,14 @@ mod tests {
             optimise_embedding_ibumap(&mut cpu, &graph, &params, IbumapField::Displacement, 0)
                 .unwrap();
             let mut gpu = start.clone();
-            optimise_embedding_ibumap_gpu(&mut gpu, &graph, &params, WgpuDevice::default().into(), 0)
-                .unwrap();
+            optimise_embedding_ibumap_gpu(
+                &mut gpu,
+                &graph,
+                &params,
+                WgpuDevice::default().into(),
+                0,
+            )
+            .unwrap();
             let (mut num, mut den) = (0.0f64, 0.0f64);
             for ((c, g), s) in cpu.iter().zip(&gpu).zip(&start) {
                 for d in 0..2 {
@@ -903,7 +940,13 @@ mod tests {
     fn test_ibumap_gpu_rejects_bad_input() {
         let params = UmapOptimParams::<f32>::default_2d();
         let mut empty: Vec<Vec<f32>> = vec![];
-        let res = optimise_embedding_ibumap_gpu(&mut empty, &[], &params, WgpuDevice::default().into(), 0);
+        let res = optimise_embedding_ibumap_gpu(
+            &mut empty,
+            &[],
+            &params,
+            WgpuDevice::default().into(),
+            0,
+        );
         assert!(matches!(res, Err(ManifoldsError::NoData)));
         let mut three_d = vec![vec![0.0f32; 3]; 4];
         let res = optimise_embedding_ibumap_gpu(
@@ -913,6 +956,9 @@ mod tests {
             WgpuDevice::default().into(),
             0,
         );
-        assert!(matches!(res, Err(ManifoldsError::IncorrectDim { n_dim: 3 })));
+        assert!(matches!(
+            res,
+            Err(ManifoldsError::IncorrectDim { n_dim: 3 })
+        ));
     }
 }
