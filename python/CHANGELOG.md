@@ -3,6 +3,16 @@
 Changes to the `manifolds-rs` Python package. The Rust crate it wraps,
 `manifolds-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## Unreleased
+
+- `optimiser="ibumap"`, `"ibumap_moments"` and, in an mlx build,
+  `"ibumap_mlx"` for `UMAP` and `UMAPGpu`, and `"ibumap_gpu"` for `UMAPGpu`:
+  ibUMAP's dense FFT repulsion in place of negative sampling. 2D only; the densMAP
+  estimators refuse them.
+- `UMAPGpu(optimiser="adam_gpu")` above 100k samples gives different results
+  at the same seed: the core relabels nodes along a Hilbert curve.
+  `DensMAPGpu` is unchanged.
+
 ## 0.8.0
 
 Requires `manifolds-rs` 0.11.0.

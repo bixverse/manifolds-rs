@@ -3,6 +3,23 @@
 Changes to the `manifolds-rs` crate. The Python package `manifolds-rs` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## Unreleased
+
+**Breaking changes**
+
+- `UmapOptimiser` and `UmapOptimiserGpu` gain the ibUMAP variants, so an
+  exhaustive `match` on either needs new arms.
+
+**Features**
+
+- New UMAP optimisers from ibUMAP: negative sampling replaced by a dense
+  repulsive field on an FFT grid. `"ibumap"` and `"ibumap_moments"` (the
+  paper's form of the field) on the CPU with `fft_tsne`, `"ibumap_gpu"` in
+  `umap_gpu`, and `"ibumap_mlx"` in `umap` and `umap_gpu` with MLX. 2D only, no densMAP.
+  Existing optimisers are unchanged.
+- `"adam_gpu"` relabels nodes along a Hilbert curve from 100k nodes (not with
+  densMAP). Results at the same seed differ from that size up.
+
 ## 0.11.0
 
 **Breaking changes**

@@ -44,6 +44,28 @@ let embedding = umap(
 spectral initialisation. For full control over every field (optimiser, ANN
 backend, graph parameters, epochs) use `UmapParams::new`.
 
+### ibUMAP
+
+[ibUMAP](https://arxiv.org/abs/2610.01445) drops negative sampling. Every
+epoch each point gets UMAP's attraction over the edges the schedule fires plus
+the degree-weighted repulsion of every other point, convolved on an FFT grid.
+Plain gradient steps, no RNG, so it's deterministic. It is an optimiser name,
+not a new entry point:
+
+```rust
+let params = UmapParams {
+    optimiser: "ibumap".into(), // or "ibumap_moments", the paper's form of the field
+    ..UmapParams::default()
+};
+let embedding = umap(data.as_ref(), None, &params, 42, 1).unwrap();
+```
+
+The CPU names need `fft_tsne`. `umap_gpu` also takes `"ibumap_gpu"`, which
+keeps the whole loop on the device. `umap` and `umap_gpu` take
+`"ibumap_mlx"` with MLX. 2D only, and
+there is no density term, so `densmap` and `densmap_gpu` refuse every ibUMAP
+name with `UnsupportedCombination`.
+
 ## densMAP
 
 densMAP is UMAP plus a gradient term that keeps local density interpretable.
@@ -333,8 +355,8 @@ correlation statistics can be accumulated in `f64` on the host, since summing
 point, but it only happens over the final 30% of the epochs. Pick any of the
 other optimisers (`"sgd"`, `"sgd_parallel"`, `"adam"`, `"adam_parallel"`) and the density path
 falls back to CPU, with only the kNN search on the GPU. The umap-learn 0.6 Adam
-(`"adam_v06"`, `"adam_v06_gpu"`, `"adam_v06_mlx"`) has no density term and returns an
-`UnsupportedCombination` error.
+(`"adam_v06"`, `"adam_v06_gpu"`, `"adam_v06_mlx"`) and the ibUMAP optimisers have no
+density term and return an `UnsupportedCombination` error.
 
 The GPU entry points take a `cubecl::Device`, which picks the runtime at run
 time rather than through a type parameter. For CUDA, enable cubecl's `cuda`

@@ -35,6 +35,7 @@ from sklearn.decomposition import PCA
 import manifolds_rs as mf
 
 pl.Config.set_fmt_str_lengths(60)
+pl.Config.set_tbl_rows(20)
 
 
 def scatter(
@@ -208,6 +209,50 @@ panels(
 }
 
 # %% [markdown]
+# ### ibUMAP
+#
+# Negative sampling is where UMAP burns its epochs: every positive edge drags
+# in `neg_sample_rate` random points to push against.
+# [ibUMAP](https://arxiv.org/abs/2610.01445) throws that out. Every epoch each
+# point feels the degree-weighted repulsion of every other point, evaluated on
+# an FFT grid the way FFT t-SNE does it. Attraction is UMAP's, damped at hubs.
+# The step is plain gradient descent, no momentum and no random numbers, so
+# it's deterministic. Two forms of the field:
+#
+# - `"ibumap"`: one charge grid convolved with `K dx` and `K dy`, the layout
+#   of our three-kernel t-SNE. Fewer transforms than the paper's form.
+# - `"ibumap_moments"`: the paper's own form, three charges `(1, x, y)`
+#   against one kernel. Kept as the reference.
+#
+# 2D only. There is no density term, so densMAP refuses both.
+
+# %%
+ibumap_runs = {
+    "adam_parallel": mf.UMAP(),
+    "ibumap": mf.UMAP(optimiser="ibumap"),
+    "ibumap_moments": mf.UMAP(optimiser="ibumap_moments"),
+}
+panels(
+    {
+        name: est.fit_transform(X_clust, knn_indices=idx15, knn_distances=dist15)
+        for name, est in ibumap_runs.items()
+    },
+    y_clust,
+)
+
+# %%
+panels(
+    {name: est.fit_transform(X_traj)[order] for name, est in ibumap_runs.items()},
+    y_traj[order],
+)
+
+# %% [markdown]
+# Same layout on the clusters, since all three start from the same spectral
+# init, but ibUMAP packs each cluster tighter. On the trajectory the two halves
+# sit further apart and the branches come out thinner. The two field forms
+# agree on the picture and differ in the detail.
+
+# %% [markdown]
 # ## densMAP
 #
 # Cluster sizes in a UMAP mean nothing. A blob twice as wide as its neighbour
@@ -231,8 +276,8 @@ panels(
 # - `DensParams(var_shift=...)`: a shift on the variance of the embedding
 #   log-radii that keeps the correlation sane when the radii collapse.
 #
-# The umap-learn 0.6 Adam has no density term, so densMAP refuses
-# `"adam_v06"`.
+# The umap-learn 0.6 Adam and ibUMAP have no density term, so densMAP refuses
+# `"adam_v06"` and both `"ibumap"` names.
 #
 # To see any of this we need local density before and after. A proxy for
 # $R_o$: the log of the mean squared distance to the 15 nearest neighbours.
@@ -659,6 +704,9 @@ def bench(x: np.ndarray) -> pl.DataFrame:
         "manifolds-rs UMAP sgd_parallel": lambda: mf.UMAP(
             optimiser="sgd_parallel"
         ).fit_transform(x),
+        "manifolds-rs UMAP ibumap": lambda: mf.UMAP(optimiser="ibumap").fit_transform(
+            x
+        ),
         "umap-learn sgd": lambda: umap.UMAP(compatibility_layout=True).fit_transform(x),
         "manifolds-rs PaCMAP": lambda: mf.PaCMAP().fit_transform(x),
         "pacmap PaCMAP": lambda: pacmap.PaCMAP().fit_transform(x),
@@ -677,6 +725,7 @@ bench(mf.datasets.clustered(50_000)[0])
 # UMAP: against umap-learn's 0.6 default (recursive init plus Adam), our port
 # of the same thing is several times faster, and our default parallel Adam a
 # little faster still. On the legacy SGD the gap is smaller, but still there.
+# ibUMAP on the CPU runs a touch behind the parallel Adam at this size.
 # PaCMAP and LocalMAP: a fraction of the reference package's time.
 # NCVis is the slowest of ours here. The kNN search and the PCA start are a
 # rounding error; the 50 epochs of hogwild SGD are the bill.
