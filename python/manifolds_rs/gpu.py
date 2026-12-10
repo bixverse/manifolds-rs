@@ -39,13 +39,13 @@ from ._params import (
     GPU_METRICS,
     INITS,
     MDS_METHODS,
+    NO_DENSITY_OPTIMISERS,
     PHATE_LANDMARK_METHODS,
     PHATE_METRICS,
     SYMMETRIES,
     TSNE_APPROX_GPU,
     UMAP_INITS,
     UMAP_OPTIMISERS_GPU,
-    V06_OPTIMISERS,
     DensParams,
     NeighbourParamsGpu,
     PhateDiffusion,
@@ -95,12 +95,15 @@ class UMAPGpu(BaseEmbedding):
             umap-learn 0.6 initialisation). Computed on the CPU either way.
         ann: ``"nndescent_gpu"``, ``"ivf_gpu"``, ``"pipnn_gpu"`` or
             ``"exhaustive_gpu"``.
-        optimiser: ``"adam_gpu"`` keeps the update on the device, as does
-            ``"adam_v06_gpu"`` (the umap-learn 0.6 Adam). The CPU names
-            (``"adam_parallel"``, ``"adam"``, ``"adam_v06"``, ``"sgd"``,
-            ``"sgd_parallel"``) still work and run the optimisation on the CPU
-            after the GPU neighbour search. An mlx build adds ``"adam_mlx"``
-            and ``"adam_v06_mlx"`` (search on wgpu, optimiser on MLX).
+        optimiser: ``"adam_gpu"`` keeps the update on the device, as do
+            ``"adam_v06_gpu"`` (the umap-learn 0.6 Adam) and ``"ibumap_gpu"``
+            (ibUMAP's dense FFT repulsion instead of negative sampling, 2D
+            only). The CPU names (``"adam_parallel"``, ``"adam"``,
+            ``"adam_v06"``, ``"sgd"``, ``"sgd_parallel"``, ``"ibumap"``,
+            ``"ibumap_moments"``) still work and run the optimisation on the
+            CPU after the GPU neighbour search. An mlx build adds
+            ``"adam_mlx"``, ``"adam_v06_mlx"`` and ``"ibumap_mlx"`` (search on
+            wgpu, optimiser on MLX).
         randomised: Use randomised SVD for the PCA initialisation.
         init_range: Scale of the initial coordinates.
         seed: Fixes the initialisation and the negative sampling.
@@ -189,12 +192,12 @@ class DensMAPGpu(UMAPGpu):
         lambda_: Weight on the density term. ``0`` recovers plain UMAP.
         dens_params: Remaining density knobs. See `DensParams`.
 
-    Everything else is as `UMAPGpu`, bar the ``"adam_v06"`` optimisers:
-    the umap-learn 0.6 Adam has no density term.
+    Everything else is as `UMAPGpu`, bar the ``"adam_v06"`` and ``"ibumap"``
+    optimisers: neither the umap-learn 0.6 Adam nor ibUMAP has a density term.
     """
 
     _FN: ClassVar[Callable[..., Any]] = _core.densmap_gpu
-    _OPTIMISERS: ClassVar[frozenset[str]] = UMAP_OPTIMISERS_GPU - V06_OPTIMISERS
+    _OPTIMISERS: ClassVar[frozenset[str]] = UMAP_OPTIMISERS_GPU - NO_DENSITY_OPTIMISERS
 
     @beartype
     def __init__(

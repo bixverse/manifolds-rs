@@ -214,8 +214,24 @@ def test_umap_gpu_adam_v06_separates_clusters(
     assert separation(embedding, labels) > 1.0
 
 
-@pytest.mark.parametrize("optimiser", ["adam_v06", "adam_v06_gpu"])
-def test_densmap_gpu_refuses_adam_v06(optimiser: str, X32: np.ndarray) -> None:
+@pytest.mark.parametrize("optimiser", ["ibumap", "ibumap_gpu"])
+def test_umap_gpu_ibumap_separates_clusters(
+    optimiser: str, clustered: tuple[np.ndarray, np.ndarray]
+) -> None:
+    """The CPU and device ibUMAP paths reach the core and give a usable embedding."""
+    X, labels = clustered
+    embedding = mf.UMAPGpu(optimiser=optimiser).fit_transform(X)
+    assert embedding.dtype == np.float32
+    assert np.isfinite(embedding).all()
+    assert separation(embedding, labels) > 1.0
+
+
+@pytest.mark.parametrize(
+    "optimiser", ["adam_v06", "adam_v06_gpu", "ibumap", "ibumap_gpu"]
+)
+def test_densmap_gpu_refuses_density_free_optimisers(
+    optimiser: str, X32: np.ndarray
+) -> None:
     with pytest.raises(ValueError, match="optimiser"):
         mf.DensMAPGpu(optimiser=optimiser).fit_transform(X32)
 

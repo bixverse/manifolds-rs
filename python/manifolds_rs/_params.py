@@ -106,9 +106,9 @@ UMAP_INITS: frozenset[str] = INITS | {"recursive"}
 #: axis has the requested standard deviation.
 NCVIS_INITS: frozenset[str] = frozenset({"pca", "random", "ncvis"})
 
-#: GPU UMAP optimisers, from `parse_umap_optimiser_gpu`. `"adam_gpu"` and
-#: `"adam_v06_gpu"` keep the update on the device; the CPU names still work and
-#: pull the embedding back each epoch.
+#: GPU UMAP optimisers, from `parse_umap_optimiser_gpu`. `"adam_gpu"`,
+#: `"adam_v06_gpu"` and `"ibumap_gpu"` keep the update on the device; the CPU
+#: names still work and run the optimisation on the CPU.
 UMAP_OPTIMISERS_GPU: frozenset[str] = frozenset(
     {
         "adam",
@@ -118,16 +118,39 @@ UMAP_OPTIMISERS_GPU: frozenset[str] = frozenset(
         "adam_gpu",
         "adam_v06",
         "adam_v06_gpu",
+        "ibumap",
+        "ibumap_moments",
+        "ibumap_gpu",
     }
-) | (frozenset({"adam_mlx", "adam_v06_mlx"}) if _MLX else frozenset())
+) | (frozenset({"adam_mlx", "adam_v06_mlx", "ibumap_mlx"}) if _MLX else frozenset())
 
-#: UMAP optimisers, from `parse_umap_optimiser`.
+#: UMAP optimisers, from `parse_umap_optimiser`. The ibUMAP names are always
+#: there: the wheel builds the core with `fft_tsne`.
 UMAP_OPTIMISERS: frozenset[str] = frozenset(
-    {"adam", "sgd", "sgd_parallel", "adam_parallel", "adam_v06"}
-) | (frozenset({"adam_mlx", "adam_v06_mlx"}) if _MLX else frozenset())
+    {
+        "adam",
+        "sgd",
+        "sgd_parallel",
+        "adam_parallel",
+        "adam_v06",
+        "ibumap",
+        "ibumap_moments",
+    }
+) | (frozenset({"adam_mlx", "adam_v06_mlx", "ibumap_mlx"}) if _MLX else frozenset())
 
-#: The umap-learn 0.6 Adam optimisers. densMAP rejects them in the core.
-V06_OPTIMISERS: frozenset[str] = frozenset({"adam_v06", "adam_v06_gpu", "adam_v06_mlx"})
+#: Optimisers without a density term: the umap-learn 0.6 Adam and ibUMAP's FFT
+#: field. densMAP rejects them in the core.
+NO_DENSITY_OPTIMISERS: frozenset[str] = frozenset(
+    {
+        "adam_v06",
+        "adam_v06_gpu",
+        "adam_v06_mlx",
+        "ibumap",
+        "ibumap_moments",
+        "ibumap_gpu",
+        "ibumap_mlx",
+    }
+)
 
 #: The SGD optimisers, which drop to `SGD_EPOCHS_LARGE` epochs on large data.
 SGD_OPTIMISERS: frozenset[str] = frozenset({"sgd", "sgd_parallel"})
@@ -312,12 +335,14 @@ class UmapOptim:
             is rarely what you want.
         b: Repulsion curve exponent. See `a`.
         gamma: Weight on the repulsive term.
-        neg_sample_rate: Negative samples drawn per positive edge.
+        neg_sample_rate: Negative samples drawn per positive edge. The ibUMAP
+            optimisers sample none and scale their dense repulsion by it.
         beta1: Adam first-moment decay. The crate uses 0.5 for UMAP rather than
             the usual 0.9. Ignored by ``"adam_v06"`` / ``"adam_v06_gpu"``, which
-            keep umap-learn's constants.
-        beta2: Adam second-moment decay. Ignored by the 0.6 Adam, as `beta1`.
-        eps: Adam denominator epsilon. Ignored by the 0.6 Adam, as `beta1`.
+            keep umap-learn's constants, and by the ibUMAP optimisers, which
+            take plain gradient steps.
+        beta2: Adam second-moment decay. Ignored as `beta1`.
+        eps: Adam denominator epsilon. Ignored as `beta1`.
     """
 
     a: int | float | None = None

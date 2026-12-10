@@ -309,6 +309,9 @@ pub enum UmapOptimiser {
     /// [`crate::training::ibumap_optimiser`] (`fft_tsne` feature)
     #[cfg(feature = "fft_tsne")]
     Ibumap(crate::training::ibumap_optimiser::IbumapField),
+    /// ibUMAP's FFT field repulsion on MLX (Apple Silicon, `mlx` feature)
+    #[cfg(mlx_available)]
+    IbumapMlx,
 }
 
 /// Parse the UMAP Optimiser to use
@@ -317,8 +320,9 @@ pub enum UmapOptimiser {
 ///
 /// * `s` - String defining the optimiser. Choice of `"adam"`, `"adam_parallel"`,
 ///   `"adam_v06"`, `"sgd"` or `"sgd_parallel"`, plus `"adam_mlx"` and
-///   `"adam_v06_mlx"` when the MLX backend is compiled in, and `"ibumap"` and
-///   `"ibumap_moments"` with the `fft_tsne` feature.
+///   `"adam_v06_mlx"` when the MLX backend is compiled in, `"ibumap"` and
+///   `"ibumap_moments"` with the `fft_tsne` feature, and `"ibumap_mlx"` with
+///   MLX.
 ///
 /// ### Return
 ///
@@ -342,6 +346,8 @@ pub fn parse_umap_optimiser(s: &str) -> Option<UmapOptimiser> {
         "ibumap_moments" => Some(UmapOptimiser::Ibumap(
             crate::training::ibumap_optimiser::IbumapField::Moments,
         )),
+        #[cfg(mlx_available)]
+        "ibumap_mlx" => Some(UmapOptimiser::IbumapMlx),
         _ => None,
     }
 }
