@@ -3,7 +3,9 @@
 Changes to the `manifolds-rs` Python package. The Rust crate it wraps,
 `manifolds-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
-## Unreleased
+## 0.9.0
+
+Requires `manifolds-rs` 0.12.0.
 
 - `optimiser="ibumap"`, `"ibumap_moments"` and, in an mlx build,
   `"ibumap_mlx"` for `UMAP` and `UMAPGpu`, and `"ibumap_gpu"` for `UMAPGpu`:

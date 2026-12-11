@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "manifolds-py"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cubecl",
  "faer",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "manifolds-rs"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ann-search-rs",
  "approx",
@@ -3509,15 +3509,6 @@ name = "ordered-float"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bb71e1b3fa6ca1c61f383464aaf2bb0e2f8e772a1f01d486832464de363b951"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "ordered-float"
-version = "5.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c7c9e0d9b23589f26070720bac724174bfec1083e82f7854cdd0267518343c0"
 dependencies = [
  "num-traits",
 ]
@@ -4253,7 +4244,7 @@ source = "git+https://github.com/lmcinnes/rinnd?tag=release-0.5.2#593974fa3ec4db
 dependencies = [
  "bytemuck",
  "num-traits",
- "ordered-float 4.6.0",
+ "ordered-float",
  "rand 0.8.8",
  "rand_xoshiro",
  "rayon",
@@ -5755,7 +5746,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "once_cell",
- "ordered-float 5.5.0",
+ "ordered-float",
  "parking_lot",
  "portable-atomic",
  "portable-atomic-util",

@@ -63,7 +63,7 @@ with the crate for testing.
 
 ```toml
 [dependencies]
-manifolds-rs = { version = "0.11", features = ["gpu"] }
+manifolds-rs = { version = "0.12", features = ["gpu"] }
 ```
 
 Optional features:
@@ -147,7 +147,7 @@ brew install mlx-c
 ```
 
 ```toml
-manifolds-rs = { version = "0.11", features = ["mlx"] }
+manifolds-rs = { version = "0.12", features = ["mlx"] }
 ```
 
 MLX is not a separate set of entry points. The CPU ones take the MLX names:
