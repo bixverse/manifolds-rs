@@ -9,6 +9,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 - `UmapOptimiser` and `UmapOptimiserGpu` gain the ibUMAP variants, so an
   exhaustive `match` on either needs new arms.
+- `NearestNeighbourParams::new` takes `nnd_n_clusters` after `nnd_n_trees`,
+  `NearestNeighbourParamsGpu::new` takes `n_clusters` after `rho`.
 
 **Features**
 
@@ -19,6 +21,10 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   Existing optimisers are unchanged.
 - `"adam_gpu"` relabels nodes along a Hilbert curve from 100k nodes (not with
   densMAP). Results at the same seed differ from that size up.
+- `"nndescent_mlx"` splits data that outgrows the device into k-means clusters,
+  as `"nndescent_gpu"` already did. `n_clusters` (`nnd_n_clusters` on the CPU
+  params) forces the split; the partition trains with `k_means`. Without a
+  split the build is the same as before.
 
 **Changes**
 

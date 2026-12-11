@@ -236,11 +236,16 @@ class NeighbourParams:
             graph. ``None`` gives ``5 + sqrt(n) / 20``, capped at 64, for
             ``"nndescent"`` (the umap-learn / scanpy rule) and
             ``clamp(round(2 * log10(n)), 3, 12)`` for ``"rinnd"``.
+        nnd_n_clusters: NN-Descent on MLX (``"nndescent_mlx"``). Clusters the
+            build is split into: a k-means partition, built one cluster at a
+            time and merged. Trades speed for memory. ``None`` splits only when
+            the data outgrows the device's largest buffer; ``1`` never splits.
         bt_budget: Ball tree. Fraction of the dataset to visit per query.
         n_list: IVF. Voronoi cells. ``None`` gives ``sqrt(n)``.
         n_probes: IVF. Cells visited per query. ``None`` gives ``sqrt(n_list)``.
-        k_means: IVF and KmKNN. k-means training the centroids, ``"emeans"``
-            or ``"lloyd"``. ``None`` gives e-means.
+        k_means: IVF and KmKNN, and the ``"nndescent_mlx"`` partition. k-means
+            training the centroids, ``"emeans"`` or ``"lloyd"``. ``None`` gives
+            e-means.
         pipnn_r: PiPNN. Maximum out-degree of the graph. ``None`` gives 32.
         pipnn_ef_search: PiPNN. Beam width of the self-query, the recall knob.
             ``None`` gives 64.
@@ -253,6 +258,7 @@ class NeighbourParams:
     ef_search: int | None = None
     delta: int | float | None = None
     nnd_n_trees: int | None = None
+    nnd_n_clusters: int | None = None
     bt_budget: int | float | None = None
     n_list: int | None = None
     n_probes: int | None = None
@@ -277,13 +283,17 @@ class NeighbourParamsGpu:
     Attributes:
         n_list: IVF-GPU. Voronoi cells. ``None`` gives ``sqrt(n)``.
         n_probes: IVF-GPU. Cells visited per query.
-        k_means: IVF-GPU. k-means training the centroids, ``"emeans"`` or
-            ``"lloyd"``. ``None`` gives e-means.
+        k_means: IVF-GPU and the NN-Descent partition. k-means training the
+            centroids, ``"emeans"`` or ``"lloyd"``. ``None`` gives e-means.
         k_build: NN-Descent-GPU. Working degree of the descent. ``None`` gives
             ``1.5 * k``.
         n_tree: NN-Descent-GPU. Trees used to seed the graph.
         delta: NN-Descent-GPU. Convergence threshold.
         rho: NN-Descent-GPU. Sampling rate per iteration.
+        n_clusters: NN-Descent-GPU and MLX. Clusters the build is split into:
+            a k-means partition, built one cluster at a time and merged. Trades
+            speed for device memory. ``None`` splits only when the data
+            outgrows the device's buffer limits; ``1`` never splits.
         pipnn_r: PiPNN. Maximum out-degree of the graph, built on the CPU.
             ``None`` gives 32.
         beam_width: PiPNN. Beam width of the device search, the recall knob.
@@ -297,6 +307,7 @@ class NeighbourParamsGpu:
     n_tree: int | None = None
     delta: int | float | None = None
     rho: int | float | None = None
+    n_clusters: int | None = None
     pipnn_r: int | None = None
     beam_width: int | None = None
 

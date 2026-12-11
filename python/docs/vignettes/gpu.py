@@ -204,6 +204,13 @@ idx, dist = mf.knn_graph(X, k=15, ann="nndescent")
 # `"exhaustive_gpu"` is the fourth. A CPU-only name like `"hnsw"` is an error,
 # not a silent fallback. The knobs live in `NeighbourParamsGpu`, a different set
 # from the CPU `NeighbourParams`.
+#
+# `"nndescent_gpu"` and `"nndescent_mlx"` split a dataset that outgrows the
+# device's buffers: k-means partitions it, every point joins its nearest cluster
+# and, while that one has room, its second nearest, and NN-Descent builds one
+# cluster at a time before the subgraphs merge. Below that size nothing changes.
+# `n_clusters` forces the split, to keep device memory down at the cost of
+# speed; `1` turns it off. The partition trains with `k_means`.
 
 # %%
 mf.NeighbourParamsGpu()

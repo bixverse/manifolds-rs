@@ -45,7 +45,13 @@ Optimisers and approximations are picked by string:
 | kNN, CPU | `"nndescent"` (default), `"ivf"` (default for the t-SNE family), `"kmknn"`, `"exhaustive"`, `"hnsw"`, `"pipnn"`, `"annoy"`, `"balltree"` |
 | kNN, wgpu | `"nndescent_gpu"` (default), `"ivf_gpu"` (default for t-SNE), `"pipnn_gpu"`, `"exhaustive_gpu"` |
 | kNN, MLX | `"nndescent_mlx"`, `"ivf_mlx"`, `"pipnn_mlx"`, `"exhaustive_mlx"` |
-| k-means (IVF, KmKNN, spectral landmarks) | `"emeans"` (default), `"lloyd"` |
+| k-means (IVF, KmKNN, spectral landmarks, device NN-Descent partition) | `"emeans"` (default), `"lloyd"` |
+
+`"nndescent_gpu"` and `"nndescent_mlx"` split a dataset that outgrows the
+device's buffers into overlapping k-means clusters, build them one at a time
+and merge the subgraphs. `n_clusters` on `NearestNeighbourParamsGpu`
+(`nnd_n_clusters` on `NearestNeighbourParams`) forces the split to save device
+memory; `Some(1)` turns it off.
 
 Distances: Euclidean and cosine. The `"nndescent"`, `"hnsw"` and `"exhaustive"` CPU
 searches also take Manhattan, which PHATE and landmark diffusion maps do not

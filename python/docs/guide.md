@@ -89,6 +89,13 @@ it peaks 40 to 60% below NN-Descent's memory, at similar or longer run time
 depending on the recall you ask for. `"pipnn_gpu"` and `"pipnn_mlx"` do the same with the search
 on the device.
 
+The device NN-Descents, `"nndescent_gpu"` and `"nndescent_mlx"`, split a
+dataset too large for the device's buffers into overlapping k-means clusters,
+build one at a time and merge the subgraphs. That is automatic. To force it,
+for less device memory at the cost of speed, set `n_clusters` in
+`NeighbourParamsGpu` (or `nnd_n_clusters` in `NeighbourParams` for
+`"nndescent_mlx"` on the CPU estimators); `1` never splits.
+
 Default wheels also carry `"rinnd"`, the NN-Descent from
 [rinnd](https://github.com/lmcinnes/rinnd). Its SIMD kernels target x86 (AVX2),
 so on x86 it is worth trying in place of `"nndescent"`. `rinnd_available()` says

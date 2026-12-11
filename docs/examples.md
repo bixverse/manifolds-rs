@@ -681,6 +681,12 @@ params.ann_type = "nndescent_mlx".into();
 let embedding = tsne(data.as_ref(), None, &params, "fft_3k_mlx", 42, 1).unwrap();
 ```
 
+`"nndescent_mlx"` splits data too large for the device into overlapping
+k-means clusters on its own and merges the subgraphs. To force the split for
+less device memory, set `params.nn_params.nnd_n_clusters = Some(4)` (on
+`NearestNeighbourParamsGpu` it is `n_clusters`, for `"nndescent_gpu"` and
+`"nndescent_mlx"` alike).
+
 `umap` also takes `"adam_v06_mlx"`, the umap-learn 0.6 Adam on MLX.
 `densmap` takes `"adam_mlx"` too, `dreams` takes `"fft_3k_mlx"`. den-SNE has
 no MLX path and returns `ManifoldsError::DensityNotSupported`.
