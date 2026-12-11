@@ -16,6 +16,7 @@ Changes to the `manifolds-rs` Python package. The Rust crate it wraps,
   force the device NN-Descent (`"nndescent_gpu"`, `"nndescent_mlx"`) to build in
   k-means clusters, for less device memory. Data too large for the device is
   now split on MLX too. Without a split the build is the same as before.
+- rinnd 0.5.2 for `ann="rinnd"`.
 - ann-search-rs 0.15.0 via the core. `ann="ivf"`, `"kmknn"`, the spectral
   landmarks with up to 200 centroids and `"nndescent_gpu"` on large data can
   differ at the same seed.

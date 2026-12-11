@@ -57,7 +57,7 @@ num-traits = "0.2"
 numpy = "0.29"
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
 rayon = "1.11"
-rinnd-core = { git = "https://github.com/lmcinnes/rinnd", tag = "release-0.4.4", optional = true }
+rinnd-core = { git = "https://github.com/lmcinnes/rinnd", tag = "release-0.5.2", optional = true }
 
 # Profiles are only read from the workspace root, and this is its own workspace,
 # so the library crate's `lto = "thin"` does not reach here. Thin LTO gets

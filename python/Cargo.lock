@@ -4248,8 +4248,8 @@ dependencies = [
 
 [[package]]
 name = "rinnd-core"
-version = "0.1.0"
-source = "git+https://github.com/lmcinnes/rinnd?tag=release-0.4.4#a76aa8a5bc7f4407a6d6d2c8e85c958b307acc31"
+version = "0.5.2"
+source = "git+https://github.com/lmcinnes/rinnd?tag=release-0.5.2#593974fa3ec4db75e6cb34cf65a5e75a50ba255e"
 dependencies = [
  "bytemuck",
  "num-traits",
