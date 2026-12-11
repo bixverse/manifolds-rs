@@ -485,3 +485,22 @@ fn umap_gpu_integration_10_pipnn_mlx_recall() {
     println!("pipnn_mlx: beam 64 recall {wide:.4}");
     assert!(wide >= 0.9, "recall {wide:.4} < 0.9");
 }
+
+/// Test 11: a forced split of the device NN-Descent (k-means partition, one
+/// cluster at a time, merged) still agrees with the exact search
+#[test]
+fn umap_gpu_integration_11_nndescent_forced_split_recall() {
+    let mut anns = vec!["nndescent_gpu"];
+    if MLX_AVAILABLE {
+        anns.push("nndescent_mlx");
+    }
+    let params = NearestNeighbourParamsGpu {
+        n_clusters: Some(4),
+        ..NearestNeighbourParamsGpu::default()
+    };
+    for ann in anns {
+        let recall = device_knn_recall(ann, &params);
+        println!("{ann}: 4 clusters recall {recall:.4}");
+        assert!(recall >= 0.9, "{ann}: recall {recall:.4} < 0.9");
+    }
+}
