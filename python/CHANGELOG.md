@@ -12,6 +12,9 @@ Changes to the `manifolds-rs` Python package. The Rust crate it wraps,
 - `UMAPGpu(optimiser="adam_gpu")` above 100k samples gives different results
   at the same seed: the core relabels nodes along a Hilbert curve.
   `DensMAPGpu` is unchanged.
+- ann-search-rs 0.15.0 via the core. `ann="ivf"`, `"kmknn"`, the spectral
+  landmarks with up to 200 centroids and `"nndescent_gpu"` on large data can
+  differ at the same seed.
 
 ## 0.8.0
 

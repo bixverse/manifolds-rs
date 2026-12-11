@@ -20,6 +20,12 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - `"adam_gpu"` relabels nodes along a Hilbert curve from 100k nodes (not with
   densMAP). Results at the same seed differ from that size up.
 
+**Changes**
+
+- ann-search-rs 0.15.0. IVF, KmKNN and spectral landmarks with up to 200
+  centroids, and `"nndescent_gpu"` on data large enough to split, can differ at
+  the same seed. Other kNN backends can differ by ulps.
+
 ## 0.11.0
 
 **Breaking changes**
