@@ -11,9 +11,10 @@ Requires `manifolds-rs` 0.12.0.
   `"ibumap_mlx"` for `UMAP` and `UMAPGpu`, and `"ibumap_gpu"` for `UMAPGpu`:
   ibUMAP's dense FFT repulsion in place of negative sampling. 2D only; the densMAP
   estimators refuse them.
-- `UMAPGpu(optimiser="adam_gpu")` above 100k samples gives different results
-  at the same seed: the core relabels nodes along a Hilbert curve.
-  `DensMAPGpu` is unchanged.
+- `optimiser="adam_gpu"` (`UMAPGpu`) and, in an mlx build, `"adam_mlx"` (`UMAP`
+  and `UMAPGpu`) give different results at the same seed from 100k samples: the
+  core relabels nodes along a Hilbert curve. The densMAP estimators are
+  unchanged.
 - `NeighbourParamsGpu(n_clusters=...)` and `NeighbourParams(nnd_n_clusters=...)`
   force the device NN-Descent (`"nndescent_gpu"`, `"nndescent_mlx"`) to build in
   k-means clusters, for less device memory. Data too large for the device is
