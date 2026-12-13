@@ -1,6 +1,6 @@
 //! UMAP / densMAP Adam optimiser on MLX. Same maths, hash and edge schedule as
 //! the cubecl version in `training::umap_optimiser_gpu`, so the two agree up to
-//! float rounding.
+//! float rounding while both or neither relabel the nodes ([`HILBERT_MIN_N`]).
 //!
 //! One epoch is three kernels, as on the cubecl path: gradient per node, Adam
 //! step per coordinate, schedule advance per edge. MLX kernels write fresh
@@ -16,6 +16,7 @@ use crate::prelude::*;
 use crate::training::umap_csr::*;
 use crate::training::umap_optimisers::UmapOptimParams;
 use crate::utils::density::{correlation_stats, DENS_EPS};
+use crate::utils::math::hilbert_order;
 
 ////////////
 // Consts //
@@ -31,6 +32,12 @@ const N_EPOCH_PARAMS: usize = 13;
 
 /// Epochs between progress lines at normal verbosity.
 pub(super) const LOG_EVERY: usize = 50;
+
+/// Node count from which the nodes are relabelled along a Hilbert curve, so
+/// graph neighbours sit close in memory. Higher than on the cubecl path: the
+/// relabelling slows the CSR build on the host, and on smaller graphs the
+/// faster epochs do not earn that back.
+const HILBERT_MIN_N: usize = 750_000;
 
 ////////////////////
 // Kernel sources //
@@ -642,6 +649,11 @@ fn dens_update(
 /// densMAP adds a radii kernel and a host round trip on its active epochs,
 /// as on the cubecl path. Computes in `f32` whatever `T` is.
 ///
+/// Without densMAP and from [`HILBERT_MIN_N`] nodes, the nodes are relabelled
+/// along a Hilbert curve over the initial layout before upload and mapped back
+/// on readback. Same result in distribution, but the negative-sampling stream
+/// differs from an unordered run at the same seed.
+///
 /// ### Params
 ///
 /// * `embd` - Initial embedding `[n][n_dim]`, overwritten with the result
@@ -685,10 +697,14 @@ where
                 .collect()
         })
         .collect();
-    let csr = UmapCsrGraph::from_graph(&graph_f32)?;
-    let embd_flat: Vec<f32> = embd
-        .iter()
-        .flat_map(|p| p.iter().map(|x| x.to_f32().unwrap()))
+    // densMAP state is indexed in the input labels, so it keeps them
+    let order = (dens.is_none() && n_dim >= 2 && n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
+    let csr = UmapCsrGraph::from_graph_ordered(&graph_f32, order.as_deref())?;
+    let embd_flat: Vec<f32> = (0..n)
+        .flat_map(|new| {
+            let old = order.as_ref().map_or(new, |o| o[new]);
+            embd[old].iter().map(|x| x.to_f32().unwrap())
+        })
         .collect();
 
     install_error_handler();
@@ -773,9 +789,10 @@ where
 
     eval_all(&[&st.embd], false)?;
     let out = st.embd.as_f32()?;
-    for (i, point) in embd.iter_mut().enumerate() {
-        for (d, coord) in point.iter_mut().enumerate() {
-            *coord = T::from(out[i * n_dim + d]).unwrap();
+    for (new, row) in out.chunks_exact(n_dim).enumerate() {
+        let old = order.as_ref().map_or(new, |o| o[new]);
+        for (coord, &x) in embd[old].iter_mut().zip(row) {
+            *coord = T::from(x).unwrap();
         }
     }
     drop(st);
