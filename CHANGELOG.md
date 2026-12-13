@@ -19,8 +19,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   paper's form of the field) on the CPU with `fft_tsne`, `"ibumap_gpu"` in
   `umap_gpu`, and `"ibumap_mlx"` in `umap` and `umap_gpu` with MLX. 2D only, no densMAP.
   Existing optimisers are unchanged.
-- `"adam_gpu"` relabels nodes along a Hilbert curve from 100k nodes (not with
-  densMAP). Results at the same seed differ from that size up.
+- `"adam_gpu"` and `"adam_mlx"` relabel nodes along a Hilbert curve from 100k
+  nodes (not with densMAP). Results at the same seed differ from that size up.
 - `"nndescent_mlx"` splits data that outgrows the device into k-means clusters,
   as `"nndescent_gpu"` already did. `n_clusters` (`nnd_n_clusters` on the CPU
   params) forces the split; the partition trains with `k_means`. Without a

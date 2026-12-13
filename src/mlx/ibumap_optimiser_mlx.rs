@@ -9,6 +9,7 @@
 //! the count kernel's arithmetic. All `f32`.
 
 use crate::mlx::ffi::*;
+use crate::mlx::umap_optimiser_mlx::HILBERT_MIN_N;
 use crate::prelude::*;
 use crate::training::ibumap_optimiser::*;
 use crate::training::umap_csr::{UmapCsrGraph, GRAD_CLIP_VAL, GRAD_REP_EPS};
@@ -28,10 +29,6 @@ const N_EPOCH_PARAMS: usize = 10;
 
 /// Epochs between progress lines at normal verbosity.
 const PRINT_EVERY: usize = 50;
-
-/// Node count from which the nodes are relabelled along a Hilbert curve, so
-/// graph neighbours sit close in memory. Same threshold as the cubecl path.
-const HILBERT_MIN_N: usize = 100_000;
 
 ////////////////////
 // Kernel sources //

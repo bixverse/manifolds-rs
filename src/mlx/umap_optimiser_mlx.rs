@@ -1,6 +1,6 @@
 //! UMAP / densMAP Adam optimiser on MLX. Same maths, hash and edge schedule as
 //! the cubecl version in `training::umap_optimiser_gpu`, so the two agree up to
-//! float rounding while both or neither relabel the nodes ([`HILBERT_MIN_N`]).
+//! float rounding.
 //!
 //! One epoch is three kernels, as on the cubecl path: gradient per node, Adam
 //! step per coordinate, schedule advance per edge. MLX kernels write fresh
@@ -34,10 +34,11 @@ const N_EPOCH_PARAMS: usize = 13;
 pub(super) const LOG_EVERY: usize = 50;
 
 /// Node count from which the nodes are relabelled along a Hilbert curve, so
-/// graph neighbours sit close in memory. Higher than on the cubecl path: the
-/// relabelling slows the CSR build on the host, and on smaller graphs the
-/// faster epochs do not earn that back.
-const HILBERT_MIN_N: usize = 750_000;
+/// graph neighbours sit close in memory. Same threshold as the cubecl path, so
+/// both draw the same negatives at a given seed. Not tuned for speed: the
+/// relabelling slows the CSR build on the host, which only large graphs earn
+/// back.
+pub(super) const HILBERT_MIN_N: usize = 100_000;
 
 ////////////////////
 // Kernel sources //
