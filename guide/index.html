@@ -1391,6 +1391,12 @@ million single-cell profiles in the
 it peaks 40 to 60% below NN-Descent's memory, at similar or longer run time
 depending on the recall you ask for. <code>"pipnn_gpu"</code> and <code>"pipnn_mlx"</code> do the same with the search
 on the device.</p>
+<p>The device NN-Descents, <code>"nndescent_gpu"</code> and <code>"nndescent_mlx"</code>, split a
+dataset too large for the device's buffers into overlapping k-means clusters,
+build one at a time and merge the subgraphs. That is automatic. To force it,
+for less device memory at the cost of speed, set <code>n_clusters</code> in
+<code>NeighbourParamsGpu</code> (or <code>nnd_n_clusters</code> in <code>NeighbourParams</code> for
+<code>"nndescent_mlx"</code> on the CPU estimators); <code>1</code> never splits.</p>
 <p>Default wheels also carry <code>"rinnd"</code>, the NN-Descent from
 <a href="https://github.com/lmcinnes/rinnd">rinnd</a>. Its SIMD kernels target x86 (AVX2),
 so on x86 it is worth trying in place of <code>"nndescent"</code>. <code>rinnd_available()</code> says

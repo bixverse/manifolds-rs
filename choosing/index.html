@@ -1292,7 +1292,9 @@ quality knob. The optimiser is hogwild, so a fixed seed reproduces only with
 <li><code>UMAP</code>, <code>DensMAP</code>, <code>PaCMAP</code> and <code>LocalMAP</code> pay for the neighbour search and then a cheap
   per-edge update. The parallel Adam optimiser is the default.
   <code>optimiser="sgd_parallel"</code> runs the reference SGD lock-free over all
-  threads, at the price of a different embedding on every run.</li>
+  threads, at the price of a different embedding on every run.
+  <code>optimiser="ibumap"</code> swaps the negative samples for one FFT repulsion
+  field per epoch; <code>UMAPGpu(optimiser="ibumap_gpu")</code> runs it on the device.</li>
 <li><code>NCVis</code> pays for the neighbour search, the PCA start and 50 epochs of
   hogwild SGD. Every edge draws <code>n_negative</code> negatives on average, so that is
   the knob that sets the layout time.</li>

@@ -1427,12 +1427,15 @@ umap-learn 0.6 initialisation). Computed on the CPU either way.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>"adam_gpu"</code> keeps the update on the device, as does
-<code>"adam_v06_gpu"</code> (the umap-learn 0.6 Adam). The CPU names
-(<code>"adam_parallel"</code>, <code>"adam"</code>, <code>"adam_v06"</code>, <code>"sgd"</code>,
-<code>"sgd_parallel"</code>) still work and run the optimisation on the CPU
-after the GPU neighbour search. An mlx build adds <code>"adam_mlx"</code>
-and <code>"adam_v06_mlx"</code> (search on wgpu, optimiser on MLX).</p>
+                <p><code>"adam_gpu"</code> keeps the update on the device, as do
+<code>"adam_v06_gpu"</code> (the umap-learn 0.6 Adam) and <code>"ibumap_gpu"</code>
+(ibUMAP's dense FFT repulsion instead of negative sampling, 2D
+only). The CPU names (<code>"adam_parallel"</code>, <code>"adam"</code>,
+<code>"adam_v06"</code>, <code>"sgd"</code>, <code>"sgd_parallel"</code>, <code>"ibumap"</code>,
+<code>"ibumap_moments"</code>) still work and run the optimisation on the
+CPU after the GPU neighbour search. An mlx build adds
+<code>"adam_mlx"</code>, <code>"adam_v06_mlx"</code> and <code>"ibumap_mlx"</code> (search on
+wgpu, optimiser on MLX).</p>
               </div>
             </td>
             <td>
@@ -1711,8 +1714,8 @@ device alongside the rest of the update.</p>
           </tr>
       </tbody>
     </table>
-        <p>Everything else is as <code>UMAPGpu</code>, bar the <code>"adam_v06"</code> optimisers:
-the umap-learn 0.6 Adam has no density term.</p>
+        <p>Everything else is as <code>UMAPGpu</code>, bar the <code>"adam_v06"</code> and <code>"ibumap"</code>
+optimisers: neither the umap-learn 0.6 Adam nor ibUMAP has a density term.</p>
 
 
 
