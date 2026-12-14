@@ -569,6 +569,10 @@ where
                 UmapOptimiser::AdamMlx => "Adam (MLX)",
                 #[cfg(mlx_available)]
                 UmapOptimiser::AdamV06Mlx => "Adam (umap-learn 0.6, MLX)",
+                #[cfg(feature = "fft_tsne")]
+                UmapOptimiser::Ibumap(_) => "ibUMAP (FFT field repulsion)",
+                #[cfg(mlx_available)]
+                UmapOptimiser::IbumapMlx => "ibUMAP (FFT field repulsion, MLX)",
             },
             umap_params.optim_params.n_epochs,
             n_edges.separate_with_underscores()
@@ -657,6 +661,37 @@ where
                 &umap_params.optim_params,
                 dens_state.as_ref(),
                 seed as u64,
+                verbose,
+            )?;
+        }
+        #[cfg(feature = "fft_tsne")]
+        UmapOptimiser::Ibumap(field) => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "densMAP",
+                    context: "the ibUMAP optimisers",
+                });
+            }
+            crate::training::ibumap_optimiser::optimise_embedding_ibumap(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
+                field,
+                verbose,
+            )?;
+        }
+        #[cfg(mlx_available)]
+        UmapOptimiser::IbumapMlx => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "densMAP",
+                    context: "the ibUMAP optimisers",
+                });
+            }
+            crate::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
                 verbose,
             )?;
         }
@@ -5772,6 +5807,11 @@ where
                 UmapOptimiserGpu::AdamMlx => "Adam (MLX)",
                 #[cfg(mlx_available)]
                 UmapOptimiserGpu::AdamV06Mlx => "Adam (umap-learn 0.6, MLX)",
+                #[cfg(feature = "fft_tsne")]
+                UmapOptimiserGpu::Ibumap(_) => "ibUMAP (FFT field repulsion, CPU)",
+                UmapOptimiserGpu::IbumapGpu => "ibUMAP (FFT field repulsion, GPU)",
+                #[cfg(mlx_available)]
+                UmapOptimiserGpu::IbumapMlx => "ibUMAP (FFT field repulsion, MLX)",
             },
             umap_params.optim_params.n_epochs,
             n_edges.separate_with_underscores()
@@ -5827,6 +5867,70 @@ where
                 seed as u64,
                 verbose,
             )?;
+        }
+        #[cfg(feature = "fft_tsne")]
+        UmapOptimiserGpu::Ibumap(field) => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "densMAP",
+                    context: "the ibUMAP optimisers",
+                });
+            }
+            crate::training::ibumap_optimiser::optimise_embedding_ibumap(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
+                field,
+                verbose,
+            )?;
+        }
+        #[cfg(mlx_available)]
+        UmapOptimiserGpu::IbumapMlx => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "densMAP",
+                    context: "the ibUMAP optimisers",
+                });
+            }
+            crate::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
+                verbose,
+            )?;
+        }
+        UmapOptimiserGpu::IbumapGpu => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "densMAP",
+                    context: "the ibUMAP optimisers",
+                });
+            }
+            let mut embd_f32: Vec<Vec<f32>> = embd
+                .iter()
+                .map(|p| p.iter().map(|&x| x.to_f32().unwrap()).collect())
+                .collect();
+            let graph_adj_f32: Vec<Vec<(usize, f32)>> = graph_adj
+                .iter()
+                .map(|edges| {
+                    edges
+                        .iter()
+                        .map(|&(j, w)| (j, w.to_f32().unwrap()))
+                        .collect()
+                })
+                .collect();
+            crate::training::ibumap_optimiser_gpu::optimise_embedding_ibumap_gpu::<f32>(
+                &mut embd_f32,
+                &graph_adj_f32,
+                &umap_params.optim_params.cast::<f32>(),
+                device,
+                verbose,
+            )?;
+            for (point, src) in embd.iter_mut().zip(&embd_f32) {
+                for (coord, &v) in point.iter_mut().zip(src) {
+                    *coord = T::from(v).unwrap();
+                }
+            }
         }
         #[cfg(mlx_available)]
         UmapOptimiserGpu::AdamV06Mlx => {

@@ -106,9 +106,9 @@ UMAP_INITS: frozenset[str] = INITS | {"recursive"}
 #: axis has the requested standard deviation.
 NCVIS_INITS: frozenset[str] = frozenset({"pca", "random", "ncvis"})
 
-#: GPU UMAP optimisers, from `parse_umap_optimiser_gpu`. `"adam_gpu"` and
-#: `"adam_v06_gpu"` keep the update on the device; the CPU names still work and
-#: pull the embedding back each epoch.
+#: GPU UMAP optimisers, from `parse_umap_optimiser_gpu`. `"adam_gpu"`,
+#: `"adam_v06_gpu"` and `"ibumap_gpu"` keep the update on the device; the CPU
+#: names still work and run the optimisation on the CPU.
 UMAP_OPTIMISERS_GPU: frozenset[str] = frozenset(
     {
         "adam",
@@ -118,16 +118,39 @@ UMAP_OPTIMISERS_GPU: frozenset[str] = frozenset(
         "adam_gpu",
         "adam_v06",
         "adam_v06_gpu",
+        "ibumap",
+        "ibumap_moments",
+        "ibumap_gpu",
     }
-) | (frozenset({"adam_mlx", "adam_v06_mlx"}) if _MLX else frozenset())
+) | (frozenset({"adam_mlx", "adam_v06_mlx", "ibumap_mlx"}) if _MLX else frozenset())
 
-#: UMAP optimisers, from `parse_umap_optimiser`.
+#: UMAP optimisers, from `parse_umap_optimiser`. The ibUMAP names are always
+#: there: the wheel builds the core with `fft_tsne`.
 UMAP_OPTIMISERS: frozenset[str] = frozenset(
-    {"adam", "sgd", "sgd_parallel", "adam_parallel", "adam_v06"}
-) | (frozenset({"adam_mlx", "adam_v06_mlx"}) if _MLX else frozenset())
+    {
+        "adam",
+        "sgd",
+        "sgd_parallel",
+        "adam_parallel",
+        "adam_v06",
+        "ibumap",
+        "ibumap_moments",
+    }
+) | (frozenset({"adam_mlx", "adam_v06_mlx", "ibumap_mlx"}) if _MLX else frozenset())
 
-#: The umap-learn 0.6 Adam optimisers. densMAP rejects them in the core.
-V06_OPTIMISERS: frozenset[str] = frozenset({"adam_v06", "adam_v06_gpu", "adam_v06_mlx"})
+#: Optimisers without a density term: the umap-learn 0.6 Adam and ibUMAP's FFT
+#: field. densMAP rejects them in the core.
+NO_DENSITY_OPTIMISERS: frozenset[str] = frozenset(
+    {
+        "adam_v06",
+        "adam_v06_gpu",
+        "adam_v06_mlx",
+        "ibumap",
+        "ibumap_moments",
+        "ibumap_gpu",
+        "ibumap_mlx",
+    }
+)
 
 #: The SGD optimisers, which drop to `SGD_EPOCHS_LARGE` epochs on large data.
 SGD_OPTIMISERS: frozenset[str] = frozenset({"sgd", "sgd_parallel"})
@@ -213,11 +236,16 @@ class NeighbourParams:
             graph. ``None`` gives ``5 + sqrt(n) / 20``, capped at 64, for
             ``"nndescent"`` (the umap-learn / scanpy rule) and
             ``clamp(round(2 * log10(n)), 3, 12)`` for ``"rinnd"``.
+        nnd_n_clusters: NN-Descent on MLX (``"nndescent_mlx"``). Clusters the
+            build is split into: a k-means partition, built one cluster at a
+            time and merged. Trades speed for memory. ``None`` splits only when
+            the data outgrows the device's largest buffer; ``1`` never splits.
         bt_budget: Ball tree. Fraction of the dataset to visit per query.
         n_list: IVF. Voronoi cells. ``None`` gives ``sqrt(n)``.
         n_probes: IVF. Cells visited per query. ``None`` gives ``sqrt(n_list)``.
-        k_means: IVF and KmKNN. k-means training the centroids, ``"emeans"``
-            or ``"lloyd"``. ``None`` gives e-means.
+        k_means: IVF and KmKNN, and the ``"nndescent_mlx"`` partition. k-means
+            training the centroids, ``"emeans"`` or ``"lloyd"``. ``None`` gives
+            e-means.
         pipnn_r: PiPNN. Maximum out-degree of the graph. ``None`` gives 32.
         pipnn_ef_search: PiPNN. Beam width of the self-query, the recall knob.
             ``None`` gives 64.
@@ -230,6 +258,7 @@ class NeighbourParams:
     ef_search: int | None = None
     delta: int | float | None = None
     nnd_n_trees: int | None = None
+    nnd_n_clusters: int | None = None
     bt_budget: int | float | None = None
     n_list: int | None = None
     n_probes: int | None = None
@@ -254,13 +283,17 @@ class NeighbourParamsGpu:
     Attributes:
         n_list: IVF-GPU. Voronoi cells. ``None`` gives ``sqrt(n)``.
         n_probes: IVF-GPU. Cells visited per query.
-        k_means: IVF-GPU. k-means training the centroids, ``"emeans"`` or
-            ``"lloyd"``. ``None`` gives e-means.
+        k_means: IVF-GPU and the NN-Descent partition. k-means training the
+            centroids, ``"emeans"`` or ``"lloyd"``. ``None`` gives e-means.
         k_build: NN-Descent-GPU. Working degree of the descent. ``None`` gives
             ``1.5 * k``.
         n_tree: NN-Descent-GPU. Trees used to seed the graph.
         delta: NN-Descent-GPU. Convergence threshold.
         rho: NN-Descent-GPU. Sampling rate per iteration.
+        n_clusters: NN-Descent-GPU and MLX. Clusters the build is split into:
+            a k-means partition, built one cluster at a time and merged. Trades
+            speed for device memory. ``None`` splits only when the data
+            outgrows the device's buffer limits; ``1`` never splits.
         pipnn_r: PiPNN. Maximum out-degree of the graph, built on the CPU.
             ``None`` gives 32.
         beam_width: PiPNN. Beam width of the device search, the recall knob.
@@ -274,6 +307,7 @@ class NeighbourParamsGpu:
     n_tree: int | None = None
     delta: int | float | None = None
     rho: int | float | None = None
+    n_clusters: int | None = None
     pipnn_r: int | None = None
     beam_width: int | None = None
 
@@ -312,12 +346,14 @@ class UmapOptim:
             is rarely what you want.
         b: Repulsion curve exponent. See `a`.
         gamma: Weight on the repulsive term.
-        neg_sample_rate: Negative samples drawn per positive edge.
+        neg_sample_rate: Negative samples drawn per positive edge. The ibUMAP
+            optimisers sample none and scale their dense repulsion by it.
         beta1: Adam first-moment decay. The crate uses 0.5 for UMAP rather than
             the usual 0.9. Ignored by ``"adam_v06"`` / ``"adam_v06_gpu"``, which
-            keep umap-learn's constants.
-        beta2: Adam second-moment decay. Ignored by the 0.6 Adam, as `beta1`.
-        eps: Adam denominator epsilon. Ignored by the 0.6 Adam, as `beta1`.
+            keep umap-learn's constants, and by the ibUMAP optimisers, which
+            take plain gradient steps.
+        beta2: Adam second-moment decay. Ignored as `beta1`.
+        eps: Adam denominator epsilon. Ignored as `beta1`.
     """
 
     a: int | float | None = None

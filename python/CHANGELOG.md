@@ -3,6 +3,30 @@
 Changes to the `manifolds-rs` Python package. The Rust crate it wraps,
 `manifolds-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## 0.9.0
+
+Requires `manifolds-rs` 0.12.0.
+
+- `optimiser="ibumap"`, `"ibumap_moments"` and, in an mlx build,
+  `"ibumap_mlx"` for `UMAP` and `UMAPGpu`, and `"ibumap_gpu"` for `UMAPGpu`:
+  ibUMAP's dense FFT repulsion in place of negative sampling. 2D only; the densMAP
+  estimators refuse them.
+- `optimiser="adam_gpu"` (`UMAPGpu`) and, in an mlx build, `"adam_mlx"` (`UMAP`
+  and `UMAPGpu`) give different results at the same seed from 100k samples: the
+  core relabels nodes along a Hilbert curve. The densMAP estimators are
+  unchanged.
+- `NeighbourParamsGpu(n_clusters=...)` and `NeighbourParams(nnd_n_clusters=...)`
+  force the device NN-Descent (`"nndescent_gpu"`, `"nndescent_mlx"`) to build in
+  k-means clusters, for less device memory. Data too large for the device is
+  now split on MLX too. Without a split the build is the same as before.
+- rinnd 0.5.2 for `ann="rinnd"`.
+- ann-search-rs 0.15.0 via the core. `ann="ivf"`, `"kmknn"`, the spectral
+  landmarks with up to 200 centroids and `"nndescent_gpu"` on large data can
+  differ at the same seed.
+- `init="spectral"` now converges on large data. Results differ at the same seed
+  for every estimator that uses it: `UMAP`, `DensMAP` and `ForceAtlas2` by
+  default.
+
 ## 0.8.0
 
 Requires `manifolds-rs` 0.11.0.

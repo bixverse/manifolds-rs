@@ -23,6 +23,7 @@ estimators and scanpy-style `mf.umap(adata)`. Changes live in the
 |---|---|---|
 | [UMAP](https://arxiv.org/abs/1802.03426) | `umap`, `umap_gpu` | default, `gpu` |
 | [densMAP](https://www.nature.com/articles/s41587-020-00801-7) | `densmap`, `densmap_gpu` | default, `gpu` |
+| [ibUMAP](https://arxiv.org/abs/2610.01445) (UMAP with FFT field repulsion) | `umap`, `umap_gpu` with an `"ibumap"` optimiser | `fft_tsne`, `gpu` |
 | [Parametric UMAP](https://arxiv.org/abs/2009.12981) | `parametric_umap`, `train_parametric_umap_model` | `parametric` |
 | t-SNE ([Barnes-Hut](https://arxiv.org/abs/1301.3342), [qd](https://github.com/libscran/qdtsne), [FFT](https://www.nature.com/articles/s41592-018-0308-4)) | `tsne`, `tsne_gpu` | default, `fft_tsne`, `gpu` |
 | [den-SNE](https://www.nature.com/articles/s41587-020-00801-7) | `densne` | default |
@@ -38,17 +39,23 @@ Optimisers and approximations are picked by string:
 
 | What | Options |
 |---|---|
-| UMAP optimiser | `"adam_parallel"` (default), `"adam"`, `"adam_v06"`, `"sgd"`, `"sgd_parallel"`, `"adam_gpu"`, `"adam_v06_gpu"`, `"adam_mlx"`, `"adam_v06_mlx"` |
+| UMAP optimiser | `"adam_parallel"` (default), `"adam"`, `"adam_v06"`, `"sgd"`, `"sgd_parallel"`, `"adam_gpu"`, `"adam_v06_gpu"`, `"adam_mlx"`, `"adam_v06_mlx"`, `"ibumap"`, `"ibumap_moments"`, `"ibumap_gpu"`, `"ibumap_mlx"` |
 | t-SNE repulsion | `"bh"`, `"qd"`, `"fft"`, `"fft_3k"`, `"fft_3k_gpu"`, `"fft_3k_mlx"` |
 | PHATE landmarks | `"spectral"` (default), `"random"`, `"density"`, `"spectral_mlx"` |
 | kNN, CPU | `"nndescent"` (default), `"ivf"` (default for the t-SNE family), `"kmknn"`, `"exhaustive"`, `"hnsw"`, `"pipnn"`, `"annoy"`, `"balltree"` |
 | kNN, wgpu | `"nndescent_gpu"` (default), `"ivf_gpu"` (default for t-SNE), `"pipnn_gpu"`, `"exhaustive_gpu"` |
 | kNN, MLX | `"nndescent_mlx"`, `"ivf_mlx"`, `"pipnn_mlx"`, `"exhaustive_mlx"` |
-| k-means (IVF, KmKNN, spectral landmarks) | `"emeans"` (default), `"lloyd"` |
+| k-means (IVF, KmKNN, spectral landmarks, device NN-Descent partition) | `"emeans"` (default), `"lloyd"` |
+
+`"nndescent_gpu"` and `"nndescent_mlx"` split a dataset that outgrows the
+device's buffers into overlapping k-means clusters, build them one at a time
+and merge the subgraphs. `n_clusters` on `NearestNeighbourParamsGpu`
+(`nnd_n_clusters` on `NearestNeighbourParams`) forces the split to save device
+memory; `Some(1)` turns it off.
 
 Distances: Euclidean and cosine. The `"nndescent"`, `"hnsw"` and `"exhaustive"` CPU
 searches also take Manhattan, which PHATE and landmark diffusion maps do not
-support. Initialisations: spectral (Lanczos), PCA,
+support. Initialisations: spectral, PCA,
 random (NCVis takes PCA, random or the original NCVis start), and for UMAP and densMAP the umap-learn 0.6 recursive one. Synthetic datasets (swiss roll, clusters, branching trajectories) ship
 with the crate for testing.
 
@@ -56,16 +63,16 @@ with the crate for testing.
 
 ```toml
 [dependencies]
-manifolds-rs = { version = "0.10", features = ["gpu"] }
+manifolds-rs = { version = "0.12", features = ["gpu"] }
 ```
 
 Optional features:
 
 - `gpu`: wgpu (Metal, Vulkan, DX12) or CUDA via
   [CubeCL](https://github.com/tracel-ai/cubecl). GPU kNN, GPU Adam for
-  UMAP/densMAP and a device-resident three-kernel FFT t-SNE. `f32` only.
+  UMAP/densMAP, ibUMAP and a device-resident three-kernel FFT t-SNE. `f32` only.
 - `mlx`: Apple Silicon only, experimental. MLX kNN and optimisers. See below.
-- `fft_tsne`: CPU FFT t-SNE (`"fft"`, `"fft_3k"`) via
+- `fft_tsne`: CPU FFT t-SNE (`"fft"`, `"fft_3k"`) and CPU ibUMAP via
   [`rustfft`](https://crates.io/crates/rustfft) and
   [`realfft`](https://crates.io/crates/realfft). Pure Rust, MIT/Apache, no
   system libraries.
@@ -110,7 +117,8 @@ Worked examples for every method, including GPU and parametric UMAP, are in
 The `gpu` feature runs on CubeCL with the wgpu backend by default, so the same
 kernels run on Metal, Vulkan and DX12; pass a `cubecl::Device::Cuda` for CUDA. The
 `*_gpu` entry points move the kNN search to the device, and UMAP's
-`"adam_gpu"` (default) and t-SNE's `"fft_3k_gpu"` move the optimiser too.
+`"adam_gpu"` (default) and `"ibumap_gpu"`, and t-SNE's `"fft_3k_gpu"`, move
+the optimiser too.
 `phate_gpu` also moves the randomised SVD and the k-means of spectral landmark
 selection; the diffusion time, the powering and the MDS stay on the CPU. Device
 limits are queried at runtime, never assumed.
@@ -139,7 +147,7 @@ brew install mlx-c
 ```
 
 ```toml
-manifolds-rs = { version = "0.10", features = ["mlx"] }
+manifolds-rs = { version = "0.12", features = ["mlx"] }
 ```
 
 MLX is not a separate set of entry points. The CPU ones take the MLX names:
@@ -155,7 +163,7 @@ let embedding = umap(data.as_ref(), None, &params, 42, 0)?;
 ```
 
 `umap` and `umap_gpu` also take `"adam_v06_mlx"`, the umap-learn 0.6 Adam on
-MLX. `tsne` and `dreams` take `"fft_3k_mlx"`, as do `tsne_gpu` and `dreams_gpu`
+MLX, and `"ibumap_mlx"`, ibUMAP on MLX. `tsne` and `dreams` take `"fft_3k_mlx"`, as do `tsne_gpu` and `dreams_gpu`
 (search on wgpu, optimiser on MLX). `phate` takes `landmark_method =
 "spectral_mlx"` for the SVD and k-means of the landmark selection, and so does
 `phate_gpu` (search on wgpu, landmark selection on MLX). den-SNE has no MLX path,

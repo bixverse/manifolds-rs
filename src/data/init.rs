@@ -11,6 +11,7 @@ use rand_distr::{Distribution, StandardNormal};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
+use crate::data::spectral_solver::{leading_eigenvectors, Component};
 use crate::data::structures::*;
 use crate::prelude::*;
 use crate::training::ncvis_optimiser::NcvisGraph;
@@ -38,32 +39,6 @@ pub const PCA_RANGE: f64 = 1.0;
 /// `2 * n_comp` components and leaves the rest at the origin, which would pile
 /// thousands of components on top of each other.
 const SPECTRAL_META_MAX_COMPONENTS: usize = 2_000;
-
-/// Relative residual tolerance for the spectral Lanczos solve.
-///
-/// An initialisation only needs the coarse shape of the eigenvectors; the
-/// optimiser moves every point afterwards. A tighter tolerance buys digits
-/// nobody sees at the cost of extra restart cycles on clustered spectra.
-const SPECTRAL_LANCZOS_TOL: f64 = 1e-6;
-
-/// Restart budget for the spectral Lanczos solve.
-///
-/// Graphs with cluster structure converge well within it. Structureless
-/// blocks (a component with no spectral gap below the trivial eigenvalue)
-/// never converge and would otherwise burn every cycle on eigenvectors that
-/// carry no layout information anyway. The result after the budget is still
-/// a usable initialisation.
-const SPECTRAL_LANCZOS_MAX_RESTARTS: usize = 4;
-
-/// Lanczos parameters for the spectral initialisation.
-///
-/// ### Returns
-///
-/// [`LanczosParams`] with a derived basis size and the spectral tolerance and
-/// restart budget.
-fn spectral_lanczos_params() -> LanczosParams {
-    LanczosParams::new(None, SPECTRAL_LANCZOS_MAX_RESTARTS, SPECTRAL_LANCZOS_TOL)
-}
 
 /////////////
 // Helpers //
@@ -126,6 +101,16 @@ where
 // Spectral //
 //////////////
 
+/// Rows sampled to tell a directed graph from a symmetric one.
+///
+/// A graph that is directed by construction is asymmetric in most of its rows,
+/// so a small sample settles it. Not tuned.
+const SYMMETRY_SAMPLE: usize = 1024;
+
+/// Relative weight difference up to which two directions of an edge count as
+/// equal, to allow for `f32` round-off.
+const SYMMETRY_TOL: f64 = 1e-5;
+
 /////////////
 // Helpers //
 /////////////
@@ -134,9 +119,9 @@ where
 ///
 /// One copy of the edges serves the component search, every per-component
 /// solve and the matrix-vector product. Weights stay in the caller's float
-/// type and columns are `u32`, so an f32 graph costs 8 bytes per edge; the
-/// normalisation `D^(-1/2) A D^(-1/2)` is applied inside the matvec rather
-/// than stored.
+/// type and columns are `u32`, so an f32 graph costs 8 bytes per edge.
+/// [`prune_spectral_graph`] turns the weights into `D^(-1/2) A D^(-1/2)` in
+/// place.
 struct SpectralGraph<T> {
     /// Row pointers, `n + 1` long
     indptr: Vec<usize>,
@@ -144,9 +129,9 @@ struct SpectralGraph<T> {
     indices: Vec<u32>,
     /// Weight of each edge
     data: Vec<T>,
-    /// `1 / sqrt(degree)` per vertex, `0` for isolated ones. Empty until
+    /// Square root of each vertex's degree, `0` for isolated ones. Empty until
     /// [`prune_spectral_graph`] fills it.
-    d_inv_sqrt: Vec<f64>,
+    sqrt_degree: Vec<f64>,
 }
 
 /// Build the spectral CSR from a COO graph via a counting sort on rows
@@ -161,7 +146,7 @@ struct SpectralGraph<T> {
 ///
 /// ### Returns
 ///
-/// The graph in CSR form, self-loops and all, with `d_inv_sqrt` still empty.
+/// The graph in CSR form, self-loops and all, with `sqrt_degree` still empty.
 fn spectral_graph_from_coo<T>(graph: &CoordinateList<T>) -> Result<SpectralGraph<T>, ManifoldsError>
 where
     T: ManifoldsFloat,
@@ -200,8 +185,61 @@ where
         indptr,
         indices,
         data,
-        d_inv_sqrt: Vec::new(),
+        sqrt_degree: Vec::new(),
     })
+}
+
+/// Check a sample of rows for edges without an equal reverse edge
+///
+/// ### Params
+///
+/// * `graph` - Graph in CSR form, before pruning
+///
+/// ### Returns
+///
+/// `false` if any sampled edge has no counterpart of the same weight. Repeated
+/// edges can also give `false`.
+fn looks_symmetric<T>(graph: &SpectralGraph<T>) -> bool
+where
+    T: ManifoldsFloat,
+{
+    let n = graph.indptr.len() - 1;
+    let row = |i: usize| {
+        let range = graph.indptr[i]..graph.indptr[i + 1];
+        graph.indices[range.clone()].iter().zip(&graph.data[range])
+    };
+    (0..n)
+        .into_par_iter()
+        .step_by(n.div_ceil(SYMMETRY_SAMPLE).max(1))
+        .all(|i| {
+            row(i).all(|(&j, &w)| {
+                let w = w.to_f64().unwrap();
+                row(j as usize)
+                    .find(|(&k, _)| k as usize == i)
+                    .is_some_and(|(_, r)| (r.to_f64().unwrap() - w).abs() <= SYMMETRY_TOL * w.abs())
+            })
+        })
+}
+
+/// Add the reverse of every edge to a directed graph
+///
+/// ### Params
+///
+/// * `graph` - Directed graph in COO format
+///
+/// ### Returns
+///
+/// `A + A^T`. Edges present in both directions appear twice and sum up.
+fn add_reverse_edges<T>(graph: &CoordinateList<T>) -> CoordinateList<T>
+where
+    T: ManifoldsFloat,
+{
+    CoordinateList {
+        row_indices: [&graph.row_indices[..], &graph.col_indices].concat(),
+        col_indices: [&graph.col_indices[..], &graph.row_indices].concat(),
+        values: [&graph.values[..], &graph.values].concat(),
+        n_samples: graph.n_samples,
+    }
 }
 
 /// Connected-component decomposition of a graph
@@ -224,8 +262,8 @@ struct Components {
 /// component.
 ///
 /// Note this follows edges in the row-to-column direction only. On a symmetric
-/// graph that gives true connected components; on a directed graph, such as the
-/// raw kNN graph PaCMAP passes in, it gives forward reachability.
+/// graph that gives true connected components; on a directed graph it gives
+/// forward reachability.
 ///
 /// ### Params
 ///
@@ -275,24 +313,25 @@ fn find_connected_components<T>(graph: &SpectralGraph<T>) -> Components {
     }
 }
 
-/// Compute the degrees and drop the edges the operator does not use
+/// Drop the edges the operator does not use and normalise the rest
 ///
-/// Degrees sum every edge within the vertex's own component, self-loops
-/// included. The CSR is then compacted in place to the off-diagonal,
-/// within-component edges, so every component's operator reads only its own
+/// The CSR is compacted in place to the off-diagonal, within-component edges,
+/// and degrees sum exactly those, so every component's operator reads only its own
 /// block and no copy of the edges is made. Cross-component edges only exist on
-/// a directed graph, where BFS reachability is asymmetric.
+/// a directed graph, where BFS reachability is asymmetric. What is left is
+/// scaled to `D^(-1/2) A D^(-1/2)`.
 ///
 /// ### Params
 ///
-/// * `graph` - Graph in CSR form; compacted in place, `d_inv_sqrt` filled
+/// * `graph` - Graph in CSR form; compacted and normalised in place,
+///   `sqrt_degree` filled
 /// * `labels` - Component label of each vertex
 fn prune_spectral_graph<T>(graph: &mut SpectralGraph<T>, labels: &[u32])
 where
     T: ManifoldsFloat,
 {
     let n = labels.len();
-    let mut d_inv_sqrt = vec![0.0f64; n];
+    let mut sqrt_degree = vec![0.0f64; n];
     let mut write = 0usize;
     let mut row_start = 0usize;
 
@@ -301,46 +340,49 @@ where
         let mut degree = 0.0f64;
         for idx in row_start..row_end {
             let j = graph.indices[idx] as usize;
-            if labels[j] != labels[i] {
+            if labels[j] != labels[i] || j == i {
                 continue;
             }
             degree += graph.data[idx].to_f64().unwrap();
-            if j != i {
-                graph.indices[write] = graph.indices[idx];
-                graph.data[write] = graph.data[idx];
-                write += 1;
-            }
+            graph.indices[write] = graph.indices[idx];
+            graph.data[write] = graph.data[idx];
+            write += 1;
         }
-        d_inv_sqrt[i] = if degree > 1e-8 {
-            1.0 / degree.sqrt()
-        } else {
-            0.0
-        };
+        sqrt_degree[i] = if degree > 1e-8 { degree.sqrt() } else { 0.0 };
         row_start = row_end;
         graph.indptr[i + 1] = write;
     }
 
     graph.indices.truncate(write);
     graph.data.truncate(write);
-    graph.d_inv_sqrt = d_inv_sqrt;
+
+    for i in 0..n {
+        for idx in graph.indptr[i]..graph.indptr[i + 1] {
+            let d = sqrt_degree[i] * sqrt_degree[graph.indices[idx] as usize];
+            let w = if d > 0.0 {
+                graph.data[idx].to_f64().unwrap() / d
+            } else {
+                0.0
+            };
+            graph.data[idx] = T::from_f64(w).unwrap();
+        }
+    }
+    graph.sqrt_degree = sqrt_degree;
 }
 
 /// Spectral embedding coordinates for one connected component
 ///
-/// Computes the leading eigenvectors of `D^(-1/2) A D^(-1/2)` restricted to
-/// the component, via thick-restarted Lanczos, and skips the trivial top one.
-/// The component is read straight off the shared CSR: `row` maps a local index
-/// to its global row, `col` maps a global column to its local index. For a
-/// single-component graph both are the identity and compile away.
+/// The leading eigenvectors of `D^(-1/2) A D^(-1/2)` restricted to the
+/// component, the trivial top one skipped. See [`leading_eigenvectors`].
 ///
 /// There are two random fallbacks. A component with `n <= n_comp + 1` vertices
 /// is too small for the decomposition and is filled at random wholesale.
-/// Beyond that, Lanczos can converge fewer eigenpairs than were asked for, in
-/// which case only the dimensions it did not supply are filled at random.
+/// Beyond that, the solver can return fewer eigenvectors than were asked for,
+/// in which case only the dimensions it did not supply are filled at random.
 ///
 /// ### Params
 ///
-/// * `graph` - Pruned graph in CSR form
+/// * `graph` - Pruned and normalised graph in CSR form
 /// * `n` - Number of vertices in the component
 /// * `row` - Local index to global row
 /// * `col` - Global column to local index
@@ -373,51 +415,20 @@ where
         return Ok(embedding);
     }
 
-    let SpectralGraph {
-        indptr,
-        indices,
-        data,
-        d_inv_sqrt,
-    } = graph;
-
-    // `D^(-1/2) x` once per product, so the inner loop is a plain gather
-    let mut scaled = vec![0.0f64; n];
-    let matvec = |x: &[f64], y: &mut [f64]| {
-        let prescale = |(a, s): (usize, &mut f64)| *s = d_inv_sqrt[row(a)] * x[a];
-        if n < PARALLEL_VEC_MIN {
-            scaled.iter_mut().enumerate().for_each(prescale);
-        } else {
-            scaled.par_iter_mut().enumerate().for_each(prescale);
-        }
-        let scaled = &scaled;
-        let kernel = |base: usize, y_chunk: &mut [f64]| {
-            for (offset, y_a) in y_chunk.iter_mut().enumerate() {
-                let i = row(base + offset);
-                let mut acc = 0.0;
-                for idx in indptr[i]..indptr[i + 1] {
-                    acc += data[idx].to_f64().unwrap() * scaled[col(indices[idx] as usize)];
-                }
-                *y_a = d_inv_sqrt[i] * acc;
-            }
-        };
-
-        if n < PARALLEL_VEC_MIN {
-            kernel(0, y);
-        } else {
-            y.par_chunks_mut(SPMV_ROW_CHUNK)
-                .enumerate()
-                .for_each(|(chunk, y_chunk)| kernel(chunk * SPMV_ROW_CHUNK, y_chunk));
-        }
+    let component = Component {
+        indptr: &graph.indptr,
+        indices: &graph.indices,
+        data: &graph.data,
+        sqrt_degree: &graph.sqrt_degree,
+        n,
+        row,
+        col,
     };
-
-    let n_eigs = (n_comp + 1).min(n);
-    let ritz = lanczos_thick_restart(n, n_eigs, seed, spectral_lanczos_params(), matvec)?;
+    let vectors = leading_eigenvectors(&component, n_comp, seed)?;
 
     for comp_idx in 0..n_comp {
-        let evec_idx = comp_idx + 1;
-        if evec_idx < ritz.values.len() {
-            let evec = &ritz.vectors[evec_idx * n..(evec_idx + 1) * n];
-            for (i, &v) in evec.iter().enumerate() {
+        if let Some(vector) = vectors.get(comp_idx) {
+            for (i, &v) in vector.iter().enumerate() {
                 embedding[i * n_comp + comp_idx] = T::from_f64(v).unwrap();
             }
         } else {
@@ -933,13 +944,16 @@ where
 /// coordinates. Handles disconnected graphs by placing components separately
 /// and performing spectral embedding within each component.
 ///
+/// The eigensolver needs a symmetric operator, so a directed graph, such as a
+/// raw kNN graph or UMAP's with `mix_weight` below 1, is replaced by `A + A^T`.
+///
 /// Peak memory beyond the caller's graph is one CSR copy of the edges (`u32`
-/// columns, weights in `T`) plus the Lanczos basis, `max(2k + 10, k + 20)`
-/// f64 vectors of length `n` for `k = n_comp + 1`.
+/// columns, weights in `T`) plus three `f32` blocks of `n` rows, 8 columns
+/// wide for up to four dimensions.
 ///
 /// ### Params
 ///
-/// * `graph` - Symmetric weighted graph in COO format
+/// * `graph` - Weighted graph in COO format
 /// * `n_comp` - Number of embedding dimensions
 /// * `seed` - Random seed for reproducibility
 /// * `range` - Optional scaling range (defaults to [`SPECTRAL_RANGE`])
@@ -962,6 +976,9 @@ where
 {
     let range = range.unwrap_or(T::from_f64(SPECTRAL_RANGE).unwrap());
     let mut csr = spectral_graph_from_coo(graph)?;
+    if !looks_symmetric(&csr) {
+        csr = spectral_graph_from_coo(&add_reverse_edges(graph))?;
+    }
     let comps = find_connected_components(&csr);
     prune_spectral_graph(&mut csr, &comps.labels);
 
@@ -1372,7 +1389,7 @@ mod test_init {
     }
 
     #[test]
-    fn test_prune_spectral_graph_drops_self_loops_keeps_degree() {
+    fn test_prune_spectral_graph_ignores_self_loops() {
         // 0 <-> 1 plus a self-loop on 0
         let graph = CoordinateList {
             row_indices: vec![0, 0, 1],
@@ -1388,9 +1405,8 @@ mod test_init {
         assert_eq!(comps.members.len(), 1);
         assert_eq!(csr.indptr, vec![0, 1, 2]);
         assert_eq!(csr.indices, vec![1, 0]);
-        // the self-loop leaves the matrix but still counts towards the degree
-        assert_relative_eq!(csr.d_inv_sqrt[0], 1.0 / 3.0f64.sqrt());
-        assert_relative_eq!(csr.d_inv_sqrt[1], 1.0);
+        assert_relative_eq!(csr.sqrt_degree[0], 1.0);
+        assert_relative_eq!(csr.sqrt_degree[1], 1.0);
     }
 
     #[test]
@@ -1410,8 +1426,8 @@ mod test_init {
 
         assert_eq!(comps.members, vec![vec![0, 2], vec![1], vec![3]]);
         assert_eq!(csr.indices, vec![2]);
-        assert_eq!(csr.d_inv_sqrt[1], 0.0);
-        assert_eq!(csr.d_inv_sqrt[3], 0.0);
+        assert_eq!(csr.sqrt_degree[1], 0.0);
+        assert_eq!(csr.sqrt_degree[3], 0.0);
     }
 
     #[test]

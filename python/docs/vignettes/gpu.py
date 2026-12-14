@@ -62,12 +62,14 @@ mf.gpu_available()
 #
 # - `UMAPGpu` and `DensMAPGpu`: the neighbour search and the optimiser.
 #   `"adam_gpu"` (default) is the parallel Adam on the device, `"adam_v06_gpu"`
-#   the umap-learn 0.6 Adam. The CPU names still work and run the optimiser on
-#   the CPU after a GPU search. Graph construction and initialisation stay on
-#   the CPU. densMAP's density term runs on the device with `"adam_gpu"`; the
-#   radii come back to the host in between so the correlation statistics can
-#   accumulate in float64. The 0.6 Adam has no density term, so `DensMAPGpu`
-#   refuses every `"adam_v06"` name.
+#   the umap-learn 0.6 Adam, `"ibumap_gpu"` ibUMAP's dense FFT repulsion in
+#   place of negative sampling (see the
+#   [UMAP vignette](../umap_pacmap/#ibumap)). The CPU names still work and run
+#   the optimiser on the CPU after a GPU search. Graph construction and
+#   initialisation stay on the CPU. densMAP's density term runs on the device
+#   with `"adam_gpu"`; the radii come back to the host in between so the
+#   correlation statistics can accumulate in float64. Neither the 0.6 Adam nor
+#   ibUMAP has a density term, so `DensMAPGpu` refuses all their names.
 # - `TSNEGpu` and `DREAMSGpu`: the neighbour search always. With
 #   `approx="fft_3k_gpu"` the whole optimisation stays on the device too: the
 #   three-kernel FFT repulsion, with the embedding resident between epochs. The
@@ -90,6 +92,7 @@ panels(
         "UMAPGpu adam_v06_gpu + recursive": mf.UMAPGpu(
             optimiser="adam_v06_gpu", init="recursive"
         ).fit_transform(X),
+        "UMAPGpu ibumap_gpu": mf.UMAPGpu(optimiser="ibumap_gpu").fit_transform(X),
     },
     y,
 )
@@ -132,6 +135,9 @@ X_big32 = X_big.astype(np.float32)
 runs = {
     "UMAP": lambda: mf.UMAP().fit_transform(X_big32),
     "UMAPGpu": lambda: mf.UMAPGpu().fit_transform(X_big32),
+    "UMAPGpu ibumap_gpu": lambda: mf.UMAPGpu(optimiser="ibumap_gpu").fit_transform(
+        X_big32
+    ),
     "TSNE fft_3k": lambda: mf.TSNE(approx="fft_3k").fit_transform(X_big32),
     "TSNEGpu fft_3k_gpu": lambda: mf.TSNEGpu(approx="fft_3k_gpu").fit_transform(
         X_big32
@@ -147,8 +153,9 @@ pl.DataFrame(
 # Both sides get float32 input, so the CPU side is not paying for float64. On
 # the M1 Max these notebooks were executed on, the GPU is two and a half to
 # three times faster for UMAP and t-SNE and about 1.5 times for PHATE, whose
-# diffusion and MDS stay on the CPU. Measure on your own data and hardware
-# before switching.
+# diffusion and MDS stay on the CPU. `"ibumap_gpu"` runs level with
+# `"adam_gpu"` at this size. Measure on your own data and hardware before
+# switching.
 
 # %% [markdown]
 # ## Precision
@@ -197,6 +204,13 @@ idx, dist = mf.knn_graph(X, k=15, ann="nndescent")
 # `"exhaustive_gpu"` is the fourth. A CPU-only name like `"hnsw"` is an error,
 # not a silent fallback. The knobs live in `NeighbourParamsGpu`, a different set
 # from the CPU `NeighbourParams`.
+#
+# `"nndescent_gpu"` and `"nndescent_mlx"` split a dataset that outgrows the
+# device's buffers: k-means partitions it, every point joins its nearest cluster
+# and, while that one has room, its second nearest, and NN-Descent builds one
+# cluster at a time before the subgraphs merge. Below that size nothing changes.
+# `n_clusters` forces the split, to keep device memory down at the cost of
+# speed; `1` turns it off. The partition trains with `k_means`.
 
 # %%
 mf.NeighbourParamsGpu()
@@ -244,6 +258,7 @@ panels(
 # ```python
 # mf.UMAP(ann="nndescent_mlx", optimiser="adam_mlx").fit_transform(X)
 # mf.UMAP(optimiser="adam_v06_mlx", init="recursive").fit_transform(X)
+# mf.UMAP(optimiser="ibumap_mlx").fit_transform(X)
 # mf.DensMAP(optimiser="adam_mlx").fit_transform(X)
 # mf.TSNE(ann="nndescent_mlx", approx="fft_3k_mlx").fit_transform(X)
 # mf.DREAMS(approx="fft_3k_mlx").fit_transform(X)

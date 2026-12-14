@@ -1,16 +1,19 @@
 //! Module containing GPU-accelerated (approximate) nearest neighbour generation
 //! functions used in the different embedding methods.
 
+#[cfg(mlx_available)]
+use ann_search_rs::mlx::clustered_nndescent_mlx::ClusteredBuildParamsMlx;
 use ann_search_rs::prelude::*;
+#[cfg(mlx_available)]
+use ann_search_rs::{
+    build_clustered_knn_graph_mlx, build_exhaustive_index_mlx, build_ivf_index_mlx,
+    build_pipnn_index_mlx, query_exhaustive_index_mlx_self, query_ivf_index_mlx_self,
+    query_pipnn_index_mlx_self,
+};
 use ann_search_rs::{
     build_exhaustive_index_gpu, build_ivf_index_gpu, build_knn_graph_nndescent_gpu,
     build_pipnn_index_gpu, query_exhaustive_index_gpu_self, query_ivf_index_gpu_self,
     query_pipnn_index_gpu_self,
-};
-#[cfg(mlx_available)]
-use ann_search_rs::{
-    build_exhaustive_index_mlx, build_ivf_index_mlx, build_knn_graph_mlx, build_pipnn_index_mlx,
-    query_exhaustive_index_mlx_self, query_ivf_index_mlx_self, query_pipnn_index_mlx_self,
 };
 use cubecl::Device;
 use faer::MatRef;
@@ -67,7 +70,7 @@ pub struct NearestNeighbourParamsGpu<T> {
     /// IVF-GPU: Number of lists to probe. Defaults to `sqrt(n_list)`.
     pub n_probes: Option<usize>,
     /// IVF-GPU: k-means algorithm training the centroids, `"emeans"`
-    /// (default) or `"lloyd"`.
+    /// (default) or `"lloyd"`. Also trains the NNDescent partition.
     pub k_means: String,
     /// NNDescent-GPU: Internal working degree of the descent. If `None`, the
     /// ann-search-rs crate defaults to `1.5 * k` of the requested `k`.
@@ -79,6 +82,12 @@ pub struct NearestNeighbourParamsGpu<T> {
     pub delta: T,
     /// NNDescent-GPU: Sampling rate for the NNDescent iterations.
     pub rho: Option<T>,
+    /// NNDescent-GPU / MLX: clusters the build is split into. `None` splits
+    /// only when the data outgrows the device's buffer limits; `Some(c)` forces
+    /// `c` clusters (k-means partition, built one at a time, then merged),
+    /// trading speed for device memory. `Some(1)` never splits. The partition
+    /// trains with `k_means`.
+    pub n_clusters: Option<usize>,
     /// PiPNN: build parameters (the build runs on the CPU). `None` uses the
     /// ann-search-rs defaults.
     pub pipnn: Option<PipnnParams>,
@@ -114,6 +123,8 @@ where
     /// * `n_tree` - Number of trees for kNN graph initialisation.
     /// * `delta` - Convergence threshold for NNDescent iterations.
     /// * `rho` - Sampling rate for NNDescent iterations.
+    /// * `n_clusters` - Clusters the build is split into. `None` splits only
+    ///   when the device needs it.
     ///
     /// **PiPNN**
     ///
@@ -132,6 +143,7 @@ where
         n_tree: Option<usize>,
         delta: T,
         rho: Option<T>,
+        n_clusters: Option<usize>,
         // pipnn
         pipnn: Option<PipnnParams>,
         beam_width: Option<usize>,
@@ -145,6 +157,7 @@ where
             n_tree,
             delta,
             rho,
+            n_clusters,
             pipnn,
             beam_width,
         }
@@ -171,6 +184,7 @@ where
             n_tree: self.n_tree,
             delta: c(self.delta),
             rho: self.rho.map(c),
+            n_clusters: self.n_clusters,
             pipnn: self.pipnn.clone(),
             beam_width: self.beam_width,
         }
@@ -199,6 +213,7 @@ where
             n_tree: None,
             delta: T::from(0.001).unwrap(),
             rho: None,
+            n_clusters: None,
             // pipnn
             pipnn: None,
             beam_width: None,
@@ -327,11 +342,16 @@ where
                 false,
                 true,
             );
+            let cluster_params = ClusteredBuildParams {
+                n_clusters: params_nn.n_clusters,
+                kmeans: Some(KMeansGpuParams::default().with_algorithm(k_means)),
+                ..ClusteredBuildParams::default()
+            };
             let graph = build_knn_graph_nndescent_gpu::<f32>(
                 data_fp32.as_ref(),
                 &params_nn.dist_metric,
                 Some(knn_params),
-                None,
+                Some(cluster_params),
                 seed,
                 verbosity,
                 device,
@@ -376,7 +396,12 @@ where
         }
         #[cfg(mlx_available)]
         AnnSearchGpu::NNDescentMlx => {
-            let graph = build_knn_graph_mlx(
+            let cluster_params = ClusteredBuildParamsMlx {
+                n_clusters: params_nn.n_clusters,
+                kmeans: Some(KMeansTrainingParams::default().with_algorithm(k_means)),
+                ..ClusteredBuildParamsMlx::default()
+            };
+            let graph = build_clustered_knn_graph_mlx(
                 data_fp32.as_ref(),
                 &params_nn.dist_metric,
                 Some(k),
@@ -386,6 +411,7 @@ where
                 Some(params_fp32.delta),
                 params_fp32.rho,
                 None,
+                Some(cluster_params),
                 seed,
                 verbosity,
             )?;

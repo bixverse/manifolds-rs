@@ -102,6 +102,8 @@ Rough ordering on the same data, dominated by different things:
   per-edge update. The parallel Adam optimiser is the default.
   `optimiser="sgd_parallel"` runs the reference SGD lock-free over all
   threads, at the price of a different embedding on every run.
+  `optimiser="ibumap"` swaps the negative samples for one FFT repulsion
+  field per epoch; `UMAPGpu(optimiser="ibumap_gpu")` runs it on the device.
 - `NCVis` pays for the neighbour search, the PCA start and 50 epochs of
   hogwild SGD. Every edge draws `n_negative` negatives on average, so that is
   the knob that sets the layout time.

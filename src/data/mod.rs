@@ -8,6 +8,7 @@ pub mod init;
 pub mod nearest_neighbours;
 pub mod pacmap_pairs;
 pub mod recursive_init;
+pub(crate) mod spectral_solver;
 pub mod structures;
 pub mod synthetic;
 

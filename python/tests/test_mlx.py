@@ -38,6 +38,7 @@ def test_mlx_knn_drops_self(ann: str, X: np.ndarray) -> None:
     ("name", "kwargs"),
     [
         ("UMAP", {"optimiser": "adam_mlx", "ann": "nndescent_mlx"}),
+        ("UMAP", {"optimiser": "ibumap_mlx"}),
         ("DensMAP", {"optimiser": "adam_mlx"}),
         ("TSNE", {"approx": "fft_3k_mlx"}),
         ("DREAMS", {"approx": "fft_3k_mlx"}),

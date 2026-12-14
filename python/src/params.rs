@@ -260,6 +260,7 @@ where
     p.n_probes = r.get::<usize>("n_probes")?.or(p.n_probes);
     set(&mut p.k_means, r.get::<String>("k_means")?);
     p.nnd_n_trees = r.get::<usize>("nnd_n_trees")?.or(p.nnd_n_trees);
+    p.nnd_n_clusters = r.get::<usize>("nnd_n_clusters")?.or(p.nnd_n_clusters);
     set_pipnn_r(&mut p.pipnn, r.get::<usize>("pipnn_r")?);
     set(&mut p.pipnn_ef_search, r.get::<usize>("pipnn_ef_search")?);
     r.finish()
@@ -1088,6 +1089,7 @@ where
     p.n_tree = r.get::<usize>("n_tree")?.or(p.n_tree);
     set(&mut p.delta, r.float::<T>("delta")?);
     p.rho = r.float::<T>("rho")?.or(p.rho);
+    p.n_clusters = r.get::<usize>("n_clusters")?.or(p.n_clusters);
     set_pipnn_r(&mut p.pipnn, r.get::<usize>("pipnn_r")?);
     p.beam_width = r.get::<usize>("beam_width")?.or(p.beam_width);
     r.finish()

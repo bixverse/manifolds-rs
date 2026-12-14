@@ -11,6 +11,7 @@
 
 use manifolds_rs::data::init::spectral_layout;
 use manifolds_rs::prelude::CoordinateList;
+use manifolds_rs::utils::math::{lanczos_thick_restart, LanczosParams};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 #[cfg(feature = "large_scale_diagnostics")]
@@ -19,9 +20,11 @@ use std::time::Instant;
 /// Neighbours per point in the synthetic graphs, matching the UMAP default.
 const K: usize = 15;
 
-/// Smallest component size that still exercises the parallel Lanczos paths.
+/// Smallest component size that still exercises the coarse start and the
+/// parallel kernels.
 ///
-/// Must stay above `PARALLEL_VEC_MIN` (4096) in `src/utils/math.rs`, and high
+/// Must stay above `COARSE_MIN_VERTICES` (4096) in `src/data/spectral_solver.rs`
+/// and `PARALLEL_VEC_MIN` (4096) in `src/utils/math.rs`, and high
 /// enough above `SPMV_ROW_CHUNK` (512) that the row partition spans many chunks.
 /// Raising those constants means raising this one.
 const PARALLEL_COMPONENT_SIZE: usize = 6_000;
@@ -201,17 +204,22 @@ fn spectral_is_independent_of_thread_count() {
     // result is chunk-agnostic by construction.
     let graph = synthetic_knn_graph(PARALLEL_COMPONENT_SIZE, 4, true, 7);
 
-    let run = |threads: usize| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap()
-            .install(|| spectral_layout(&graph, 2, 42, None, None).unwrap())
-    };
+    // the many-dimensional case makes the small dense algebra large enough for
+    // faer to go parallel, were it allowed to
+    let small = synthetic_knn_graph(1_500, 2, true, 7);
+    for (graph, n_comp) in [(&graph, 2), (&small, 32)] {
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| spectral_layout(graph, n_comp, 42, None, None).unwrap())
+        };
 
-    let (one, three, eight) = (run(1), run(3), run(8));
-    assert_eq!(one, three, "spectral layout varies with the thread count");
-    assert_eq!(three, eight, "spectral layout varies with the thread count");
+        let (one, three, eight) = (run(1), run(3), run(8));
+        assert_eq!(one, three, "spectral layout varies with the thread count");
+        assert_eq!(three, eight, "spectral layout varies with the thread count");
+    }
 }
 
 /// Build a uniform-weight clique on `n` vertices.
@@ -305,6 +313,161 @@ fn spectral_reaches_lanczos_and_is_finite() {
             hi - lo
         );
     }
+}
+
+#[test]
+fn spectral_converges_on_a_strip() {
+    // The leading eigenvectors of a long strip are close to cosines along its
+    // length, with eigenvalues close to 1, so an unconverged solve shows up as
+    // a weak correlation. Covers both the direct and the coarse solver, and a
+    // directed graph, which has to be symmetrised first.
+    let width = 10;
+    for (length, directed) in [(200usize, false), (5_000, false), (2_000, true)] {
+        let mut row_indices = Vec::new();
+        let mut col_indices = Vec::new();
+        for x in 0..length {
+            for y in 0..width {
+                let i = x * width + y;
+                let right = (x + 1 < length).then_some(i + width);
+                let up = (y + 1 < width).then_some(i + 1);
+                for j in right.into_iter().chain(up) {
+                    row_indices.push(i);
+                    col_indices.push(j);
+                    if !directed {
+                        row_indices.push(j);
+                        col_indices.push(i);
+                    }
+                }
+            }
+        }
+        let graph = CoordinateList {
+            values: vec![1.0f64; row_indices.len()],
+            row_indices,
+            col_indices,
+            n_samples: length * width,
+        };
+        let embd = spectral_layout(&graph, 2, 42, None, None).unwrap();
+
+        for d in 0..2 {
+            let (mut uv, mut uu, mut vv) = (0.0, 0.0, 0.0);
+            for (i, row) in embd.iter().enumerate() {
+                let x = ((i / width) as f64 + 0.5) / length as f64;
+                let v = ((d + 1) as f64 * std::f64::consts::PI * x).cos();
+                uv += row[d] * v;
+                uu += row[d] * row[d];
+                vv += v * v;
+            }
+            let corr = (uv / (uu * vv).sqrt()).abs();
+            assert!(
+                corr > 0.98,
+                "length {length}, dimension {d}: correlation {corr}"
+            );
+        }
+    }
+}
+
+/// Symmetric unit-weight graph from undirected edges.
+///
+/// ### Params
+///
+/// * `n` - Number of vertices
+/// * `edges` - Undirected edges, self-loops skipped
+///
+/// ### Returns
+///
+/// The graph in COO format, every edge in both directions.
+fn from_edges(n: usize, edges: &[(usize, usize)]) -> CoordinateList<f64> {
+    let (mut row_indices, mut col_indices) = (Vec::new(), Vec::new());
+    for &(a, b) in edges.iter().filter(|(a, b)| a != b) {
+        row_indices.extend([a, b]);
+        col_indices.extend([b, a]);
+    }
+    CoordinateList {
+        values: vec![1.0; row_indices.len()],
+        row_indices,
+        col_indices,
+        n_samples: n,
+    }
+}
+
+/// Assert that each spectral dimension matches its converged eigenvector.
+///
+/// ### Params
+///
+/// * `graph` - Connected symmetric graph with well separated leading
+///   eigenvalues
+fn assert_matches_eigenvectors(graph: &CoordinateList<f64>) {
+    let n = graph.n_samples;
+    let mut degree = vec![0.0f64; n];
+    for (&i, &w) in graph.row_indices.iter().zip(&graph.values) {
+        degree[i] += w;
+    }
+    let params = LanczosParams::new(Some(100), 200, 1e-10);
+    let reference = lanczos_thick_restart(n, 3, 7, params, |x, y| {
+        y.fill(0.0);
+        for ((&i, &j), &w) in graph
+            .row_indices
+            .iter()
+            .zip(&graph.col_indices)
+            .zip(&graph.values)
+        {
+            y[i] += w * x[j] / (degree[i] * degree[j]).sqrt();
+        }
+    })
+    .unwrap();
+    assert!(reference.converged);
+
+    let centred = |v: Vec<f64>| -> Vec<f64> {
+        let mean = v.iter().sum::<f64>() / n as f64;
+        let norm = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>().sqrt();
+        v.iter().map(|x| (x - mean) / norm).collect()
+    };
+    for seed in [42, 1, 2] {
+        let embd = spectral_layout(graph, 2, seed, Some(1e4), None).unwrap();
+        for d in 0..2 {
+            let a = centred(embd.iter().map(|r| r[d]).collect());
+            let b = centred(reference.vectors[(d + 1) * n..(d + 2) * n].to_vec());
+            let corr: f64 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            assert!(
+                corr.abs() > 0.98,
+                "seed {seed}, dimension {d}, eigenvalues {:?}: correlation {corr}",
+                reference.values
+            );
+        }
+    }
+}
+
+#[test]
+fn spectral_finds_vectors_behind_a_wide_gap() {
+    // Two halves joined by one edge, each split into two looser blocks. The
+    // first eigenvalue sits at 1 and the next one far below, so a filter that
+    // amplifies the first too much loses the second.
+    let (n, block) = (8_000, 2_000);
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut edges = vec![(0, n / 2)];
+    for i in 0..n {
+        let half = i / (n / 2) * (n / 2);
+        let lo = i / block * block;
+        edges.extend((0..20).map(|_| (i, rng.random_range(lo..lo + block))));
+        let across = if half == 0 { 20 } else { 40 };
+        edges.extend((0..across).map(|_| (i, rng.random_range(half..half + n / 2))));
+    }
+    assert_matches_eigenvectors(&from_edges(n, &edges));
+}
+
+#[test]
+fn spectral_finds_small_eigenvalues() {
+    // Four blocks with heavy and unequal mixing, so the wanted eigenvalues are
+    // far from 1 but well clear of the bulk.
+    let (n, block) = (8_000, 2_000);
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut edges = Vec::new();
+    for i in 0..n {
+        let b = i / block;
+        edges.extend((0..20).map(|_| (i, rng.random_range(b * block..(b + 1) * block))));
+        edges.extend((0..20 * (b + 1)).map(|_| (i, rng.random_range(0..n))));
+    }
+    assert_matches_eigenvectors(&from_edges(n, &edges));
 }
 
 #[test]
@@ -447,11 +610,8 @@ fn spectral_handles_unsorted_and_duplicate_edges() {
 }
 
 #[test]
-fn spectral_handles_directed_cross_component_edges() {
-    // A purely directed chain `i -> i-1`. BFS follows row-to-column only, so
-    // every vertex becomes its own component and every edge straddles two
-    // labels. That is the branch in `extract_all_subgraphs` that drops
-    // cross-label edges, which no symmetric graph can reach.
+fn spectral_handles_a_directed_chain() {
+    // `i -> i-1` only: following edges one way reaches nothing from vertex 0
     let n = 20;
     let mut row_indices = Vec::new();
     let mut col_indices = Vec::new();

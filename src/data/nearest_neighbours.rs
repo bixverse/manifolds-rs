@@ -2,6 +2,8 @@
 
 use ann_search_rs::cpu::hnsw::{HnswIndex, HnswState};
 use ann_search_rs::cpu::nndescent::{NNDescent, NNDescentQuery};
+#[cfg(mlx_available)]
+use ann_search_rs::mlx::clustered_nndescent_mlx::ClusteredBuildParamsMlx;
 use ann_search_rs::prelude::*;
 use ann_search_rs::utils::dist::{parse_ann_dist, Dist};
 use ann_search_rs::utils::nndescent_utils::ApplySortedUpdates;
@@ -112,6 +114,11 @@ pub struct NearestNeighbourParams<T> {
     /// default: `5 + sqrt(n) / 20`, capped at 64 (the umap-learn / scanpy rule)
     /// for `"nndescent"`; an external backend applies its own.
     pub nnd_n_trees: Option<usize>,
+    /// NNDescent on MLX: clusters the build is split into. `None` splits only
+    /// when the data outgrows the device's largest buffer; `Some(c)` forces `c`
+    /// clusters (k-means partition, built one at a time, then merged), trading
+    /// speed for memory. `Some(1)` never splits. Ignored by `"nndescent"`.
+    pub nnd_n_clusters: Option<usize>,
     /// BallTree: Proportions of N to search in the BallTree
     pub bt_budget: T,
     /// IVF: Number of lists, clusters to use. If not provided, will default
@@ -120,7 +127,7 @@ pub struct NearestNeighbourParams<T> {
     /// IVF: Number of lists to probe. Defaults to `sqrt(n_list)`.
     pub n_probes: Option<usize>,
     /// IVF / KmKNN: k-means algorithm training the centroids, `"emeans"`
-    /// (default) or `"lloyd"`.
+    /// (default) or `"lloyd"`. Also trains the `"nndescent_mlx"` partition.
     pub k_means: String,
     /// PiPNN: build parameters. `None` uses the ann-search-rs defaults.
     pub pipnn: Option<PipnnParams>,
@@ -159,6 +166,8 @@ impl<T> NearestNeighbourParams<T> {
     /// * `delta` - Early termination criterion.
     /// * `nnd_n_trees` - Trees seeding the graph. `None` for the backend's
     ///   default.
+    /// * `nnd_n_clusters` - `"nndescent_mlx"` only: clusters the build is split
+    ///   into. `None` splits only when the device needs it.
     ///
     /// **BallTree**
     ///
@@ -188,6 +197,7 @@ impl<T> NearestNeighbourParams<T> {
         // nndescent
         delta: T,
         nnd_n_trees: Option<usize>,
+        nnd_n_clusters: Option<usize>,
         // balltree
         bt_budget: T,
         // ivf / kmknn
@@ -207,6 +217,7 @@ impl<T> NearestNeighbourParams<T> {
             ef_search,
             delta,
             nnd_n_trees,
+            nnd_n_clusters,
             bt_budget,
             n_list,
             n_probes,
@@ -240,6 +251,7 @@ where
             // nndescent
             delta: T::from(0.001).unwrap(),
             nnd_n_trees: None,
+            nnd_n_clusters: None,
             // balltree
             bt_budget: T::from(0.1).unwrap(),
             // ivf
@@ -702,7 +714,15 @@ where
         #[cfg(mlx_available)]
         AnnSearch::NNDescentMlx => {
             let data_fp32 = cast_matrix_to_fp32(data);
-            let graph = build_knn_graph_mlx(
+            let cluster_params = ClusteredBuildParamsMlx {
+                n_clusters: params_nn.nnd_n_clusters,
+                kmeans: Some(
+                    KMeansTrainingParams::default()
+                        .with_algorithm(parse_k_means(&params_nn.k_means)),
+                ),
+                ..ClusteredBuildParamsMlx::default()
+            };
+            let graph = build_clustered_knn_graph_mlx(
                 data_fp32.as_ref(),
                 &params_nn.dist_metric,
                 Some(k),
@@ -712,6 +732,7 @@ where
                 params_nn.delta.to_f32(),
                 None,
                 None,
+                Some(cluster_params),
                 seed,
                 verbosity,
             )?;

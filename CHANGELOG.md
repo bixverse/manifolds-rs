@@ -3,6 +3,40 @@
 Changes to the `manifolds-rs` crate. The Python package `manifolds-rs` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.12.0
+
+**Breaking changes**
+
+- `UmapOptimiser` and `UmapOptimiserGpu` gain the ibUMAP variants, so an
+  exhaustive `match` on either needs new arms.
+- `NearestNeighbourParams::new` takes `nnd_n_clusters` after `nnd_n_trees`,
+  `NearestNeighbourParamsGpu::new` takes `n_clusters` after `rho`.
+
+**Features**
+
+- New UMAP optimisers from ibUMAP: negative sampling replaced by a dense
+  repulsive field on an FFT grid. `"ibumap"` and `"ibumap_moments"` (the
+  paper's form of the field) on the CPU with `fft_tsne`, `"ibumap_gpu"` in
+  `umap_gpu`, and `"ibumap_mlx"` in `umap` and `umap_gpu` with MLX. 2D only, no densMAP.
+  Existing optimisers are unchanged.
+- `"adam_gpu"` and `"adam_mlx"` relabel nodes along a Hilbert curve from 100k
+  nodes (not with densMAP). Results at the same seed differ from that size up.
+- `"nndescent_mlx"` splits data that outgrows the device into k-means clusters,
+  as `"nndescent_gpu"` already did. `n_clusters` (`nnd_n_clusters` on the CPU
+  params) forces the split; the partition trains with `k_means`. Without a
+  split the build is the same as before.
+
+**Changes**
+
+- ann-search-rs 0.15.0. IVF, KmKNN and spectral landmarks with up to 200
+  centroids, and `"nndescent_gpu"` on data large enough to split, can differ at
+  the same seed. Other kNN backends can differ by ulps.
+- The `"spectral"` initialisation now converges on large graphs. Results differ
+  at the same seed for every method that uses it: UMAP, densMAP and ForceAtlas2
+  by default.
+- `"spectral"` symmetrises directed graphs first. Affects PaCMAP, LocalMAP and
+  UMAP with `mix_weight` below 1.
+
 ## 0.11.0
 
 **Breaking changes**

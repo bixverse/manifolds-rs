@@ -76,7 +76,45 @@ where
     /// `i < j` filter; `TooManyVertices` / `TooManyEdges` if the graph does
     /// not fit `u32` indices.
     pub fn from_graph(graph: &[Vec<(usize, T)>]) -> Result<Self, ManifoldsError> {
+        Self::from_graph_ordered(graph, None)
+    }
+
+    /// Build a CSR layout from an adjacency-list graph, relabelling the nodes
+    /// on the way.
+    ///
+    /// Node `order[new]` of `graph` becomes node `new` of the CSR, and edges
+    /// are numbered in the new node order. Relabelling here rather than on the
+    /// adjacency list avoids a second copy of the graph.
+    ///
+    /// ### Params
+    ///
+    /// * `graph` - Adjacency list `graph[i] = [(j, w), ...]`. Weights `w` are
+    ///   assumed non-negative.
+    /// * `order` - Optional permutation, `order[new] = old`. `None` keeps the
+    ///   input labels, identical to [`UmapCsrGraph::from_graph`].
+    ///
+    /// ### Returns
+    ///
+    /// A CSR representation in the new labels, with the same errors as
+    /// [`UmapCsrGraph::from_graph`].
+    pub fn from_graph_ordered(
+        graph: &[Vec<(usize, T)>],
+        order: Option<&[usize]>,
+    ) -> Result<Self, ManifoldsError> {
         let n = graph.len();
+        if let Some(order) = order {
+            assert_eq!(order.len(), n, "order must be a permutation of the nodes");
+        }
+        let rank = order.map(|order| {
+            let mut rank = vec![0usize; n];
+            for (new, &old) in order.iter().enumerate() {
+                rank[old] = new;
+            }
+            rank
+        });
+        let old_of = |new: usize| order.map_or(new, |o| o[new]);
+        let new_of = |old: usize| rank.as_ref().map_or(old, |r| r[old]);
+
         if n == 0 {
             return Err(ManifoldsError::NoData);
         }
@@ -89,8 +127,9 @@ where
         // list: at ~10^8 edges that list alone is several GB
         let mut node_edge_offsets = vec![0u32; n + 1];
         let mut n_edges = 0usize;
-        for (i, neighbours) in graph.iter().enumerate() {
-            for &(j, _) in neighbours {
+        for i in 0..n {
+            for &(j, _) in &graph[old_of(i)] {
+                let j = new_of(j);
                 if i < j {
                     node_edge_offsets[i + 1] += 1;
                     node_edge_offsets[j + 1] += 1;
@@ -115,8 +154,9 @@ where
         let mut mu: Vec<T> = Vec::with_capacity(n_edges);
 
         let mut cursor = node_edge_offsets[..n].to_vec();
-        for (i, neighbours) in graph.iter().enumerate() {
-            for &(j, w) in neighbours {
+        for i in 0..n {
+            for &(j, w) in &graph[old_of(i)] {
+                let j = new_of(j);
                 if i < j {
                     let edge_idx = mu.len() as u32;
                     mu.push(w);

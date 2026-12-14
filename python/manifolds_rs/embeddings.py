@@ -27,6 +27,7 @@ from ._params import (
     MDS_METHODS,
     METRICS,
     NCVIS_INITS,
+    NO_DENSITY_OPTIMISERS,
     PACMAP_OPTIMISERS,
     PHATE_LANDMARK_METHODS,
     PHATE_METRICS,
@@ -34,7 +35,6 @@ from ._params import (
     TSNE_APPROX,
     UMAP_INITS,
     UMAP_OPTIMISERS,
-    V06_OPTIMISERS,
     DensParams,
     Fa2Optim,
     NcvisOptim,
@@ -84,7 +84,10 @@ class UMAP(BaseEmbedding):
             umap-learn 0.6 Adam, not with `DensMAP`; with ``init="recursive"``
             it takes the short warm-up umap-learn uses for a good start),
             ``"sgd"`` or ``"sgd_parallel"``. The last is not reproducible run
-            to run. An mlx build adds ``"adam_mlx"`` and ``"adam_v06_mlx"``.
+            to run. ``"ibumap"`` swaps negative sampling for ibUMAP's dense
+            repulsive field on an FFT grid, 2D only and not with `DensMAP`;
+            ``"ibumap_moments"`` is the paper's own form of that field. An mlx
+            build adds ``"adam_mlx"``, ``"adam_v06_mlx"`` and ``"ibumap_mlx"``.
         randomised: Use randomised SVD for the PCA initialisation. No effect
             under spectral or random init.
         init_range: Scale of the initial coordinates. ``None`` lets the core
@@ -179,12 +182,12 @@ class DensMAP(UMAP):
         lambda_: Weight on the density term. ``0`` recovers plain UMAP.
         dens_params: Remaining density knobs. See `DensParams`.
 
-    Everything else is as `UMAP`, bar ``optimiser="adam_v06"`` and
-    ``"adam_v06_mlx"``: the umap-learn 0.6 Adam has no density term.
+    Everything else is as `UMAP`, bar the ``"adam_v06"`` and ``"ibumap"``
+    optimisers: neither the umap-learn 0.6 Adam nor ibUMAP has a density term.
     """
 
     _FN: ClassVar[Callable[..., Any]] = _core.densmap
-    _OPTIMISERS: ClassVar[frozenset[str]] = UMAP_OPTIMISERS - V06_OPTIMISERS
+    _OPTIMISERS: ClassVar[frozenset[str]] = UMAP_OPTIMISERS - NO_DENSITY_OPTIMISERS
 
     @beartype
     def __init__(

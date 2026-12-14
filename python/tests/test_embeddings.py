@@ -178,9 +178,25 @@ def test_recursive_init_differs_from_spectral(
     assert not np.array_equal(recursive, spectral)
 
 
-def test_densmap_refuses_adam_v06_before_the_core(X: np.ndarray) -> None:
+@pytest.mark.parametrize("optimiser", ["ibumap", "ibumap_moments"])
+def test_umap_ibumap_runs_and_reproduces(optimiser: str, X: np.ndarray) -> None:
+    """Both ibUMAP fields reach the core; the optimiser draws no random numbers."""
+    est = mf.UMAP(n_epochs=20, optimiser=optimiser)
+    first = est.fit_transform(X)
+    assert first.shape == (X.shape[0], 2)
+    assert np.isfinite(first).all()
+    assert np.array_equal(first, est.fit_transform(X))
+
+
+def test_umap_ibumap_refuses_3d(X: np.ndarray) -> None:
+    with pytest.raises(ValueError):
+        mf.UMAP(n_components=3, n_epochs=20, optimiser="ibumap").fit_transform(X)
+
+
+@pytest.mark.parametrize("optimiser", ["adam_v06", "ibumap", "ibumap_moments"])
+def test_densmap_refuses_density_free_optimisers(optimiser: str, X: np.ndarray) -> None:
     with pytest.raises(ValueError, match="optimiser"):
-        mf.DensMAP(optimiser="adam_v06").fit_transform(X)
+        mf.DensMAP(optimiser=optimiser).fit_transform(X)
 
 
 @pytest.mark.parametrize("cls", [mf.PaCMAP, mf.LocalMAP])
