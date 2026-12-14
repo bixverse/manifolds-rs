@@ -62,7 +62,8 @@ Feature-gated code, tests, and prelude re-exports are conditional on these; when
 - `src/data/`: graph construction and neighbour indices.
   - `nearest_neighbours.rs` / `nearest_neighbours_gpu.rs`: thin wrapper over `ann-search-rs`. Backends are picked by **string keys**: CPU = `"exhaustive"`, `"kmknn"`, `"balltree"`, `"annoy"`, `"nndescent"`, `"hnsw"`, `"ivf"`, `"pipnn"`; GPU = `"exhaustive_gpu"`, `"ivf_gpu"`, `"nndescent_gpu"`, `"pipnn_gpu"`; MLX (Apple Silicon, `cfg(mlx_available)`) = `"exhaustive_mlx"`, `"ivf_mlx"`, `"nndescent_mlx"`, `"pipnn_mlx"`. The Python wheel adds `"rinnd"` behind its `rinnd` feature. `"nndescent_gpu"` and `"nndescent_mlx"` go through ann-search-rs's clustered builders, which split the data into k-means clusters when it outgrows a device buffer, or into `n_clusters` / `nnd_n_clusters` when set. `ann-search-rs` is 0.15.0. The IVF and KmKNN centroids train with e-means unless `k_means = "lloyd"` (`parse_k_means`). PHATE's and diffusion maps' spectral landmarks have their own `k_means` key on `PhateDiffusionParams` / `DiffusionMapsParams`, also e-means by default.
   - `graph.rs`: fuzzy simplicial set / UMAP graph construction.
-  - `init.rs`: spectral (Lanczos), random, PCA embedding initialisation.
+  - `init.rs`: spectral, random, PCA embedding initialisation.
+  - `spectral_solver.rs`: eigensolver behind the spectral initialisation. Lanczos on small components, coarse start plus Chebyshev-filtered refinement on large ones.
   - `recursive_init.rs`: the umap-learn 0.6 recursive initialisation (`initialisation = "recursive"`, UMAP and densMAP).
   - `pacmap_pairs.rs`: near / mid-near / further pair sampling for PaCMAP and LocalMAP, and `PairCsr`, the per-node pair layout of the fused Adam kernels.
   - `structures.rs`: `CoordinateList<T>` (COO) and other sparse structures.

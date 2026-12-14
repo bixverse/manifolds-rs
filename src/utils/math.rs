@@ -1,7 +1,10 @@
 //! Math helper functions
 
 use ann_search_rs::prelude::SimdDistance;
-use faer::{Mat, MatMut, MatRef, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
+use faer::{Mat, MatMut, MatRef, Par, Side};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, Normal};
@@ -781,6 +784,9 @@ fn basis_expand(
 
 /// Eigen-decompose the leading `size` block of a symmetric matrix, descending.
 ///
+/// Sequential on purpose: faer's parallel path gives different round-off on
+/// different thread counts.
+///
 /// ### Params
 ///
 /// * `h` - Symmetric matrix; only the leading `size` by `size` block is read.
@@ -795,12 +801,24 @@ pub(crate) fn symmetric_eigen_descending(
     size: usize,
 ) -> Result<(Vec<f64>, Mat<f64>), ManifoldsError> {
     let block = Mat::<f64>::from_fn(size, size, |i, j| h[(i, j)]);
-    let eig = block
-        .self_adjoint_eigen(faer::Side::Lower)
-        .map_err(|_| ManifoldsError::FaerEigenError)?;
-
-    let raw_values = eig.S().column_vector();
-    let raw_vectors = eig.U();
+    let mut raw_vectors = Mat::<f64>::zeros(size, size);
+    let mut raw_values = Diag::<f64>::zeros(size);
+    let scratch = self_adjoint_evd_scratch::<f64>(
+        size,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        Default::default(),
+    );
+    self_adjoint_evd(
+        block.as_ref(),
+        raw_values.as_mut(),
+        Some(raw_vectors.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut MemBuffer::new(scratch)),
+        Default::default(),
+    )
+    .map_err(|_| ManifoldsError::FaerEigenError)?;
+    let raw_values = raw_values.column_vector();
 
     let mut order: Vec<usize> = (0..size).collect();
     order.sort_by(|&a, &b| raw_values[b].total_cmp(&raw_values[a]));

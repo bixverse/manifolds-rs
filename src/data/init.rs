@@ -199,8 +199,8 @@ struct Components {
 /// component.
 ///
 /// Note this follows edges in the row-to-column direction only. On a symmetric
-/// graph that gives true connected components; on a directed graph, such as the
-/// raw kNN graph PaCMAP passes in, it gives forward reachability.
+/// graph that gives true connected components; on a directed graph it gives
+/// forward reachability.
 ///
 /// ### Params
 ///
@@ -252,9 +252,8 @@ fn find_connected_components<T>(graph: &SpectralGraph<T>) -> Components {
 
 /// Drop the edges the operator does not use and normalise the rest
 ///
-/// Degrees sum every edge within the vertex's own component, self-loops
-/// included. The CSR is then compacted in place to the off-diagonal,
-/// within-component edges, so every component's operator reads only its own
+/// The CSR is compacted in place to the off-diagonal, within-component edges,
+/// and degrees sum exactly those, so every component's operator reads only its own
 /// block and no copy of the edges is made. Cross-component edges only exist on
 /// a directed graph, where BFS reachability is asymmetric. What is left is
 /// scaled to `D^(-1/2) A D^(-1/2)`.
@@ -278,15 +277,13 @@ where
         let mut degree = 0.0f64;
         for idx in row_start..row_end {
             let j = graph.indices[idx] as usize;
-            if labels[j] != labels[i] {
+            if labels[j] != labels[i] || j == i {
                 continue;
             }
             degree += graph.data[idx].to_f64().unwrap();
-            if j != i {
-                graph.indices[write] = graph.indices[idx];
-                graph.data[write] = graph.data[idx];
-                write += 1;
-            }
+            graph.indices[write] = graph.indices[idx];
+            graph.data[write] = graph.data[idx];
+            write += 1;
         }
         sqrt_degree[i] = if degree > 1e-8 { degree.sqrt() } else { 0.0 };
         row_start = row_end;
@@ -1323,7 +1320,7 @@ mod test_init {
     }
 
     #[test]
-    fn test_prune_spectral_graph_drops_self_loops_keeps_degree() {
+    fn test_prune_spectral_graph_ignores_self_loops() {
         // 0 <-> 1 plus a self-loop on 0
         let graph = CoordinateList {
             row_indices: vec![0, 0, 1],
@@ -1339,8 +1336,7 @@ mod test_init {
         assert_eq!(comps.members.len(), 1);
         assert_eq!(csr.indptr, vec![0, 1, 2]);
         assert_eq!(csr.indices, vec![1, 0]);
-        // the self-loop leaves the matrix but still counts towards the degree
-        assert_relative_eq!(csr.sqrt_degree[0], 3.0f64.sqrt());
+        assert_relative_eq!(csr.sqrt_degree[0], 1.0);
         assert_relative_eq!(csr.sqrt_degree[1], 1.0);
     }
 

@@ -506,6 +506,22 @@ mod test_pacmap_pairs {
     }
 
     #[test]
+    fn test_knn_to_coo_unweighted_is_symmetric() {
+        // 0 and 1 are mutual neighbours, 2 -> 0 is one-directional
+        let graph = knn_to_coo_unweighted::<f64>(&[vec![1], vec![0], vec![0]]);
+        let mut sums = [[0.0; 3]; 3];
+        for ((&i, &j), &w) in graph
+            .row_indices
+            .iter()
+            .zip(&graph.col_indices)
+            .zip(&graph.values)
+        {
+            sums[i][j] += w;
+        }
+        assert_eq!(sums, [[0.0, 2.0, 1.0], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+    }
+
+    #[test]
     fn test_near_pairs_count() {
         let knn = dummy_knn(10, 50);
         let pairs = pairs_for(&knn, 10, 5, 20, 42);
