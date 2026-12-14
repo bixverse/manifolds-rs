@@ -23,6 +23,9 @@ Requires `manifolds-rs` 0.12.0.
 - ann-search-rs 0.15.0 via the core. `ann="ivf"`, `"kmknn"`, the spectral
   landmarks with up to 200 centroids and `"nndescent_gpu"` on large data can
   differ at the same seed.
+- `init="spectral"` now converges on large data. Results differ at the same seed
+  for every estimator that uses it: `UMAP`, `DensMAP` and `ForceAtlas2` by
+  default.
 
 ## 0.8.0
 

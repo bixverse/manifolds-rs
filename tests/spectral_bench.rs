@@ -319,9 +319,10 @@ fn spectral_reaches_lanczos_and_is_finite() {
 fn spectral_converges_on_a_strip() {
     // The leading eigenvectors of a long strip are close to cosines along its
     // length, with eigenvalues close to 1, so an unconverged solve shows up as
-    // a weak correlation. Covers both the direct and the coarse solver.
+    // a weak correlation. Covers both the direct and the coarse solver, and a
+    // directed graph, which has to be symmetrised first.
     let width = 10;
-    for length in [200usize, 5_000] {
+    for (length, directed) in [(200usize, false), (5_000, false), (2_000, true)] {
         let mut row_indices = Vec::new();
         let mut col_indices = Vec::new();
         for x in 0..length {
@@ -330,8 +331,12 @@ fn spectral_converges_on_a_strip() {
                 let right = (x + 1 < length).then_some(i + width);
                 let up = (y + 1 < width).then_some(i + 1);
                 for j in right.into_iter().chain(up) {
-                    row_indices.extend([i, j]);
-                    col_indices.extend([j, i]);
+                    row_indices.push(i);
+                    col_indices.push(j);
+                    if !directed {
+                        row_indices.push(j);
+                        col_indices.push(i);
+                    }
                 }
             }
         }
@@ -605,11 +610,8 @@ fn spectral_handles_unsorted_and_duplicate_edges() {
 }
 
 #[test]
-fn spectral_handles_directed_cross_component_edges() {
-    // A purely directed chain `i -> i-1`. BFS follows row-to-column only, so
-    // every vertex becomes its own component and every edge straddles two
-    // labels. That is the branch in `extract_all_subgraphs` that drops
-    // cross-label edges, which no symmetric graph can reach.
+fn spectral_handles_a_directed_chain() {
+    // `i -> i-1` only: following edges one way reaches nothing from vertex 0
     let n = 20;
     let mut row_indices = Vec::new();
     let mut col_indices = Vec::new();

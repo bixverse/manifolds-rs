@@ -34,8 +34,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - The `"spectral"` initialisation now converges on large graphs. Results differ
   at the same seed for every method that uses it: UMAP, densMAP and ForceAtlas2
   by default.
-- PaCMAP and LocalMAP with `"spectral"` start from a symmetric kNN graph:
-  `knn_to_coo_unweighted` returns each edge in both directions.
+- `"spectral"` symmetrises directed graphs first. Affects PaCMAP, LocalMAP and
+  UMAP with `mix_weight` below 1.
 
 ## 0.11.0
 

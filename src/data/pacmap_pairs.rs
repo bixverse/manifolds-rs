@@ -448,12 +448,8 @@ where
     }
 }
 
-/// Construct a symmetric coordinate-list (COO) sparse graph from kNN indices
-/// with unit weights.
-///
-/// Every neighbour relation adds an edge in both directions, so a mutual pair
-/// appears twice and counts double. The spectral initialisation needs a
-/// symmetric graph, and the raw kNN relation is not.
+/// Construct a coordinate-list (COO) sparse graph from kNN indices with
+/// uniform unit weights.
 ///
 /// ### Params
 ///
@@ -461,7 +457,7 @@ where
 ///
 /// ### Returns
 ///
-/// `CoordinateList<T>` with weight `1.0` on all edges.
+/// `CoordinateList<T>` with uniform weights of `1.0` for all edges.
 pub fn knn_to_coo_unweighted<T>(knn_indices: &[Vec<usize>]) -> CoordinateList<T>
 where
     T: ManifoldsFloat,
@@ -472,9 +468,9 @@ where
 
     for (i, neighbours) in knn_indices.iter().enumerate() {
         for &j in neighbours {
-            row_indices.extend([i, j]);
-            col_indices.extend([j, i]);
-            values.extend([T::one(); 2]);
+            row_indices.push(i);
+            col_indices.push(j);
+            values.push(T::one());
         }
     }
 
@@ -503,22 +499,6 @@ mod test_pacmap_pairs {
         (0..n)
             .map(|i| (0..n).filter(|&j| j != i).cycle().take(k).collect())
             .collect()
-    }
-
-    #[test]
-    fn test_knn_to_coo_unweighted_is_symmetric() {
-        // 0 and 1 are mutual neighbours, 2 -> 0 is one-directional
-        let graph = knn_to_coo_unweighted::<f64>(&[vec![1], vec![0], vec![0]]);
-        let mut sums = [[0.0; 3]; 3];
-        for ((&i, &j), &w) in graph
-            .row_indices
-            .iter()
-            .zip(&graph.col_indices)
-            .zip(&graph.values)
-        {
-            sums[i][j] += w;
-        }
-        assert_eq!(sums, [[0.0, 2.0, 1.0], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
     }
 
     #[test]

@@ -101,6 +101,16 @@ where
 // Spectral //
 //////////////
 
+/// Rows sampled to tell a directed graph from a symmetric one.
+///
+/// A graph that is directed by construction is asymmetric in most of its rows,
+/// so a small sample settles it. Not tuned.
+const SYMMETRY_SAMPLE: usize = 1024;
+
+/// Relative weight difference up to which two directions of an edge count as
+/// equal, to allow for `f32` round-off.
+const SYMMETRY_TOL: f64 = 1e-5;
+
 /////////////
 // Helpers //
 /////////////
@@ -177,6 +187,59 @@ where
         data,
         sqrt_degree: Vec::new(),
     })
+}
+
+/// Check a sample of rows for edges without an equal reverse edge
+///
+/// ### Params
+///
+/// * `graph` - Graph in CSR form, before pruning
+///
+/// ### Returns
+///
+/// `false` if any sampled edge has no counterpart of the same weight. Repeated
+/// edges can also give `false`.
+fn looks_symmetric<T>(graph: &SpectralGraph<T>) -> bool
+where
+    T: ManifoldsFloat,
+{
+    let n = graph.indptr.len() - 1;
+    let row = |i: usize| {
+        let range = graph.indptr[i]..graph.indptr[i + 1];
+        graph.indices[range.clone()].iter().zip(&graph.data[range])
+    };
+    (0..n)
+        .into_par_iter()
+        .step_by(n.div_ceil(SYMMETRY_SAMPLE).max(1))
+        .all(|i| {
+            row(i).all(|(&j, &w)| {
+                let w = w.to_f64().unwrap();
+                row(j as usize)
+                    .find(|(&k, _)| k as usize == i)
+                    .is_some_and(|(_, r)| (r.to_f64().unwrap() - w).abs() <= SYMMETRY_TOL * w.abs())
+            })
+        })
+}
+
+/// Add the reverse of every edge to a directed graph
+///
+/// ### Params
+///
+/// * `graph` - Directed graph in COO format
+///
+/// ### Returns
+///
+/// `A + A^T`. Edges present in both directions appear twice and sum up.
+fn add_reverse_edges<T>(graph: &CoordinateList<T>) -> CoordinateList<T>
+where
+    T: ManifoldsFloat,
+{
+    CoordinateList {
+        row_indices: [&graph.row_indices[..], &graph.col_indices].concat(),
+        col_indices: [&graph.col_indices[..], &graph.row_indices].concat(),
+        values: [&graph.values[..], &graph.values].concat(),
+        n_samples: graph.n_samples,
+    }
 }
 
 /// Connected-component decomposition of a graph
@@ -881,13 +944,16 @@ where
 /// coordinates. Handles disconnected graphs by placing components separately
 /// and performing spectral embedding within each component.
 ///
+/// The eigensolver needs a symmetric operator, so a directed graph, such as a
+/// raw kNN graph or UMAP's with `mix_weight` below 1, is replaced by `A + A^T`.
+///
 /// Peak memory beyond the caller's graph is one CSR copy of the edges (`u32`
 /// columns, weights in `T`) plus three `f32` blocks of `n` rows, 8 columns
 /// wide for up to four dimensions.
 ///
 /// ### Params
 ///
-/// * `graph` - Symmetric weighted graph in COO format
+/// * `graph` - Weighted graph in COO format
 /// * `n_comp` - Number of embedding dimensions
 /// * `seed` - Random seed for reproducibility
 /// * `range` - Optional scaling range (defaults to [`SPECTRAL_RANGE`])
@@ -910,6 +976,9 @@ where
 {
     let range = range.unwrap_or(T::from_f64(SPECTRAL_RANGE).unwrap());
     let mut csr = spectral_graph_from_coo(graph)?;
+    if !looks_symmetric(&csr) {
+        csr = spectral_graph_from_coo(&add_reverse_edges(graph))?;
+    }
     let comps = find_connected_components(&csr);
     prune_spectral_graph(&mut csr, &comps.labels);
 
