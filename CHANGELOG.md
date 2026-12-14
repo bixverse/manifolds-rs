@@ -31,6 +31,11 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - ann-search-rs 0.15.0. IVF, KmKNN and spectral landmarks with up to 200
   centroids, and `"nndescent_gpu"` on data large enough to split, can differ at
   the same seed. Other kNN backends can differ by ulps.
+- The `"spectral"` initialisation now converges on large graphs. Results differ
+  at the same seed for every method that uses it: UMAP, densMAP and ForceAtlas2
+  by default.
+- PaCMAP and LocalMAP with `"spectral"` start from a symmetric kNN graph:
+  `knn_to_coo_unweighted` returns each edge in both directions.
 
 ## 0.11.0
 
