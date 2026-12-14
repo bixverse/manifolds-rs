@@ -19,9 +19,11 @@ use std::time::Instant;
 /// Neighbours per point in the synthetic graphs, matching the UMAP default.
 const K: usize = 15;
 
-/// Smallest component size that still exercises the parallel Lanczos paths.
+/// Smallest component size that still exercises the coarse start and the
+/// parallel kernels.
 ///
-/// Must stay above `PARALLEL_VEC_MIN` (4096) in `src/utils/math.rs`, and high
+/// Must stay above `COARSE_MIN_VERTICES` (4096) in `src/data/spectral_solver.rs`
+/// and `PARALLEL_VEC_MIN` (4096) in `src/utils/math.rs`, and high
 /// enough above `SPMV_ROW_CHUNK` (512) that the row partition spans many chunks.
 /// Raising those constants means raising this one.
 const PARALLEL_COMPONENT_SIZE: usize = 6_000;
@@ -304,6 +306,52 @@ fn spectral_reaches_lanczos_and_is_finite() {
             "embedding dimension {d} collapsed (span {})",
             hi - lo
         );
+    }
+}
+
+#[test]
+fn spectral_converges_on_a_strip() {
+    // The leading eigenvectors of a long strip are close to cosines along its
+    // length, with eigenvalues close to 1, so an unconverged solve shows up as
+    // a weak correlation. Covers both the direct and the coarse solver.
+    let width = 10;
+    for length in [200usize, 2_000] {
+        let mut row_indices = Vec::new();
+        let mut col_indices = Vec::new();
+        for x in 0..length {
+            for y in 0..width {
+                let i = x * width + y;
+                let right = (x + 1 < length).then_some(i + width);
+                let up = (y + 1 < width).then_some(i + 1);
+                for j in right.into_iter().chain(up) {
+                    row_indices.extend([i, j]);
+                    col_indices.extend([j, i]);
+                }
+            }
+        }
+        let graph = CoordinateList {
+            values: vec![1.0f64; row_indices.len()],
+            row_indices,
+            col_indices,
+            n_samples: length * width,
+        };
+        let embd = spectral_layout(&graph, 2, 42, None, None).unwrap();
+
+        for d in 0..2 {
+            let (mut uv, mut uu, mut vv) = (0.0, 0.0, 0.0);
+            for (i, row) in embd.iter().enumerate() {
+                let x = ((i / width) as f64 + 0.5) / length as f64;
+                let v = ((d + 1) as f64 * std::f64::consts::PI * x).cos();
+                uv += row[d] * v;
+                uu += row[d] * row[d];
+                vv += v * v;
+            }
+            let corr = (uv / (uu * vv).sqrt()).abs();
+            assert!(
+                corr > 0.98,
+                "length {length}, dimension {d}: correlation {corr}"
+            );
+        }
     }
 }
 

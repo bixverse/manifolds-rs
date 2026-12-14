@@ -448,8 +448,12 @@ where
     }
 }
 
-/// Construct a coordinate-list (COO) sparse graph from kNN indices with
-/// uniform unit weights.
+/// Construct a symmetric coordinate-list (COO) sparse graph from kNN indices
+/// with unit weights.
+///
+/// Every neighbour relation adds an edge in both directions, so a mutual pair
+/// appears twice and counts double. The spectral initialisation needs a
+/// symmetric graph, and the raw kNN relation is not.
 ///
 /// ### Params
 ///
@@ -457,7 +461,7 @@ where
 ///
 /// ### Returns
 ///
-/// `CoordinateList<T>` with uniform weights of `1.0` for all edges.
+/// `CoordinateList<T>` with weight `1.0` on all edges.
 pub fn knn_to_coo_unweighted<T>(knn_indices: &[Vec<usize>]) -> CoordinateList<T>
 where
     T: ManifoldsFloat,
@@ -468,9 +472,9 @@ where
 
     for (i, neighbours) in knn_indices.iter().enumerate() {
         for &j in neighbours {
-            row_indices.push(i);
-            col_indices.push(j);
-            values.push(T::one());
+            row_indices.extend([i, j]);
+            col_indices.extend([j, i]);
+            values.extend([T::one(); 2]);
         }
     }
 
