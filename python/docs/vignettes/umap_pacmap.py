@@ -130,9 +130,10 @@ panels(
 )
 
 # %% [markdown]
-# Clusters: UMAP pulls apart what PCA leaves overlapping. Swiss roll and
-# trajectory: PCA shows you the continuum, UMAP breaks it into pieces with some
-# bleeding in between. Pick the algorithm for the structure you expect.
+# Clusters: UMAP pulls apart what PCA leaves overlapping. Swiss roll: PCA shows
+# you the roll, UMAP unrolls it into one sheet. Trajectory: PCA shows you the
+# continuum, UMAP breaks it into pieces with some bleeding in between. Pick the
+# algorithm for the structure you expect.
 
 # %% [markdown]
 # ### Pre-computed kNN graphs
@@ -640,7 +641,7 @@ pl.DataFrame(
 # start and the global score collapses to nothing, with a ring of stray points
 # that 50 epochs never pull back in.
 #
-# The original NCVis start lands in between: global 0.08, local unchanged. On
+# The original NCVis start lands in between: global near 0, local unchanged. On
 # a graph that falls apart into clusters, 20 passes of neighbour sums let the
 # components with the largest leading eigenvalue soak up all the variance.
 # Everything else sits near the origin, and the odd straggler is flung far out
