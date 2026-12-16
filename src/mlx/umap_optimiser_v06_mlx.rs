@@ -794,9 +794,10 @@ fn optimise_layout_v06_mlx(
 
 /// Optimise a UMAP embedding with the umap-learn 0.6 Adam on MLX.
 ///
-/// Rescales the initialisation with `rescale_isotropic` on the host, then
-/// runs the layout on the device. Computes in `f32` whatever `T` is. `beta1`,
-/// `beta2` and `eps` in `params` are ignored; the 0.6 constants are fixed.
+/// Puts the initialisation at its force-balance scale on the host
+/// (`rescale_balance`), then runs the layout on the device. Computes in `f32`
+/// whatever `T` is. `beta1`, `beta2` and `eps` in `params` are ignored; the
+/// 0.6 constants are fixed.
 ///
 /// ### Params
 ///
@@ -832,7 +833,6 @@ where
         .iter()
         .flat_map(|p| p.iter().map(|x| x.to_f32().unwrap()))
         .collect();
-    rescale_isotropic(&mut flat, n_dim, params.gamma as f64);
 
     let graph_f32: Vec<Vec<(usize, f32)>> = graph
         .iter()
@@ -854,6 +854,7 @@ where
         neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
         good_init,
     };
+    rescale_balance(&mut flat, n_dim, &csr, &cfg);
     optimise_layout_v06_mlx(&mut flat, n_dim, &csr, &cfg, seed, verbose)?;
 
     for (point, chunk) in embd.iter_mut().zip(flat.chunks_exact(n_dim)) {

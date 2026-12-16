@@ -841,8 +841,8 @@ fn optimise_layout_v06_gpu_large(
 
 /// Optimise a UMAP embedding with the umap-learn 0.6 Adam on the GPU.
 ///
-/// Rescales the initialisation with `rescale_isotropic` on the host, then
-/// runs the layout on the device. `beta1`, `beta2` and `eps` in `params` are
+/// Puts the initialisation at its force-balance scale on the host
+/// (`rescale_balance`), then runs the layout on the device. `beta1`, `beta2` and `eps` in `params` are
 /// ignored; the 0.6 constants are fixed.
 ///
 /// ### Params
@@ -873,8 +873,6 @@ pub fn optimise_embedding_adam_v06_gpu(
     }
     let n_dim = embd[0].len();
     let mut flat: Vec<f32> = embd.iter().flatten().copied().collect();
-    rescale_isotropic(&mut flat, n_dim, params.gamma as f64);
-
     let csr = UmapCsrGraph::from_graph(graph)?;
     let cfg = V06Config {
         a: params.a,
@@ -886,6 +884,7 @@ pub fn optimise_embedding_adam_v06_gpu(
         neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
         good_init,
     };
+    rescale_balance(&mut flat, n_dim, &csr, &cfg);
     optimise_layout_v06_gpu(&mut flat, n_dim, &csr, &cfg, device, seed, verbose)?;
 
     for (point, chunk) in embd.iter_mut().zip(flat.chunks_exact(n_dim)) {

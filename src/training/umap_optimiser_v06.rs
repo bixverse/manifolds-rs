@@ -18,6 +18,7 @@ use crate::training::umap_csr::{
     negative_hash_key, RadialTable, SampleScratch, SampleSource, UmapCsrGraph, ATTR_TABLE_EXP,
     NODE_CHUNK, REP_TABLE_EXP,
 };
+use crate::training::umap_init_balance::{balance_multiplier, BalanceSettings};
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 
 ///////////////
@@ -103,6 +104,24 @@ const V06_TAIL_SPAN: f64 = 0.15;
 
 /// See [`V06_TAIL_SPAN`].
 const V06_TAIL_FLOOR: f64 = 0.05;
+
+/// Fewest directed CSR entries one rayon task of an epoch gets. Coarse levels
+/// of the recursive initialisation hold a few thousand entries, where the
+/// fork-join overhead of finely split tasks outweighs the work; full-size
+/// layouts still split into far more tasks than threads.
+const V06_TASK_ENTRIES: usize = 4_096;
+
+/// Below this many nodes the per-epoch projection order is computed on one
+/// thread and ordered by [`radix_order`]; waking the pool costs more than the
+/// work at the sizes of the coarse levels. Not tuned above that.
+const V06_PAR_SORT_MIN: usize = 262_144;
+
+/// Buckets per pass of [`radix_order`] (11-bit digits, three passes over a
+/// 32-bit key).
+const RADIX_BUCKETS: usize = 1 << 11;
+
+/// Digit mask of [`radix_order`].
+const RADIX_MASK: usize = RADIX_BUCKETS - 1;
 
 /// Quantiles whose span sets the robust spread in [`rescale_isotropic`].
 const V06_RESCALE_QUANTILES: (f64, f64) = (0.05, 0.95);
@@ -281,29 +300,116 @@ where
         .max(f64::MIN_POSITIVE);
     dir.iter_mut().for_each(|x| *x /= norm);
 
-    let proj: Vec<f64> = embd
-        .par_chunks_exact(n_dim)
-        .map(|p| {
-            p.iter()
-                .zip(&dir)
-                .map(|(x, d)| x.to_f64().unwrap() * d)
-                .sum()
-        })
-        .collect();
+    let project = |p: &[T]| -> f64 {
+        p.iter()
+            .zip(&dir)
+            .map(|(x, d)| x.to_f64().unwrap() * d)
+            .sum()
+    };
+    let n = embd.len() / n_dim;
+    let parallel = n >= V06_PAR_SORT_MIN;
+    let proj: Vec<f64> = if parallel {
+        embd.par_chunks_exact(n_dim).map(project).collect()
+    } else {
+        embd.chunks_exact(n_dim).map(project).collect()
+    };
 
-    let mut order: Vec<u32> = (0..proj.len() as u32).collect();
-    // ties broken by index keep the order reproducible
-    order.par_sort_unstable_by(|&i, &j| {
-        proj[i as usize]
-            .total_cmp(&proj[j as usize])
-            .then(i.cmp(&j))
-    });
+    let order = if parallel {
+        // f64 bits mapped so unsigned order is `total_cmp` order, the index
+        // in the low bits: one flat sort, ties by index
+        let mut keys: Vec<u128> = proj
+            .par_iter()
+            .enumerate()
+            .map(|(i, &x)| ((total_order_bits(x) as u128) << 32) | i as u128)
+            .collect();
+        keys.par_sort_unstable();
+        keys.iter().map(|&k| k as u32).collect()
+    } else {
+        radix_order(&proj)
+    };
 
     let mut ranks = vec![0u32; order.len()];
     for (k, &i) in order.iter().enumerate() {
         ranks[i as usize] = k as u32;
     }
     (order, ranks)
+}
+
+/// Bits of an `f64` whose unsigned order is the `total_cmp` order.
+///
+/// ### Params
+///
+/// * `x` - The value
+///
+/// ### Returns
+///
+/// The order-preserving key.
+#[inline(always)]
+fn total_order_bits(x: f64) -> u64 {
+    let bits = x.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    }
+}
+
+/// Indices that sort `values`, by an LSD radix sort on the upper 32 bits of
+/// their order-preserving keys (sign, exponent and 20 mantissa bits).
+///
+/// The sort is stable, so values that agree to that precision keep index
+/// order. Linear in `n`, unlike the comparison sort it replaces on the small
+/// per-epoch orders of the coarse levels.
+///
+/// ### Params
+///
+/// * `values` - Values to order
+///
+/// ### Returns
+///
+/// `order` with `values[order[k]]` non-decreasing.
+fn radix_order(values: &[f64]) -> Vec<u32> {
+    let n = values.len();
+    let mut cur: Vec<(u32, u32)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| ((total_order_bits(x) >> 32) as u32, i as u32))
+        .collect();
+    let mut nxt = vec![(0u32, 0u32); n];
+    for shift in [0u32, 11, 22] {
+        let mut count = [0usize; RADIX_BUCKETS + 1];
+        for &(k, _) in &cur {
+            count[((k >> shift) as usize & RADIX_MASK) + 1] += 1;
+        }
+        if count.contains(&n) {
+            continue;
+        }
+        for b in 0..RADIX_BUCKETS {
+            count[b + 1] += count[b];
+        }
+        for &item in &cur {
+            let b = (item.0 >> shift) as usize & RADIX_MASK;
+            nxt[count[b]] = item;
+            count[b] += 1;
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    cur.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Nodes one rayon task of an epoch gets, so that it holds about
+/// [`V06_TASK_ENTRIES`] CSR entries.
+///
+/// ### Params
+///
+/// * `csr` - Graph in CSR form
+///
+/// ### Returns
+///
+/// The minimum number of nodes per task, at least `1`.
+fn nodes_per_task<T>(csr: &UmapCsrGraph<T>) -> usize {
+    let avg_degree = (csr.csr_other_node.len() / csr.n.max(1)).max(1);
+    (V06_TASK_ENTRIES / avg_degree).max(1)
 }
 
 /// Start of the hard-negative window centred on `center`, clamped to the
@@ -580,13 +686,80 @@ where
     }
     let characteristic = (log_span_sum / n_dim as f64).exp();
     let target = (n as f64).log10() * 3.0 * (gamma + 1.0).log2();
-    let mult = target / characteristic;
+    centre_and_scale(embd, n_dim, &mean, target / characteristic);
+}
 
+/// Centre an embedding and multiply it by one factor.
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `mean` - Per-axis mean `[n_dim]`
+/// * `mult` - Multiplier applied after centring
+fn centre_and_scale<T>(embd: &mut [T], n_dim: usize, mean: &[f64], mult: f64)
+where
+    T: ManifoldsFloat,
+{
     embd.par_chunks_exact_mut(n_dim).for_each(|p| {
         for d in 0..n_dim {
             p[d] = T::from_f64((p[d].to_f64().unwrap() - mean[d]) * mult).unwrap();
         }
     });
+}
+
+/// Centre an initialisation and put it at its force-balance scale, as
+/// umap-learn's `init_rescale="balance"`.
+///
+/// Falls back to [`rescale_isotropic`] when no balance scale exists.
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `csr` - The layout graph
+/// * `cfg` - The layout configuration the run will use
+pub(crate) fn rescale_balance<T>(
+    embd: &mut [T],
+    n_dim: usize,
+    csr: &UmapCsrGraph<T>,
+    cfg: &V06Config<T>,
+) where
+    T: ManifoldsFloat,
+{
+    let n = embd.len() / n_dim.max(1);
+    if n == 0 {
+        return;
+    }
+    let settings = BalanceSettings {
+        a: cfg.a.to_f64().unwrap(),
+        b: cfg.b.to_f64().unwrap(),
+        gamma: cfg.gamma.to_f64().unwrap(),
+        neg_sample_rate: cfg.neg_sample_rate as f64,
+        window: n.min(V06_MIN_NEG_SELECTION_RANGE.max(cfg.neg_selection_range)),
+        neg_scale: HardNegScale::new(cfg.neg_selection_range, n).scale,
+        att_scale: if n <= V06_SMALL_LAYOUT_MAX {
+            V06_SMALL_ATTRACTION_SCALE
+        } else {
+            1.0
+        },
+        clip_max: V06_REP_CLIP_MAX,
+        rep_eps: V06_REP_EPS,
+        neg_period_scale: V06_NEG_PERIOD_SCALE,
+    };
+    match balance_multiplier(embd, n_dim, csr, &settings) {
+        Some(mult) => {
+            let mut mean = vec![0.0f64; n_dim];
+            for p in embd.chunks_exact(n_dim) {
+                for d in 0..n_dim {
+                    mean[d] += p[d].to_f64().unwrap();
+                }
+            }
+            mean.iter_mut().for_each(|m| *m /= n as f64);
+            centre_and_scale(embd, n_dim, &mean, mult);
+        }
+        None => rescale_isotropic(embd, n_dim, cfg.gamma.to_f64().unwrap()),
+    }
 }
 
 /// Run the 0.6 Adam layout on a flat embedding.
@@ -694,6 +867,7 @@ fn optimise_layout_v06_large<T>(
     let rates = csr.firing_rates();
     let max_deg = csr.max_degree();
     let key = negative_hash_key(seed);
+    let task_nodes = nodes_per_task(csr);
 
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
@@ -742,6 +916,7 @@ fn optimise_layout_v06_large<T>(
             window
                 .par_chunks_exact_mut(n_dim)
                 .zip(order.par_iter())
+                .with_min_len(task_nodes)
                 .for_each(|(w, &i)| {
                     let i = i as usize;
                     w.copy_from_slice(&cur[i * n_dim..(i + 1) * n_dim]);
@@ -770,6 +945,7 @@ fn optimise_layout_v06_large<T>(
             .zip(m.par_chunks_mut(NODE_CHUNK * n_dim))
             .zip(v.par_chunks_mut(NODE_CHUNK * n_dim))
             .enumerate()
+            .with_min_len(task_nodes.div_ceil(NODE_CHUNK))
             .for_each_init(
                 || {
                     (
@@ -930,6 +1106,7 @@ fn optimise_layout_v06_small<T>(
         .collect();
 
     let offsets = &csr.node_edge_offsets;
+    let task_nodes = nodes_per_task(csr);
     let mut clocks: Vec<EdgeClock<T>> = csr
         .csr_edge_idx
         .iter()
@@ -964,6 +1141,7 @@ fn optimise_layout_v06_small<T>(
             .par_chunks_exact_mut(n_dim)
             .zip(rows.par_iter_mut())
             .enumerate()
+            .with_min_len(task_nodes)
             .for_each(|(i, (grad, row_clocks))| {
                 grad.iter_mut().for_each(|g| *g = T::zero());
                 let current = &embd_ro[i * n_dim..(i + 1) * n_dim];
@@ -1030,6 +1208,7 @@ fn optimise_layout_v06_small<T>(
         embd.par_iter_mut()
             .zip(grads.par_iter())
             .zip(m.par_iter_mut().zip(v.par_iter_mut()))
+            .with_min_len(task_nodes * n_dim)
             .for_each(|((x, &g), (mi, vi))| {
                 if g != T::zero() {
                     *mi = beta1 * *mi + (T::one() - beta1) * g;
@@ -1052,8 +1231,8 @@ fn optimise_layout_v06_small<T>(
 
 /// Optimise a UMAP embedding with the umap-learn 0.6 Adam.
 ///
-/// Rescales the initialisation with `rescale_isotropic` first, as the 0.6
-/// pipeline does, then runs `optimise_layout_v06`. `beta1`, `beta2` and
+/// Puts the initialisation at its force-balance scale first
+/// ([`rescale_balance`]), as umap-learn does, then runs `optimise_layout_v06`. `beta1`, `beta2` and
 /// `eps` in `params` are ignored; the 0.6 constants are fixed.
 ///
 /// ### Params
@@ -1087,8 +1266,6 @@ where
     let n_dim = embd[0].len();
     let mut flat: Vec<T> = embd.iter().flatten().copied().collect();
 
-    rescale_isotropic(&mut flat, n_dim, params.gamma.to_f64().unwrap());
-
     let csr = UmapCsrGraph::from_graph(graph)?;
     let cfg = V06Config {
         a: params.a,
@@ -1100,6 +1277,7 @@ where
         neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
         good_init,
     };
+    rescale_balance(&mut flat, n_dim, &csr, &cfg);
     optimise_layout_v06(&mut flat, n_dim, &csr, &cfg, seed, verbose)?;
 
     for (point, chunk) in embd.iter_mut().zip(flat.chunks_exact(n_dim)) {
