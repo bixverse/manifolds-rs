@@ -1,12 +1,16 @@
 //! Host-side pieces shared by the parallel CPU and device-resident UMAP Adam
 //! optimisers (cubecl and MLX): the CSR layout of the graph, the gradient
-//! constants, the per-epoch Adam schedule, and CPU mirrors of the kernels for
-//! the unit tests.
+//! constants, the stateless edge sampling and radial coefficient tables of
+//! the pipelined CPU passes, the per-epoch Adam schedule, and CPU mirrors of
+//! the kernels for the unit tests.
+
+use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::training::umap_optimisers::UmapOptimParams;
 #[cfg(all(test, any(feature = "gpu", mlx_available)))]
 use crate::utils::density::DENS_EPS;
+use crate::utils::prefetch::prefetch_read;
 
 ////////////
 // Consts //
@@ -206,6 +210,356 @@ where
     }
 }
 
+/////////////////////////////
+// Stateless edge sampling //
+/////////////////////////////
+
+/// Fractional bits of the fixed-point edge firing rates: a rate of
+/// `1 << RATE_BITS` is one firing per epoch.
+pub(crate) const RATE_BITS: u32 = 31;
+
+/// Mantissa bits that index a [`RadialTable`] within one octave of squared
+/// distance. Not tuned: `2^7` bins per octave keep the interpolation error
+/// far below the sampling noise and a table small enough for L1.
+const TABLE_BITS: u32 = 7;
+
+/// Biased `f32` exponents covered by the attraction tables, squared
+/// distances in `[2^-30, 2^10)`. Graph neighbours sit inside it; outside,
+/// the coefficient is computed directly.
+pub(crate) const ATTR_TABLE_EXP: (u32, u32) = (97, 137);
+
+/// Biased `f32` exponents covered by the repulsion tables, squared distances
+/// in `[2^-40, 2^20)`.
+pub(crate) const REP_TABLE_EXP: (u32, u32) = (87, 147);
+
+/// Nodes per rayon task in the pipelined per-node passes. Each task runs its
+/// nodes through a two-stage pipeline, so it wants enough nodes to keep that
+/// full, and few enough to balance across cores. Not tuned.
+pub(crate) const NODE_CHUNK: usize = 64;
+
+/// Increment of the Weyl sequence that draws a node's negatives, `2^32`
+/// over the golden ratio.
+pub(crate) const WEYL_STEP: u32 = 0x9e37_79b9;
+
+/// Salt mixed into the seed for the negative-sample hash key, so it does not
+/// share a stream with seeded generators.
+const HASH_SALT: u32 = 0x6a09_e667;
+
+/// 32-bit integer hash (Wellons' lowbias32). All arithmetic is wrapping
+/// `u32`, so the device kernels reproduce it exactly.
+///
+/// ### Params
+///
+/// * `x` - Input
+///
+/// ### Returns
+///
+/// The hash.
+#[inline(always)]
+pub(crate) fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+/// Key of the negative-sample hash for a seed.
+///
+/// ### Params
+///
+/// * `seed` - Random seed
+///
+/// ### Returns
+///
+/// The key mixed into every node's negative stream.
+pub(crate) fn negative_hash_key(seed: u64) -> u32 {
+    hash32((seed ^ (seed >> 32)) as u32 ^ HASH_SALT)
+}
+
+/// Start of a node's negative Weyl sequence in an epoch.
+///
+/// ### Params
+///
+/// * `key` - Key from [`negative_hash_key`]
+/// * `node` - Source node
+/// * `epoch` - Epoch
+///
+/// ### Returns
+///
+/// The sequence state before the first draw.
+#[inline(always)]
+pub(crate) fn weyl_start(key: u32, node: u32, epoch: u32) -> u32 {
+    hash32(hash32(key ^ node) ^ epoch)
+}
+
+/// Fixed-point firing rate of an edge,
+/// `ceil(min(1, 1 / epochs_per_sample) * 2^RATE_BITS)`. Rounding up keeps
+/// edges whose firings fall exactly on an epoch on time.
+///
+/// ### Params
+///
+/// * `epochs_per_sample` - Sampling period of the edge
+///
+/// ### Returns
+///
+/// The rate, `0` for an edge that never fires.
+pub(crate) fn firing_rate(epochs_per_sample: f64) -> u32 {
+    if epochs_per_sample <= 0.0 {
+        return 0;
+    }
+    ((1.0 / epochs_per_sample).min(1.0) * (1u64 << RATE_BITS) as f64).ceil() as u32
+}
+
+/// Whether an edge fires in `epoch >= 1`: it has fired `floor(epoch * r)`
+/// times by the end of the epoch, so it fires when the fractional part of
+/// `epoch * r` is below `r`.
+///
+/// ### Params
+///
+/// * `rate` - Fixed-point firing rate from [`firing_rate`]
+/// * `epoch` - Epoch
+///
+/// ### Returns
+///
+/// `true` if the edge fires.
+#[inline(always)]
+pub(crate) fn fires(rate: u32, epoch: u64) -> bool {
+    (epoch * rate as u64) & ((1u64 << RATE_BITS) - 1) < rate as u64
+}
+
+/// Negatives drawn at an edge's `fired`-th firing: every negative due since
+/// the previous firing at `c = num / den` per firing, the first due one
+/// interval in. Integer arithmetic, so the device kernels count the same.
+///
+/// ### Params
+///
+/// * `fired` - Firing count of the edge, from 1
+/// * `num`, `den` - Mean negatives per firing as a fraction
+///
+/// ### Returns
+///
+/// `floor(k c) - floor((k - 1) c)`, one fewer at the first firing.
+#[inline(always)]
+fn negatives_for_firing(fired: u64, num: u64, den: u64) -> usize {
+    let count = fired * num / den - (fired - 1) * num / den;
+    count.saturating_sub((fired == 1) as u64) as usize
+}
+
+/// A gradient coefficient tabulated over squared distance, indexed by the
+/// bits of the `f32` squared distance: the exponent picks the octave, the top
+/// [`TABLE_BITS`] mantissa bits the bin, the rest interpolate.
+pub(crate) struct RadialTable {
+    /// `(exp_hi - exp_lo) * (2^TABLE_BITS + 1)` values, octave-major
+    values: Vec<f32>,
+    /// First biased exponent covered
+    exp_lo: u32,
+    /// One past the last biased exponent covered
+    exp_hi: u32,
+}
+
+impl RadialTable {
+    /// Tabulate `f` over the octaves `exp`.
+    ///
+    /// ### Params
+    ///
+    /// * `exp` - Biased `f32` exponent range `[lo, hi)`
+    /// * `f` - Coefficient as a function of squared distance
+    ///
+    /// ### Returns
+    ///
+    /// The table.
+    pub(crate) fn new(exp: (u32, u32), f: impl Fn(f64) -> f64) -> Self {
+        let bins = 1usize << TABLE_BITS;
+        let mut values = Vec::with_capacity((exp.1 - exp.0) as usize * (bins + 1));
+        for e in exp.0..exp.1 {
+            let power = 2f64.powi(e as i32 - 127);
+            for k in 0..=bins {
+                values.push(f(power * (1.0 + k as f64 / bins as f64)) as f32);
+            }
+        }
+        Self {
+            values,
+            exp_lo: exp.0,
+            exp_hi: exp.1,
+        }
+    }
+
+    /// Coefficient at squared distance `t`, from the table where it covers
+    /// `t` and from `direct` elsewhere.
+    ///
+    /// ### Params
+    ///
+    /// * `t` - Squared distance, non-negative
+    /// * `direct` - Exact coefficient, for `t` outside the table
+    ///
+    /// ### Returns
+    ///
+    /// The coefficient.
+    #[inline(always)]
+    pub(crate) fn coeff<T: ManifoldsFloat>(&self, t: T, direct: impl Fn(f64) -> f64) -> T {
+        let bits = t.to_f32().unwrap().to_bits();
+        let e = bits >> 23;
+        if e < self.exp_lo || e >= self.exp_hi {
+            return T::from_f64(direct(t.to_f64().unwrap())).unwrap();
+        }
+        let shift = 23 - TABLE_BITS;
+        let mant = bits & 0x7f_ffff;
+        let off = (e - self.exp_lo) as usize * ((1 << TABLE_BITS) + 1) + (mant >> shift) as usize;
+        let frac = (mant & ((1 << shift) - 1)) as f32 * (1.0 / (1u32 << shift) as f32);
+        let (lo, hi) = (self.values[off], self.values[off + 1]);
+        T::from_f32(lo + frac * (hi - lo)).unwrap()
+    }
+}
+
+/// Per-thread scratch of a pipelined per-node pass: the resolved samples of
+/// two nodes, so the next node's rows are prefetched while the current one's
+/// forces are computed.
+pub(crate) struct SampleScratch {
+    /// CSR positions of the edges that fire, per pipeline slot
+    pub fired: [Vec<u32>; 2],
+    /// Negative-sample rows, per pipeline slot
+    pub neg: [Vec<u32>; 2],
+    /// `(n_fired, n_neg)` per pipeline slot
+    pub counts: [(usize, usize); 2],
+}
+
+impl SampleScratch {
+    /// Scratch for nodes of degree up to `max_deg`.
+    ///
+    /// ### Params
+    ///
+    /// * `max_deg` - Largest node degree of the graph
+    /// * `neg_per_firing` - Mean negatives per firing as `(num, den)`
+    ///
+    /// ### Returns
+    ///
+    /// Zeroed scratch.
+    pub(crate) fn new(max_deg: usize, neg_per_firing: (u32, u32)) -> Self {
+        // one firing draws at most floor(num / den) + 1 negatives
+        let n_neg = max_deg * ((neg_per_firing.0 / neg_per_firing.1) as usize + 1);
+        Self {
+            fired: [vec![0; max_deg], vec![0; max_deg]],
+            neg: [vec![0; n_neg], vec![0; n_neg]],
+            counts: [(0, 0); 2],
+        }
+    }
+}
+
+/// Everything a pipelined pass reads to resolve one node's samples for an
+/// epoch: which edges fire, how many negatives they draw and where those
+/// land.
+pub(crate) struct SampleSource<'a, T> {
+    /// CSR row pointers `[n + 1]`
+    pub offsets: &'a [u32],
+    /// Other endpoint per CSR entry
+    pub targets: &'a [u32],
+    /// Fixed-point firing rate per CSR entry
+    pub rates: &'a [u32],
+    /// Mean negatives per firing as `(num, den)`
+    pub neg_per_firing: (u32, u32),
+    /// `true`: every firing draws negatives; `false`: only firings of edges
+    /// to a higher-numbered node do
+    pub all_draw: bool,
+    /// Key from [`negative_hash_key`]
+    pub key: u32,
+    /// Flat positions the neighbour rows index
+    pub pts: &'a [T],
+    /// Flat positions the negative rows index
+    pub neg_pts: &'a [T],
+    /// Embedding dimension
+    pub n_dim: usize,
+}
+
+impl<T> SampleSource<'_, T> {
+    /// Resolve `node`'s samples for `epoch` into `slot`, prefetching every
+    /// row they will read.
+    ///
+    /// Negatives are a Weyl sequence started at [`weyl_start`], each draw
+    /// mapped to the `x / 2^32` quantile of `[start, start + span)` in
+    /// `neg_pts`.
+    ///
+    /// ### Params
+    ///
+    /// * `sc` - Scratch to write into
+    /// * `slot` - Pipeline slot, `0` or `1`
+    /// * `node` - Source node
+    /// * `epoch` - Epoch; nothing fires in epoch `0`
+    /// * `start` - First negative row
+    /// * `span` - Number of candidate negative rows
+    #[inline(always)]
+    pub(crate) fn resolve(
+        &self,
+        sc: &mut SampleScratch,
+        slot: usize,
+        node: usize,
+        epoch: u64,
+        start: usize,
+        span: u64,
+    ) {
+        let (s, e) = (self.offsets[node] as usize, self.offsets[node + 1] as usize);
+        let fired = &mut sc.fired[slot];
+        let mut n_fired = 0;
+        if epoch >= 1 {
+            // branch-free compaction: whether an edge fires is close to
+            // random, so a branch here mispredicts
+            for p in s..e {
+                fired[n_fired] = p as u32;
+                n_fired += fires(self.rates[p], epoch) as usize;
+            }
+        }
+        let mut total = 0;
+        for &p in &fired[..n_fired] {
+            let row = self.targets[p as usize] as usize;
+            prefetch_read(&self.pts[row * self.n_dim]);
+            if self.all_draw || row > node {
+                let count = (epoch * self.rates[p as usize] as u64) >> RATE_BITS;
+                let (num, den) = self.neg_per_firing;
+                total += negatives_for_firing(count, num as u64, den as u64);
+            }
+        }
+        let mut x = weyl_start(self.key, node as u32, epoch as u32);
+        let neg = &mut sc.neg[slot];
+        for slot_neg in &mut neg[..total] {
+            x = x.wrapping_add(WEYL_STEP);
+            let row = start + ((x as u64 * span) >> 32) as usize;
+            *slot_neg = row as u32;
+            prefetch_read(&self.neg_pts[row * self.n_dim]);
+        }
+        sc.counts[slot] = (n_fired, total);
+    }
+}
+
+impl<T> UmapCsrGraph<T>
+where
+    T: ManifoldsFloat,
+{
+    /// Fixed-point firing rate of every CSR entry, in CSR order.
+    ///
+    /// ### Returns
+    ///
+    /// `firing_rate(epochs_per_sample)` of each entry's edge.
+    pub(crate) fn firing_rates(&self) -> Vec<u32> {
+        self.csr_edge_idx
+            .par_iter()
+            .map(|&e| firing_rate(self.epochs_per_sample[e as usize].to_f64().unwrap()))
+            .collect()
+    }
+
+    /// Largest number of CSR entries of any node.
+    ///
+    /// ### Returns
+    ///
+    /// The maximum degree.
+    pub(crate) fn max_degree(&self) -> usize {
+        self.node_edge_offsets
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 //////////////////////
 // Adam LR schedule //
 //////////////////////
@@ -219,17 +573,18 @@ where
 ///
 /// * `params` - Adam and UMAP hyperparameters
 /// * `epoch` - Current epoch index (0-based)
+/// * `n_epochs` - Total epochs of the run
 ///
 /// ### Returns
 ///
 /// `(lr_alpha, epsc)`: the fused step size and the bias-corrected
 /// `sqrt(1 - beta2^t) * eps`.
-pub fn adam_epoch_scalars<T>(params: &UmapOptimParams<T>, epoch: usize) -> (T, T)
+pub fn adam_epoch_scalars<T>(params: &UmapOptimParams<T>, epoch: usize, n_epochs: usize) -> (T, T)
 where
     T: ManifoldsFloat,
 {
     let one = T::one();
-    let lr_alpha = params.lr * (one - T::from(epoch).unwrap() / T::from(params.n_epochs).unwrap());
+    let lr_alpha = params.lr * (one - T::from(epoch).unwrap() / T::from(n_epochs).unwrap());
     let t = T::from(epoch + 1).unwrap();
     let beta1t = params.beta1.powf(t);
     let beta2t = params.beta2.powf(t);
@@ -241,32 +596,6 @@ where
 /////////////////////////////
 // CPU equivalence testers //
 /////////////////////////////
-
-/// Splitmix-style host-side hash matching the device negative-sampling hash
-/// (cubecl `gpu_hash_neg`, MLX `hash_neg`) bit-for-bit. Kept in sync manually
-/// so the CPU reference reproduces the same negative samples.
-#[cfg(all(test, any(feature = "gpu", mlx_available)))]
-#[inline]
-pub(crate) fn cpu_hash_neg(
-    seed: u32,
-    node: u32,
-    epoch: u32,
-    edge_local: u32,
-    neg: u32,
-    n: u32,
-) -> u32 {
-    let mut h = seed
-        ^ node.wrapping_mul(0x9E3779B1)
-        ^ epoch.wrapping_mul(0x85EBCA77)
-        ^ edge_local.wrapping_mul(0xC2B2AE3D)
-        ^ neg.wrapping_mul(0x27D4EB2F);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB352D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x846CA68B);
-    h ^= h >> 16;
-    h % n
-}
 
 /// Host-side mirror of the densMAP state the gradient kernel reads.
 #[cfg(all(test, any(feature = "gpu", mlx_available)))]
@@ -330,19 +659,18 @@ where
     (re, phi_sum)
 }
 
-/// Host-side reference implementation of `umap_grad_accum`. Same iteration
-/// order as the kernel so attractive-only runs match bit-for-bit; runs with
-/// negatives are FP-tolerant because `powf` and FMAs may compile differently
-/// on the GPU.
+/// Host-side reference implementation of `umap_grad_accum`: the device's
+/// stateless samples and its accumulation order, so attractive-only runs
+/// match bit-for-bit; runs with negatives are FP-tolerant because `powf` and
+/// FMAs may compile differently on the GPU.
 #[cfg(all(test, any(feature = "gpu", mlx_available)))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cpu_grad_accum<T>(
     embd_flat: &[T],
     csr: &UmapCsrGraph<T>,
-    epoch_of_next_sample: &[T],
     n_dim: usize,
     epoch: usize,
-    seed: u32,
+    key: u32,
     neg_sample_rate: usize,
     params: &UmapOptimParams<T>,
     dens: Option<&CpuDensRef<T>>,
@@ -361,20 +689,19 @@ where
     let clip_val = T::from(GRAD_CLIP_VAL).unwrap();
     let two_a_b = two * params.a * params.b;
     let two_gamma_b = two * params.gamma * params.b;
-    let epoch_t = T::from(epoch).unwrap();
+    let rates = csr.firing_rates();
 
     for node in 0..n {
         let base_self = node * n_dim;
         let start = csr.node_edge_offsets[node] as usize;
         let end = csr.node_edge_offsets[node + 1] as usize;
 
-        let mut edge_local: u32 = 0;
+        let mut total = 0;
         for pos in start..end {
-            let edge_idx = csr.csr_edge_idx[pos] as usize;
-            if epoch_of_next_sample[edge_idx] > epoch_t {
-                edge_local += 1;
+            if epoch == 0 || !fires(rates[pos], epoch as u64) {
                 continue;
             }
+            let edge_idx = csr.csr_edge_idx[pos] as usize;
 
             let other = csr.csr_other_node[pos] as usize;
             let base_other = other * n_dim;
@@ -418,38 +745,33 @@ where
                 }
             }
 
-            for neg in 0..neg_sample_rate as u32 {
-                let k = cpu_hash_neg(seed, node as u32, epoch as u32, edge_local, neg, n as u32)
-                    as usize;
-                if k == node {
-                    continue;
-                }
-                let base_k = k * n_dim;
-
-                let mut dist_sq_k = zero;
-                for d in 0..n_dim {
-                    let diff = embd_flat[base_self + d] - embd_flat[base_k + d];
-                    dist_sq_k += diff * diff;
-                }
-
-                let dist_sq_safe = dist_sq_k + rep_eps;
-                let dist_sq_b = dist_sq_safe.powf(params.b);
-                let denom = dist_sq_safe * (one + params.a * dist_sq_b);
-                let mut grad_coeff = two_gamma_b / denom;
-                if grad_coeff > clip_val {
-                    grad_coeff = clip_val;
-                }
-                if grad_coeff < -clip_val {
-                    grad_coeff = -clip_val;
-                }
-
-                for d in 0..n_dim {
-                    let delta = embd_flat[base_self + d] - embd_flat[base_k + d];
-                    grad[base_self + d] += grad_coeff * delta;
-                }
+            if other > node {
+                let fired = (epoch as u64 * rates[pos] as u64) >> RATE_BITS;
+                total += negatives_for_firing(fired, neg_sample_rate as u64, 1);
             }
+        }
 
-            edge_local += 1;
+        let mut x = weyl_start(key, node as u32, epoch as u32);
+        for _ in 0..total {
+            x = x.wrapping_add(WEYL_STEP);
+            let k = ((x as u64 * n as u64) >> 32) as usize;
+            if k == node {
+                continue;
+            }
+            let base_k = k * n_dim;
+            let mut dist_sq_k = zero;
+            for d in 0..n_dim {
+                let diff = embd_flat[base_self + d] - embd_flat[base_k + d];
+                dist_sq_k += diff * diff;
+            }
+            let dist_sq_safe = dist_sq_k + rep_eps;
+            let dist_sq_b = dist_sq_safe.powf(params.b);
+            let denom = dist_sq_safe * (one + params.a * dist_sq_b);
+            let grad_coeff = (two_gamma_b / denom).min(clip_val);
+            for d in 0..n_dim {
+                let delta = embd_flat[base_self + d] - embd_flat[base_k + d];
+                grad[base_self + d] += grad_coeff * delta;
+            }
         }
     }
 

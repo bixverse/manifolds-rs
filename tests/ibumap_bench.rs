@@ -171,7 +171,7 @@ fn ibumap_pipeline() {
 
     let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
     let optim = UmapOptimParams::<f32> {
-        n_epochs: epochs,
+        n_epochs: Some(epochs),
         ..UmapOptimParams::default_2d()
     };
     let defaults = UmapParamsGpu::<f32>::default();

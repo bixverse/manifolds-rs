@@ -1,12 +1,13 @@
 //! GPU port of the umap-learn 0.6 Adam ([`crate::training::umap_optimiser_v06`]).
 //!
-//! Two kernels per epoch: a per-node gradient walk over the node's CSR row,
-//! which also advances that row's sampling clocks, and a per-coordinate Adam
-//! step. The negative order (a shuffle, or the hard-negative projection order
-//! on large layouts) is built on the host with the CPU module's code and
-//! uploaded every epoch; the projection order needs the embedding read back
-//! first. The force-ratio adaptation runs on the host off that same readback.
-//! `f32` only.
+//! Large layouts run one fused launch per epoch: each node's thread walks its
+//! CSR row on stateless firing rates, draws its negatives from a hashed Weyl
+//! sequence, and takes its Adam step into a second buffer. These are the
+//! CPU's samples, so a seed gives the CPU's run up to float rounding. The
+//! hard-negative projection order is built on the host off a readback, as is
+//! the force-ratio adaptation. Small layouts keep the reference's
+//! small-layout kernels: stateful clocks, a separate Adam step and a node
+//! order shuffled on the host. `f32` only.
 
 #![allow(missing_docs)] // cubecl weirdness
 
@@ -16,8 +17,8 @@ use cubecl_utils_rs::prelude::*;
 use rand::{rngs::SmallRng, seq::SliceRandom, SeedableRng};
 
 use crate::prelude::*;
-use crate::training::umap_csr::UmapCsrGraph;
-use crate::training::umap_optimiser_gpu::{sync_client, umap_workgroup_size};
+use crate::training::umap_csr::{negative_hash_key, UmapCsrGraph};
+use crate::training::umap_optimiser_gpu::{hash32_gpu, mul_hi, sync_client, umap_workgroup_size};
 use crate::training::umap_optimiser_v06::*;
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 
@@ -378,16 +379,197 @@ fn v06_adam_update<F: Float + CubeElement + LaunchArg>(
     }
 }
 
+/// One epoch of the 0.6 Adam on a large layout: gradient and Adam step fused,
+/// one thread per node. Same samples as the CPU's
+/// [`crate::training::umap_csr::SampleSource::resolve`]: an edge fires when
+/// the fractional part of `epoch * rate` drops below `rate`, firing `k` draws
+/// `floor(k num / den) - floor((k - 1) num / den)` negatives (one fewer at
+/// the first), and the negatives are a Weyl sequence from
+/// [`weyl_start`], each the `x / 2^32` quantile of the node's window.
+/// Writes the new position to `embd_next`, since other threads still read
+/// the old one.
+///
+/// ### Params
+///
+/// * `embd` - Embedding `[n * n_dim]`, read only
+/// * `embd_next` - New embedding `[n * n_dim]`, written in full
+/// * `m`, `v` - Adam moments, updated in place
+/// * `offsets` - CSR row pointers `[n + 1]`
+/// * `other` - Other endpoint per CSR entry
+/// * `rates` - Fixed-point firing rate per CSR entry
+/// * `order` - Projection order `[n]`; read only when `windowed`
+/// * `ranks` - Rank of each node in `order` `[n]`; read only when `windowed`
+/// * `n` - Number of nodes
+/// * `epoch` - Current epoch
+/// * `key` - Negative-sample hash key
+/// * `neg_num`, `neg_den` - Negatives per firing as a fraction
+/// * `range` - Hard-negative window
+/// * `a`, `b` - Curve parameters
+/// * `two_a_b` - `2 * a * b`
+/// * `rep_num` - `scale * 2 * gamma * b`, the numerator of the repulsion
+/// * `gamma` - Repulsion strength
+/// * `clip` - `min(gamma, V06_REP_CLIP_MAX)`
+/// * `rep_eps` - Additive epsilon on the repulsive squared distance
+/// * `step` - `alpha / (1 - beta1^t)`
+/// * `inv_bc2` - `1 / (1 - beta2^t)`
+/// * `beta1`, `beta2` - Moment decays
+/// * `adam_eps` - Denominator epsilon
+/// * `wg_size` - Workgroup size; comptime
+/// * `n_dim_ct` - Embedding dimension; comptime, loops over it unroll
+/// * `windowed` - Whether negatives come from a window of the projection
+///   order; comptime
+///
+/// ### Grid mapping
+///
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> node
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
+    embd: &Tensor<F>,
+    embd_next: &mut Tensor<F>,
+    m: &mut Tensor<F>,
+    v: &mut Tensor<F>,
+    offsets: &Tensor<u32>,
+    other: &Tensor<u32>,
+    rates: &Tensor<u32>,
+    order: &Tensor<u32>,
+    ranks: &Tensor<u32>,
+    n: u32,
+    epoch: u32,
+    key: u32,
+    neg_num: u32,
+    neg_den: u32,
+    range: u32,
+    a: F,
+    b: F,
+    two_a_b: F,
+    rep_num: F,
+    gamma: F,
+    clip: F,
+    rep_eps: F,
+    step: F,
+    inv_bc2: F,
+    beta1: F,
+    beta2: F,
+    adam_eps: F,
+    #[comptime] wg_size: u32,
+    #[comptime] n_dim_ct: u32,
+    #[comptime] windowed: bool,
+) {
+    let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
+    if node >= n {
+        terminate!();
+    }
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let base_self = node * n_dim_ct;
+
+    let mut cur = Array::<F>::new(n_dim_ct as usize);
+    let mut g = Array::<F>::new(n_dim_ct as usize);
+    #[unroll]
+    for d in 0..n_dim_ct {
+        cur[d as usize] = embd[(base_self + d) as usize];
+        g[d as usize] = zero;
+    }
+
+    let mut total = 0u32;
+    if epoch >= 1u32 {
+        let start = offsets[node as usize];
+        let end = offsets[(node + 1u32) as usize];
+        let mut p = start;
+        while p < end {
+            let rate = rates[p as usize];
+            let lo = epoch * rate;
+            if (lo & 0x7fff_ffffu32) < rate {
+                let base_j = other[p as usize] * n_dim_ct;
+                let mut dsq = zero;
+                #[unroll]
+                for d in 0..n_dim_ct {
+                    let diff = cur[d as usize] - embd[(base_j + d) as usize];
+                    dsq += diff * diff;
+                }
+                if dsq > zero {
+                    let dsq_b = F::powf(dsq, b);
+                    let coeff = -two_a_b * dsq_b / (dsq * (a * dsq_b + one));
+                    #[unroll]
+                    for d in 0..n_dim_ct {
+                        g[d as usize] += coeff * (cur[d as usize] - embd[(base_j + d) as usize]);
+                    }
+                }
+                let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
+                let mut count = k * neg_num / neg_den - (k - 1u32) * neg_num / neg_den;
+                if k == 1u32 && count > 0u32 {
+                    count -= 1u32;
+                }
+                total += count;
+            }
+            p += 1u32;
+        }
+    }
+
+    let mut win_start = 0u32;
+    let mut span = n;
+    if windowed {
+        // centred on the node's rank, clamped into [0, n - range]
+        let half = range / 2u32;
+        win_start = u32::min(u32::max(ranks[node as usize], half) - half, n - range);
+        span = range;
+    }
+    let mut x = hash32_gpu(hash32_gpu(key ^ node) ^ epoch);
+    let mut q = 0u32;
+    while q < total {
+        x += 0x9e37_79b9u32;
+        let mut k = win_start + mul_hi(x, span);
+        if windowed {
+            k = order[k as usize];
+        }
+        let base_k = k * n_dim_ct;
+        let mut dsq = zero;
+        #[unroll]
+        for d in 0..n_dim_ct {
+            let diff = cur[d as usize] - embd[(base_k + d) as usize];
+            dsq += diff * diff;
+        }
+        if dsq > zero {
+            let c = rep_num / ((rep_eps + dsq) * (a * F::powf(dsq, b) + one));
+            let r = F::sqrt(dsq);
+            let coeff = clip * F::tanh(c * r / gamma) / r;
+            #[unroll]
+            for d in 0..n_dim_ct {
+                g[d as usize] += coeff * (cur[d as usize] - embd[(base_k + d) as usize]);
+            }
+        }
+        q += 1u32;
+    }
+
+    #[unroll]
+    for d in 0..n_dim_ct {
+        let i = (base_self + d) as usize;
+        let gd = g[d as usize];
+        if gd != zero {
+            let mi = beta1 * m[i] + (one - beta1) * gd;
+            let vi = beta2 * v[i] + (one - beta2) * gd * gd;
+            m[i] = mi;
+            v[i] = vi;
+            embd_next[i] = cur[d as usize] + step * mi / (F::sqrt(vi * inv_bc2) + adam_eps);
+        } else {
+            embd_next[i] = cur[d as usize];
+        }
+    }
+}
+
 //////////
 // Main //
 //////////
 
 /// Run the 0.6 Adam layout on the GPU.
 ///
-/// Same schedule, negatives and adaptation as
-/// [`optimise_layout_v06`]; a seed draws the same orders as the CPU run.
-/// Differs only in float rounding (device `powf` against the CPU's lookup
-/// table).
+/// Layouts above [`V06_SMALL_LAYOUT_MAX`] nodes take
+/// [`optimise_layout_v06_gpu_large`]. Smaller ones run the small-layout
+/// kernels here: stateful edge clocks and negatives hashed into a node order
+/// shuffled or re-projected on the host every epoch, as the CPU's
+/// small-layout path. A seed draws the same orders as the CPU run; results
+/// differ only in float rounding.
 ///
 /// ### Params
 ///
@@ -421,18 +603,10 @@ fn optimise_layout_v06_gpu(
         });
     }
 
-    let small = n <= V06_SMALL_LAYOUT_MAX;
+    if n > V06_SMALL_LAYOUT_MAX {
+        return optimise_layout_v06_gpu_large(embd, n_dim, csr, cfg, device, seed, verbose);
+    }
     let hard_negatives = cfg.neg_selection_range < n;
-    let windowed = hard_negatives && !small;
-    let range = n.min(V06_MIN_NEG_SELECTION_RANGE.max(cfg.neg_selection_range));
-    let modulus = if small { n } else { range };
-    let mut neg_scale = HardNegScale::new(cfg.neg_selection_range, n);
-    let lut = SplitPowLut::new(cfg.b);
-    let attr_scale = if small {
-        V06_SMALL_ATTRACTION_SCALE as f32
-    } else {
-        1.0
-    };
 
     let client = device.client();
     let neg_period_scale = V06_NEG_PERIOD_SCALE as f32 / cfg.neg_sample_rate.max(1) as f32;
@@ -440,34 +614,17 @@ fn optimise_layout_v06_gpu(
     let wg = state.wg;
 
     let mut rng = SmallRng::seed_from_u64(seed);
-    let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    let (mut order, mut ranks): (Vec<u32>, Vec<u32>) = if windowed {
-        projection_order(embd, n_dim, &mut rng)
-    } else {
-        ((0..n as u32).collect(), vec![0u32; 1])
-    };
+    let mut order: Vec<u32> = (0..n as u32).collect();
     let mut order_gpu = GpuTensor::from_slice(&order, vec![n], &client)?;
-    let mut ranks_gpu = GpuTensor::from_slice(&ranks, vec![ranks.len()], &client)?;
+    let ranks_gpu = GpuTensor::from_slice(&[0u32], vec![1], &client)?;
 
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
     let (beta1, beta2) = (V06_BETA1 as f32, V06_BETA2 as f32);
     let two_gamma_b = 2.0 * cfg.gamma * cfg.b;
     let clip = cfg.gamma.min(V06_REP_CLIP_MAX as f32);
+    let attr_scale = V06_SMALL_ATTRACTION_SCALE as f32;
 
     for epoch in 0..cfg.n_epochs {
-        if windowed && HardNegScale::due(epoch, cfg.n_epochs) {
-            neg_scale.update(negative_force_ratio(
-                embd,
-                n_dim,
-                &order,
-                cfg.neg_selection_range.max(1),
-                cfg,
-                &lut,
-                &mut adapt_rng,
-            ));
-        }
-        let scale = if small { 1.0 } else { neg_scale.scale as f32 };
-
         unsafe {
             v06_grad_accum::launch_unchecked::<f32>(
                 &client,
@@ -494,12 +651,12 @@ fn optimise_layout_v06_gpu(
                 cfg.gamma,
                 clip,
                 V06_REP_EPS as f32,
-                scale,
-                range as u32,
-                modulus as u32,
+                1.0,
+                n as u32,
+                n as u32,
                 wg,
                 n_dim as u32,
-                windowed,
+                false,
             );
         }
 
@@ -527,8 +684,7 @@ fn optimise_layout_v06_gpu(
 
         if hard_negatives {
             embd.copy_from_slice(&state.embd.clone().read(&client)?);
-            (order, ranks) = projection_order(embd, n_dim, &mut rng);
-            ranks_gpu = GpuTensor::from_slice(&ranks, vec![n], &client)?;
+            (order, _) = projection_order(embd, n_dim, &mut rng);
         } else {
             order.shuffle(&mut rng);
         }
@@ -542,6 +698,144 @@ fn optimise_layout_v06_gpu(
     }
 
     embd.copy_from_slice(&state.embd.read(&client)?);
+    Ok(())
+}
+
+/// The 0.6 Adam on the GPU for a layout above [`V06_SMALL_LAYOUT_MAX`]
+/// nodes: one fused launch per epoch ([`v06_layout_epoch`]) on stateless
+/// firing rates, with the hard-negative projection order built on the host
+/// off a readback, as the CPU's [`optimise_layout_v06`] does. Draws the same
+/// samples as the CPU run; differs only in float rounding (device `powf` and
+/// `tanh` against the CPU's radial tables).
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `csr` - Graph in CSR form
+/// * `cfg` - Layout configuration
+/// * `device` - CubeCL device
+/// * `seed` - Seed for projections, negatives and the scale adaptation
+/// * `verbose` - `0` silent, `1` or `2` print the epoch every 50 epochs
+///
+/// ### Returns
+///
+/// `Ok(())` or a device error.
+fn optimise_layout_v06_gpu_large(
+    embd: &mut [f32],
+    n_dim: usize,
+    csr: &UmapCsrGraph<f32>,
+    cfg: &V06Config<f32>,
+    device: Device,
+    seed: u64,
+    verbose: usize,
+) -> Result<(), ManifoldsError> {
+    let verbosity = parse_verbosity_level(verbose);
+    let n = csr.n;
+    let windowed = cfg.neg_selection_range < n;
+    let range = n.min(V06_MIN_NEG_SELECTION_RANGE.max(cfg.neg_selection_range));
+    let mut neg_scale = HardNegScale::new(cfg.neg_selection_range, n);
+    let lut = SplitPowLut::new(cfg.b);
+
+    let client = device.client();
+    let limits = GpuLimits::from_client(&client);
+    let wg = umap_workgroup_size(&limits);
+    let (gx, gy) = grid_2d((n as u32).div_ceil(wg), &limits)?;
+    let cubes = checked_cube_count("v06_layout_epoch", gx, gy, 1, &limits)?;
+
+    let total = n * n_dim;
+    let zeros = vec![0.0f32; total];
+    let n_entries = csr.csr_other_node.len();
+    let mut cur = GpuTensor::from_slice(embd, vec![total], &client)?;
+    let mut nxt = GpuTensor::from_slice(&zeros, vec![total], &client)?;
+    let m = GpuTensor::from_slice(&zeros, vec![total], &client)?;
+    let v = GpuTensor::from_slice(&zeros, vec![total], &client)?;
+    let offsets = GpuTensor::from_slice(&csr.node_edge_offsets, vec![n + 1], &client)?;
+    let other = GpuTensor::from_slice(&csr.csr_other_node, vec![n_entries], &client)?;
+    let rates = GpuTensor::from_slice(&csr.firing_rates(), vec![n_entries], &client)?;
+    let key = negative_hash_key(seed);
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    let (mut order, mut ranks) = if windowed {
+        projection_order(embd, n_dim, &mut rng)
+    } else {
+        (vec![0u32], vec![0u32])
+    };
+    let mut order_gpu = GpuTensor::from_slice(&order, vec![order.len()], &client)?;
+    let mut ranks_gpu = GpuTensor::from_slice(&ranks, vec![ranks.len()], &client)?;
+
+    let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
+    let clip = cfg.gamma.min(V06_REP_CLIP_MAX as f32);
+
+    for epoch in 0..cfg.n_epochs {
+        if windowed && HardNegScale::due(epoch, cfg.n_epochs) {
+            neg_scale.update(negative_force_ratio(
+                embd,
+                n_dim,
+                &order,
+                cfg.neg_selection_range.max(1),
+                cfg,
+                &lut,
+                &mut adapt_rng,
+            ));
+        }
+        let t = (epoch + 1) as i32;
+        let bc1 = 1.0 - V06_BETA1.powi(t);
+        let bc2 = 1.0 - V06_BETA2.powi(t);
+        unsafe {
+            v06_layout_epoch::launch_unchecked::<f32>(
+                &client,
+                cubes.clone(),
+                CubeDim::new_1d(wg),
+                cur.into_tensor_arg(),
+                nxt.into_tensor_arg(),
+                m.into_tensor_arg(),
+                v.into_tensor_arg(),
+                offsets.into_tensor_arg(),
+                other.into_tensor_arg(),
+                rates.into_tensor_arg(),
+                order_gpu.into_tensor_arg(),
+                ranks_gpu.into_tensor_arg(),
+                n as u32,
+                epoch as u32,
+                key,
+                2 * cfg.neg_sample_rate as u32,
+                3,
+                range as u32,
+                cfg.a,
+                cfg.b,
+                2.0 * cfg.a * cfg.b,
+                (neg_scale.scale * 2.0 * cfg.gamma as f64 * cfg.b as f64) as f32,
+                cfg.gamma,
+                clip,
+                V06_REP_EPS as f32,
+                (alphas[epoch] / bc1) as f32,
+                (1.0 / bc2) as f32,
+                V06_BETA1 as f32,
+                V06_BETA2 as f32,
+                V06_ADAM_EPS as f32,
+                wg,
+                n_dim as u32,
+                windowed,
+            );
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+
+        if windowed {
+            embd.copy_from_slice(&cur.clone().read(&client)?);
+            (order, ranks) = projection_order(embd, n_dim, &mut rng);
+            order_gpu = GpuTensor::from_slice(&order, vec![n], &client)?;
+            ranks_gpu = GpuTensor::from_slice(&ranks, vec![n], &client)?;
+        }
+        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == cfg.n_epochs) {
+            // launches are async; sync so the print tracks the device
+            sync_client(&client)?;
+            println!("  Epoch {}/{}", epoch + 1, cfg.n_epochs);
+        }
+    }
+
+    embd.copy_from_slice(&cur.read(&client)?);
     Ok(())
 }
 
@@ -587,7 +881,7 @@ pub fn optimise_embedding_adam_v06_gpu(
         b: params.b,
         gamma: params.gamma,
         lr: params.lr,
-        n_epochs: params.n_epochs,
+        n_epochs: params.epochs(n),
         neg_sample_rate: params.neg_sample_rate,
         neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
         good_init,
@@ -689,10 +983,10 @@ mod tests {
 
     #[test]
     fn test_v06_gpu_matches_cpu_hard_negatives() {
-        // a few epochs only: rounding eventually swaps two near-tied ranks in
-        // the projection order, after which CPU and GPU draw different
-        // negatives (as two CPU runs do from starts 1e-7 apart)
-        if let Some(gap) = cpu_gpu_gap(1500, 500, 3) {
+        // two epochs only (nothing fires at epoch 0): rounding soon swaps two
+        // near-tied ranks in the projection order, after which CPU and GPU
+        // draw different negatives (as two CPU runs do from starts 1e-7 apart)
+        if let Some(gap) = cpu_gpu_gap(1500, 500, 2) {
             assert!(gap < 1e-3, "relative gap {gap}");
         }
     }

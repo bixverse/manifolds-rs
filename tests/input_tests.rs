@@ -56,7 +56,7 @@ fn umap_test_params() -> UmapParams<f64> {
         ann_type: "exhaustive".to_string(),
         initialisation: "random".to_string(),
         optim_params: UmapOptimParams {
-            n_epochs: 20,
+            n_epochs: Some(20),
             ..Default::default()
         },
         ..Default::default()

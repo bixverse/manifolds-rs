@@ -505,6 +505,7 @@ where
     T: ManifoldsFloat + FftFloat,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -558,9 +559,9 @@ where
     let mut rep = vec![zero; 2 * n];
     let mut scratch = Vec::new();
     let mut cache = None;
-    let n_epochs_t = T::from_usize(params.n_epochs).unwrap();
+    let n_epochs_t = T::from_usize(n_epochs).unwrap();
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         let alpha = params.lr * (one - T::from_usize(epoch).unwrap() / n_epochs_t);
         let epoch_t = T::from_usize(epoch).unwrap();
 
@@ -628,10 +629,9 @@ where
         std::mem::swap(&mut xs, &mut xs_new);
         std::mem::swap(&mut ys, &mut ys_new);
 
-        if verbosity.normal_verbosity()
-            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == n_epochs)
         {
-            println!("  Epoch {}/{}", epoch + 1, params.n_epochs);
+            println!("  Epoch {}/{}", epoch + 1, n_epochs);
         }
     }
 
@@ -737,7 +737,7 @@ mod tests {
             .map(|_| vec![rng.random_range(-5.0..5.0), rng.random_range(-5.0..5.0)])
             .collect();
         let params = UmapOptimParams::<f64> {
-            n_epochs: 200,
+            n_epochs: Some(200),
             ..UmapOptimParams::default_2d()
         };
         for field in [IbumapField::Displacement, IbumapField::Moments] {

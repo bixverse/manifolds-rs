@@ -404,6 +404,7 @@ where
     T: ManifoldsFloat,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -467,7 +468,7 @@ where
     let gamma = params.gamma.to_f64().unwrap();
     let lr = params.lr.to_f64().unwrap();
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         if let Some(e) = &ext {
             eval_all(&[e], false)?;
             (lo, hi) = e
@@ -489,7 +490,7 @@ where
         let g = grid.as_ref().expect("grid built above");
         let (nb, nf) = (g.n_boxes, g.n_fft);
 
-        let alpha = lr * (1.0 - epoch as f64 / params.n_epochs as f64);
+        let alpha = lr * (1.0 - epoch as f64 / n_epochs as f64);
         let fp = Array::from_f32(
             &[
                 lo as f32,
@@ -590,13 +591,12 @@ where
         cursor = cursor_next;
         ext = Some(ext_next);
 
-        if verbosity.normal_verbosity()
-            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == n_epochs)
         {
             println!(
                 "  Epoch {}/{} | span = {:.1} | n_boxes = {}",
                 epoch + 1,
-                params.n_epochs,
+                n_epochs,
                 hi - lo,
                 nb
             );
@@ -659,7 +659,7 @@ mod tests {
         let (start, graph) = two_clusters(2_000);
         for epochs in [1usize, 5] {
             let params = UmapOptimParams::<f32> {
-                n_epochs: epochs,
+                n_epochs: Some(epochs),
                 ..UmapOptimParams::default_2d()
             };
             let mut cpu = start.clone();

@@ -35,6 +35,16 @@ pub const DEFAULT_SPREAD: f64 = 1.0;
 /// across the usual `min_dist` / `spread` range, and the fit costs milliseconds.
 pub(crate) const AB_FIT_ITER: usize = 1000;
 
+/// Default epochs on graphs of up to [`DEFAULT_EPOCHS_SMALL_N`] nodes, as
+/// umap-learn and uwot.
+pub const DEFAULT_EPOCHS_SMALL: usize = 500;
+
+/// Default epochs on larger graphs, as umap-learn and uwot.
+pub const DEFAULT_EPOCHS_LARGE: usize = 200;
+
+/// Node count up to which the default is [`DEFAULT_EPOCHS_SMALL`].
+pub const DEFAULT_EPOCHS_SMALL_N: usize = 10_000;
+
 /// Upper end of the fine `x^b` table in [`SplitPowLut`]. Squared distances of
 /// connected points sit well inside it.
 const POW_LUT_NEAR_MAX: f64 = 25.0;
@@ -65,8 +75,10 @@ pub struct UmapOptimParams<T> {
     pub lr: T,
     /// Parameter to control repulsion force
     pub gamma: T,
-    /// Number of optimisation epochs (typically 500)
-    pub n_epochs: usize,
+    /// Number of optimisation epochs. `None` picks
+    /// [`DEFAULT_EPOCHS_SMALL`] up to [`DEFAULT_EPOCHS_SMALL_N`] nodes and
+    /// [`DEFAULT_EPOCHS_LARGE`] above, see [`UmapOptimParams::epochs`].
+    pub n_epochs: Option<usize>,
     /// Number of negative samples per positive edge (typically 5)
     pub neg_sample_rate: usize,
     /// Minimum distance between points in embedding. Defaults to
@@ -118,7 +130,8 @@ where
     /// * `spread` - Effective scale of embedded points
     /// * `lr` - Initial learning rate. Defaults to `1.0`.
     /// * `gamma` - Weight on the repulsive term. Defaults to `1.0`.
-    /// * `n_epochs` - Number of optimisation epochs. Defaults to `500`.
+    /// * `n_epochs` - Number of optimisation epochs. `None` picks it from the
+    ///   node count, see [`UmapOptimParams::epochs`].
     /// * `neg_sample_rate` - Number of negative samples per positive edge.
     ///   Defaults to `5`.
     /// * `beta1` - Adam first-moment decay. Defaults to [`UMAP_BETA1`].
@@ -144,7 +157,6 @@ where
         let beta1 = beta1.unwrap_or(T::from(UMAP_BETA1).unwrap());
         let beta2 = beta2.unwrap_or(T::from(UMAP_BETA2).unwrap());
         let eps = eps.unwrap_or(T::from(EPS).unwrap());
-        let n_epochs = n_epochs.unwrap_or(500);
         let neg_sample_rate = neg_sample_rate.unwrap_or(5);
         let lr = lr.unwrap_or(T::one());
         let gamma = gamma.unwrap_or(T::one());
@@ -162,6 +174,24 @@ where
             beta2,
             eps,
         }
+    }
+
+    /// Number of epochs to run on a graph of `n` nodes.
+    ///
+    /// ### Params
+    ///
+    /// * `n` - Number of nodes
+    ///
+    /// ### Returns
+    ///
+    /// `n_epochs` if set, else [`DEFAULT_EPOCHS_SMALL`] up to
+    /// [`DEFAULT_EPOCHS_SMALL_N`] nodes and [`DEFAULT_EPOCHS_LARGE`] above.
+    pub fn epochs(&self, n: usize) -> usize {
+        self.n_epochs.unwrap_or(if n <= DEFAULT_EPOCHS_SMALL_N {
+            DEFAULT_EPOCHS_SMALL
+        } else {
+            DEFAULT_EPOCHS_LARGE
+        })
     }
 
     /// Fit curve parameters from min_dist and spread
@@ -894,6 +924,7 @@ where
     T: ManifoldsFloat,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -980,16 +1011,16 @@ where
         Vec::new()
     };
 
-    let n_epochs_f = T::from(params.n_epochs).unwrap();
+    let n_epochs_f = T::from(n_epochs).unwrap();
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         let lr = params.lr * (one - T::from(epoch).unwrap() / n_epochs_f);
         let epoch_t = T::from(epoch).unwrap();
 
         // densMAP radii from a snapshot at the start of the epoch, as the
         // reference does
         let dens_ctx = match (dens, dens_scratch.as_mut()) {
-            (Some(state), Some(scratch)) if state.is_active(epoch, params.n_epochs) => {
+            (Some(state), Some(scratch)) if state.is_active(epoch, n_epochs) => {
                 dens_snapshot
                     .par_iter_mut()
                     .zip(embd_shared.par_iter())
@@ -1262,8 +1293,8 @@ where
             }
         }
 
-        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == params.n_epochs) {
-            println!("  Epoch {}/{}", epoch + 1, params.n_epochs);
+        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == n_epochs) {
+            println!("  Epoch {}/{}", epoch + 1, n_epochs);
         }
     }
 
@@ -1360,6 +1391,7 @@ where
     T: ManifoldsFloat,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -1424,7 +1456,7 @@ where
         .map(|eps| *eps / neg_sample_rate_t)
         .collect();
 
-    let n_epochs_f = T::from(params.n_epochs).unwrap();
+    let n_epochs_f = T::from(n_epochs).unwrap();
 
     let mut m: Vec<T> = vec![zero; n * n_dim];
     let mut v: Vec<T> = vec![zero; n * n_dim];
@@ -1439,7 +1471,7 @@ where
     let mut beta1t = params.beta1;
     let mut beta2t = params.beta2;
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         // Compute bias-corrected learning rate parameters once per epoch (matching C++ epoch_end)
         let alpha = params.lr * (one - T::from(epoch).unwrap() / n_epochs_f);
         let sqrt_b2t1 = (one - beta2t).sqrt();
@@ -1451,7 +1483,7 @@ where
         // pass 0: embedding local radii from the positions at the start of the
         // epoch, as the reference does. The edge loop below mutates in place.
         let dens_ctx = match (dens, dens_scratch.as_mut()) {
-            (Some(state), Some(scratch)) if state.is_active(epoch, params.n_epochs) => {
+            (Some(state), Some(scratch)) if state.is_active(epoch, n_epochs) => {
                 accumulate_umap_radii(
                     graph,
                     &embd_flat,
@@ -1577,8 +1609,8 @@ where
         beta1t *= params.beta1;
         beta2t *= params.beta2;
 
-        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == params.n_epochs) {
-            println!("  Epoch {}/{}", epoch + 1, params.n_epochs);
+        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == n_epochs) {
+            println!("  Epoch {}/{}", epoch + 1, n_epochs);
         }
     }
 
@@ -1635,6 +1667,7 @@ where
     T: ManifoldsFloat,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -1649,30 +1682,46 @@ where
 
     let consts = OptimConstants::new(params.a, params.b, params.gamma);
 
-    // pre-compute a LUT for x^b (mapping squared distances up to 25.0)
+    // x^b table for the densMAP terms; the plain gradient reads the radial
+    // tables below
     let b_is_one = (consts.b - T::one()).abs() < T::from(1e-10).unwrap();
     let lut = FastPowLut::new(consts.b, 25.0, 65_536);
     let dist_sq_threshold = T::from(GRAD_DIST_SQ_THRESHOLD).unwrap();
 
     let csr = UmapCsrGraph::from_graph(graph)?;
-    let neg_sample_rate_t = T::from(params.neg_sample_rate).unwrap();
+    let rates = csr.firing_rates();
+    let max_deg = csr.max_degree();
+    let key = negative_hash_key(seed);
+    let neg_per_firing = (params.neg_sample_rate as u32, 1);
 
-    let mut epoch_of_next_sample: Vec<T> = csr.epochs_per_sample.clone();
-    let mut epoch_of_next_neg_sample: Vec<T> = csr
-        .epochs_per_sample
-        .iter()
-        .map(|eps| *eps / neg_sample_rate_t)
-        .collect();
+    let (a, b, gamma) = (
+        params.a.to_f64().unwrap(),
+        params.b.to_f64().unwrap(),
+        params.gamma.to_f64().unwrap(),
+    );
+    let attr = |t: f64| {
+        if t <= 0.0 {
+            return 0.0;
+        }
+        let power = t.powf(b);
+        -4.0 * a * b * power / (t * (a * power + 1.0))
+    };
+    let rep = |t: f64| {
+        let t = t + GRAD_REP_EPS;
+        (2.0 * gamma * b / (t * (a * t.powf(b) + 1.0))).min(GRAD_CLIP_VAL)
+    };
+    let attr_table = RadialTable::new(ATTR_TABLE_EXP, attr);
+    let rep_table = RadialTable::new(REP_TABLE_EXP, rep);
 
-    let n_epochs_f = T::from(params.n_epochs).unwrap();
-    let lr_schedule: Vec<T> = (0..params.n_epochs)
+    let n_epochs_f = T::from(n_epochs).unwrap();
+    let lr_schedule: Vec<T> = (0..n_epochs)
         .map(|e| params.lr * (T::one() - T::from(e).unwrap() / n_epochs_f))
         .collect();
 
     let mut m: Vec<T> = vec![T::zero(); n * n_dim];
     let mut v: Vec<T> = vec![T::zero(); n * n_dim];
 
-    let bias_corrections: Vec<(T, T)> = (0..params.n_epochs)
+    let bias_corrections: Vec<(T, T)> = (0..n_epochs)
         .map(|epoch| {
             let t = T::from(epoch + 1).unwrap();
             let beta1t = params.beta1.powf(t);
@@ -1691,21 +1740,16 @@ where
     // its old one; the buffers swap every epoch
     let mut embd_next: Vec<T> = vec![T::zero(); n * n_dim];
 
-    // stateful RNG instantiated once per thread/node - should be faster ... ?
-    let mut node_rngs: Vec<SmallRng> = (0..n)
-        .map(|i| SmallRng::seed_from_u64(seed + i as u64))
-        .collect();
-
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         let lr = lr_schedule[epoch];
-        let epoch_t = T::from(epoch).unwrap();
+        let ep = epoch as u64;
         let (ad_scale, epsc) = bias_corrections[epoch];
 
         // pass 0: embedding local radii over every edge, then the correlation
         // statistics. Reads the same frozen embd_flat as the gradient pass, so
         // both see identical positions.
         let dens_ctx = match (dens, dens_scratch.as_mut()) {
-            (Some(state), Some(scratch)) if state.is_active(epoch, params.n_epochs) => {
+            (Some(state), Some(scratch)) if state.is_active(epoch, n_epochs) => {
                 accumulate_umap_radii(
                     graph,
                     &embd_flat,
@@ -1720,142 +1764,125 @@ where
             _ => None,
         };
 
-        // gradient and Adam step fused per node
+        let pts: &[T] = &embd_flat;
+        let src = SampleSource {
+            offsets: &csr.node_edge_offsets,
+            targets: &csr.csr_other_node,
+            rates: &rates,
+            neg_per_firing,
+            all_draw: false,
+            key,
+            pts,
+            neg_pts: pts,
+            n_dim,
+        };
+
+        // Adam step of one node from its gradient `g` into `out`
+        let adam_step = |yi: &[T], g: &[T], out: &mut [T], m_node: &mut [T], v_node: &mut [T]| {
+            for d in 0..n_dim {
+                m_node[d] += one_minus_beta1 * (g[d] - m_node[d]);
+                v_node[d] += one_minus_beta2 * (g[d] * g[d] - v_node[d]);
+                out[d] = yi[d] + lr * ad_scale * m_node[d] / (v_node[d].sqrt() + epsc);
+            }
+        };
+
         if n_dim == 2 && dens_ctx.is_none() {
-            let (old2, _) = embd_flat.as_chunks::<2>();
-            let (next2, _) = embd_next.as_chunks_mut::<2>();
-            let (m2, _) = m.as_chunks_mut::<2>();
-            let (v2, _) = v.as_chunks_mut::<2>();
-            let two = T::from(2.0).unwrap();
-            next2
-                .par_iter_mut()
-                .zip(m2.par_iter_mut())
-                .zip(v2.par_iter_mut())
-                .zip(node_rngs.par_iter_mut())
+            // node i + 1 is resolved (and its rows prefetched) before node
+            // i's forces are computed
+            embd_next
+                .par_chunks_mut(NODE_CHUNK * 2)
+                .zip(m.par_chunks_mut(NODE_CHUNK * 2))
+                .zip(v.par_chunks_mut(NODE_CHUNK * 2))
                 .enumerate()
-                .for_each_init(Vec::new, |negs, (node_i, per_node)| {
-                    let (((out, m_node), v_node), rng) = per_node;
-                    let yi = old2[node_i];
-                    let mut g = [T::zero(); 2];
-                    let mut local_has_updates = false;
-
-                    let start_idx = csr.node_edge_offsets[node_i] as usize;
-                    let end_idx = csr.node_edge_offsets[node_i + 1] as usize;
-
-                    for (&edge_idx, &other_node) in csr.csr_edge_idx[start_idx..end_idx]
-                        .iter()
-                        .zip(&csr.csr_other_node[start_idx..end_idx])
-                    {
-                        let edge_idx = edge_idx as usize;
-                        let other_node = other_node as usize;
-                        if epoch_of_next_sample[edge_idx] > epoch_t {
-                            continue;
-                        }
-                        local_has_updates = true;
-
-                        let yo = old2[other_node];
-                        let (d0, d1) = (yi[0] - yo[0], yi[1] - yo[1]);
-                        let dist_sq = T::zero() + d0 * d0 + d1 * d1;
-                        if dist_sq >= dist_sq_threshold {
-                            let dist_sq_b = if b_is_one { dist_sq } else { lut.get(dist_sq) };
-                            let denom = T::one() + consts.a * dist_sq_b;
-                            let grad_coeff = consts.two_a_b * dist_sq_b / (dist_sq * denom);
-                            g[0] += two * grad_coeff * (yo[0] - yi[0]);
-                            g[1] += two * grad_coeff * (yo[1] - yi[1]);
-                        }
-
-                        if node_i < other_node {
-                            let n_neg_samples = ((epoch_t - epoch_of_next_neg_sample[edge_idx])
-                                / (csr.epochs_per_sample[edge_idx] / neg_sample_rate_t))
-                                .floor()
-                                .to_usize()
-                                .unwrap_or(0);
-
-                            negs.clear();
-                            for _ in 0..n_neg_samples {
-                                let k = rng.random_range(0..n);
-                                prefetch_read(&old2[k]);
-                                negs.push(k);
+                .for_each_init(
+                    || SampleScratch::new(max_deg, neg_per_firing),
+                    |sc, (c, ((out, mc), vc))| {
+                        let first = c * NODE_CHUNK;
+                        let last = first + out.len() / 2;
+                        for i in first..=last {
+                            if i < last {
+                                src.resolve(sc, (i - first) & 1, i, ep, 0, n as u64);
                             }
-
-                            for &k in negs.iter() {
-                                if k == node_i {
+                            if i == first {
+                                continue;
+                            }
+                            let node = i - 1;
+                            let slot = (node - first) & 1;
+                            let (n_fired, n_neg) = sc.counts[slot];
+                            let yi = &pts[node * 2..node * 2 + 2];
+                            let base = (node - first) * 2;
+                            if n_fired == 0 {
+                                out[base..base + 2].copy_from_slice(yi);
+                                continue;
+                            }
+                            let mut g = [T::zero(); 2];
+                            for &p in &sc.fired[slot][..n_fired] {
+                                let o = src.targets[p as usize] as usize * 2;
+                                let (d0, d1) = (yi[0] - pts[o], yi[1] - pts[o + 1]);
+                                let dist_sq = d0 * d0 + d1 * d1;
+                                if dist_sq >= dist_sq_threshold {
+                                    let coeff = attr_table.coeff(dist_sq, attr);
+                                    g[0] += coeff * d0;
+                                    g[1] += coeff * d1;
+                                }
+                            }
+                            for &k in &sc.neg[slot][..n_neg] {
+                                let k = k as usize;
+                                if k == node {
                                     continue;
                                 }
-                                let yk = old2[k];
-                                let (d0, d1) = (yi[0] - yk[0], yi[1] - yk[1]);
-                                let dist_sq_safe = T::zero() + d0 * d0 + d1 * d1 + consts.eps;
-                                let dist_sq_b = if b_is_one {
-                                    dist_sq_safe
-                                } else {
-                                    lut.get(dist_sq_safe)
-                                };
-                                let denom = dist_sq_safe * (T::one() + consts.a * dist_sq_b);
-                                let grad_coeff = (consts.two_gamma_b / denom)
-                                    .max(-consts.clip_val)
-                                    .min(consts.clip_val);
-                                g[0] += grad_coeff * d0;
-                                g[1] += grad_coeff * d1;
+                                let (d0, d1) = (yi[0] - pts[2 * k], yi[1] - pts[2 * k + 1]);
+                                let coeff = rep_table.coeff(d0 * d0 + d1 * d1, rep);
+                                g[0] += coeff * d0;
+                                g[1] += coeff * d1;
                             }
+                            adam_step(
+                                yi,
+                                &g,
+                                &mut out[base..base + 2],
+                                &mut mc[base..base + 2],
+                                &mut vc[base..base + 2],
+                            );
                         }
-                    }
-
-                    if !local_has_updates {
-                        *out = yi;
-                        return;
-                    }
-                    for d in 0..2 {
-                        m_node[d] += one_minus_beta1 * (g[d] - m_node[d]);
-                        v_node[d] += one_minus_beta2 * (g[d] * g[d] - v_node[d]);
-                        out[d] = yi[d] + lr * ad_scale * m_node[d] / (v_node[d].sqrt() + epsc);
-                    }
-                });
-            std::mem::swap(&mut embd_flat, &mut embd_next);
+                    },
+                );
         } else {
+            let two = T::from(2.0).unwrap();
             embd_next
                 .par_chunks_exact_mut(n_dim)
                 .zip(m.par_chunks_exact_mut(n_dim))
                 .zip(v.par_chunks_exact_mut(n_dim))
-                .zip(node_rngs.par_iter_mut())
                 .enumerate()
-                .for_each_init(Vec::new, |negs, (node_i, per_node)| {
-                    let (((node_grad, m_node), v_node), rng) = per_node;
-                    node_grad.fill(T::zero());
-
-                    let mut local_has_updates = false;
-                    let base_i = node_i * n_dim;
-
-                    let start_idx = csr.node_edge_offsets[node_i] as usize;
-                    let end_idx = csr.node_edge_offsets[node_i + 1] as usize;
-
-                    for (&edge_idx, &other_node) in csr.csr_edge_idx[start_idx..end_idx]
-                        .iter()
-                        .zip(&csr.csr_other_node[start_idx..end_idx])
-                    {
-                        let edge_idx = edge_idx as usize;
-                        let other_node = other_node as usize;
-                        if epoch_of_next_sample[edge_idx] > epoch_t {
-                            continue;
+                .for_each_init(
+                    || {
+                        (
+                            SampleScratch::new(max_deg, neg_per_firing),
+                            vec![T::zero(); n_dim],
+                        )
+                    },
+                    |(sc, g), (node_i, ((out, m_node), v_node))| {
+                        src.resolve(sc, 0, node_i, ep, 0, n as u64);
+                        let (n_fired, n_neg) = sc.counts[0];
+                        let yi = &pts[node_i * n_dim..(node_i + 1) * n_dim];
+                        if n_fired == 0 {
+                            out.copy_from_slice(yi);
+                            return;
                         }
-
-                        local_has_updates = true;
-                        let base_other = other_node * n_dim;
-
-                        let mut dist_sq = T::zero();
-                        for d in 0..n_dim {
-                            let diff = embd_flat[base_i + d] - embd_flat[base_other + d];
-                            dist_sq += diff * diff;
-                        }
-
-                        if dist_sq >= dist_sq_threshold {
-                            let dist_sq_b = if b_is_one { dist_sq } else { lut.get(dist_sq) };
-                            let denom = T::one() + consts.a * dist_sq_b;
-                            let grad_coeff = consts.two_a_b * dist_sq_b / (dist_sq * denom);
-                            let two = T::from(2.0).unwrap();
-
+                        g.fill(T::zero());
+                        for &p in &sc.fired[0][..n_fired] {
+                            let p = p as usize;
+                            let other_node = csr.csr_other_node[p] as usize;
+                            let yo = &pts[other_node * n_dim..(other_node + 1) * n_dim];
+                            let dist_sq = yi
+                                .iter()
+                                .zip(yo)
+                                .fold(T::zero(), |s, (x, y)| s + (*x - *y) * (*x - *y));
+                            if dist_sq < dist_sq_threshold {
+                                continue;
+                            }
+                            let coeff = attr_table.coeff(dist_sq, attr);
                             for d in 0..n_dim {
-                                let delta = embd_flat[base_other + d] - embd_flat[base_i + d];
-                                node_grad[d] += two * grad_coeff * delta;
+                                g[d] += coeff * (yi[d] - yo[d]);
                             }
 
                             // densMAP. The outer factor 2 mirrors the attractive
@@ -1865,10 +1892,12 @@ where
                             // opposite to the attractive delta, since this is
                             // ascent on the correlation.
                             if let Some(scratch) = dens_ctx {
+                                let dist_sq_b = if b_is_one { dist_sq } else { lut.get(dist_sq) };
+                                let denom = T::one() + consts.a * dist_sq_b;
                                 let cor = density_edge_coeff(
                                     node_i,
                                     other_node,
-                                    csr.mu[edge_idx],
+                                    csr.mu[csr.csr_edge_idx[p] as usize],
                                     dist_sq,
                                     dist_sq_b,
                                     denom,
@@ -1876,104 +1905,38 @@ where
                                     scratch,
                                 );
                                 let two_cor = two * cor;
-
                                 for d in 0..n_dim {
-                                    let delta = embd_flat[base_i + d] - embd_flat[base_other + d];
-                                    node_grad[d] += two
+                                    let delta = yi[d] - yo[d];
+                                    g[d] += two
                                         * (two_cor * delta)
                                             .max(-consts.clip_val)
                                             .min(consts.clip_val);
                                 }
                             }
                         }
-
-                        // the smaller endpoint owns the edge's negative samples
-                        if node_i < other_node {
-                            let n_neg_samples = ((epoch_t - epoch_of_next_neg_sample[edge_idx])
-                                / (csr.epochs_per_sample[edge_idx] / neg_sample_rate_t))
-                                .floor()
-                                .to_usize()
-                                .unwrap_or(0);
-
-                            // draw and prefetch every sample before evaluating any,
-                            // in the original draw order
-                            negs.clear();
-                            for _ in 0..n_neg_samples {
-                                let k = rng.random_range(0..n);
-                                prefetch_read(&embd_flat[k * n_dim]);
-                                negs.push(k);
+                        for &k in &sc.neg[0][..n_neg] {
+                            let k = k as usize;
+                            if k == node_i {
+                                continue;
                             }
-
-                            for &k in negs.iter() {
-                                if k == node_i {
-                                    continue;
-                                }
-
-                                let base_k = k * n_dim;
-
-                                let mut dist_sq = T::zero();
-                                for d in 0..n_dim {
-                                    let diff = embd_flat[base_i + d] - embd_flat[base_k + d];
-                                    dist_sq += diff * diff;
-                                }
-
-                                let dist_sq_safe = dist_sq + consts.eps;
-                                let dist_sq_b = if b_is_one {
-                                    dist_sq_safe
-                                } else {
-                                    lut.get(dist_sq_safe)
-                                };
-
-                                let denom = dist_sq_safe * (T::one() + consts.a * dist_sq_b);
-                                let grad_coeff = (consts.two_gamma_b / denom)
-                                    .max(-consts.clip_val)
-                                    .min(consts.clip_val);
-
-                                for d in 0..n_dim {
-                                    let delta = embd_flat[base_i + d] - embd_flat[base_k + d];
-                                    node_grad[d] += grad_coeff * delta;
-                                }
+                            let yk = &pts[k * n_dim..(k + 1) * n_dim];
+                            let dist_sq = yi
+                                .iter()
+                                .zip(yk)
+                                .fold(T::zero(), |s, (x, y)| s + (*x - *y) * (*x - *y));
+                            let coeff = rep_table.coeff(dist_sq, rep);
+                            for d in 0..n_dim {
+                                g[d] += coeff * (yi[d] - yk[d]);
                             }
                         }
-                    }
-
-                    let embd_node = &embd_flat[base_i..base_i + n_dim];
-                    if !local_has_updates {
-                        node_grad.copy_from_slice(embd_node);
-                        return;
-                    }
-                    for d in 0..n_dim {
-                        let g = node_grad[d];
-                        m_node[d] += one_minus_beta1 * (g - m_node[d]);
-                        v_node[d] += one_minus_beta2 * (g * g - v_node[d]);
-                        node_grad[d] =
-                            embd_node[d] + lr * ad_scale * m_node[d] / (v_node[d].sqrt() + epsc);
-                    }
-                });
-            std::mem::swap(&mut embd_flat, &mut embd_next);
+                        adam_step(yi, g, out, m_node, v_node);
+                    },
+                );
         }
+        std::mem::swap(&mut embd_flat, &mut embd_next);
 
-        // parallelise edge schedules
-        epoch_of_next_sample
-            .par_iter_mut()
-            .zip(epoch_of_next_neg_sample.par_iter_mut())
-            .zip(csr.epochs_per_sample.par_iter())
-            .for_each(|((next_sample, next_neg), &per_sample)| {
-                if *next_sample <= epoch_t {
-                    let per_neg = per_sample / neg_sample_rate_t;
-                    *next_sample += per_sample;
-
-                    let n_neg_samples = ((epoch_t - *next_neg) / per_neg)
-                        .floor()
-                        .to_usize()
-                        .unwrap_or(0);
-
-                    *next_neg += T::from(n_neg_samples).unwrap() * per_neg;
-                }
-            });
-
-        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == params.n_epochs) {
-            println!("  Epoch {}/{}", epoch + 1, params.n_epochs);
+        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == n_epochs) {
+            println!("  Epoch {}/{}", epoch + 1, n_epochs);
         }
     }
 
@@ -2021,7 +1984,7 @@ mod test_umap_optimiser {
 
         assert_eq!(params.lr, 1.0);
         assert_eq!(params.gamma, 1.0);
-        assert_eq!(params.n_epochs, 500);
+        assert_eq!(params.n_epochs, None);
         assert_eq!(params.neg_sample_rate, 5);
         assert_relative_eq!(params.min_dist, DEFAULT_MIN_DIST, epsilon = 1e-6);
         assert!(params.a > 0.0);
@@ -2070,7 +2033,7 @@ mod test_umap_optimiser {
         assert!(params.b > 0.0);
         assert_eq!(params.lr, 1.0);
         assert_eq!(params.gamma, 1.0);
-        assert_eq!(params.n_epochs, 500);
+        assert_eq!(params.n_epochs, Some(500));
         assert_eq!(params.neg_sample_rate, 5);
         assert_relative_eq!(params.min_dist, 0.1, epsilon = 1e-6);
     }
@@ -2219,7 +2182,7 @@ mod test_umap_optimiser {
             b: 1.0,
             lr: 0.5,
             gamma: 1.0,
-            n_epochs: 10,
+            n_epochs: Some(10),
             neg_sample_rate: 2,
             min_dist: 0.1,
             beta1: 0.5,
@@ -2244,7 +2207,7 @@ mod test_umap_optimiser {
             b: 1.0,
             lr: 0.5,
             gamma: 1.0,
-            n_epochs: 10,
+            n_epochs: Some(10),
             neg_sample_rate: 2,
             min_dist: 0.1,
             beta1: 0.5,
@@ -2271,7 +2234,7 @@ mod test_umap_optimiser {
             b: 1.0,
             lr: 1.0,
             gamma: 1.0,
-            n_epochs: 100,
+            n_epochs: Some(100),
             neg_sample_rate: 2,
             min_dist: 0.1,
             beta1: 0.5,
@@ -2302,7 +2265,7 @@ mod test_umap_optimiser {
             b: 1.0,
             lr: 1.0,
             gamma: 1.0,
-            n_epochs: 50,
+            n_epochs: Some(50),
             neg_sample_rate: 2,
             min_dist: 0.1,
             beta1: 0.5,
@@ -2363,7 +2326,7 @@ mod test_umap_optimiser {
             b: 1.0,
             lr: 1.0,
             gamma: 1.0,
-            n_epochs: 50,
+            n_epochs: Some(50),
             neg_sample_rate: 2,
             min_dist: 0.1,
             beta1: 0.5,
@@ -2424,7 +2387,7 @@ mod test_umap_optimiser {
             b: 1.0,
             lr: 0.5,
             gamma: 1.0,
-            n_epochs: 10,
+            n_epochs: Some(10),
             neg_sample_rate: 2,
             min_dist: 0.1,
             beta1: 0.5,
@@ -2459,7 +2422,7 @@ mod test_umap_optimiser {
         ];
 
         let params = UmapOptimParams {
-            n_epochs: 200,
+            n_epochs: Some(200),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2514,7 +2477,7 @@ mod test_umap_optimiser {
         ];
 
         let params = UmapOptimParams {
-            n_epochs: 200,
+            n_epochs: Some(200),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2569,7 +2532,7 @@ mod test_umap_optimiser {
         ];
 
         let params = UmapOptimParams {
-            n_epochs: 200,
+            n_epochs: Some(200),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2664,7 +2627,7 @@ mod test_umap_optimiser {
         let (graph, embd2) = random_graph_and_embedding(200, 8, 5);
         let embd3: Vec<Vec<f64>> = embd2.iter().map(|p| vec![p[0], p[1], 0.0]).collect();
         let params = UmapOptimParams {
-            n_epochs: 100,
+            n_epochs: Some(100),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2690,7 +2653,7 @@ mod test_umap_optimiser {
     fn test_sgd_parallel_one_thread_matches_sgd() {
         let (graph, embd0) = random_graph_and_embedding(200, 8, 7);
         let params = UmapOptimParams {
-            n_epochs: 100,
+            n_epochs: Some(100),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2726,7 +2689,7 @@ mod test_umap_optimiser {
             mu_tot,
         };
         let params = UmapOptimParams {
-            n_epochs: 60,
+            n_epochs: Some(60),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2746,7 +2709,7 @@ mod test_umap_optimiser {
     fn test_sgd_parallel_multi_thread_finite() {
         let (graph, mut embd) = random_graph_and_embedding(2_000, 10, 5);
         let params = UmapOptimParams {
-            n_epochs: 100,
+            n_epochs: Some(100),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2785,7 +2748,7 @@ mod test_umap_optimiser {
             .map(|p| p.into_iter().map(|v| v as f32).collect())
             .collect();
         let params = UmapOptimParams::<f32> {
-            n_epochs: 50,
+            n_epochs: Some(50),
             ..UmapOptimParams::default_2d()
         };
 
@@ -2815,7 +2778,7 @@ mod test_umap_optimiser {
         ];
 
         let params = UmapOptimParams {
-            n_epochs: 200,
+            n_epochs: Some(200),
             ..UmapOptimParams::default_2d()
         };
 

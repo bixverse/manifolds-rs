@@ -698,6 +698,7 @@ where
     T: ManifoldsFloatGpu,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -769,10 +770,10 @@ where
 
     let f = |v: f64| T::from_f64(v).unwrap();
     let two_ab = f(2.0) * params.a * params.b;
-    let n_epochs_t = f(params.n_epochs as f64);
+    let n_epochs_t = f(n_epochs as f64);
     let mut grid: Option<IbGrid<T>> = None;
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         if epoch > 0 {
             let ext = st.ext_partial.clone().read(&client)?;
             (lo, hi) = ext
@@ -843,13 +844,12 @@ where
         }
         std::mem::swap(&mut st.pos_a, &mut st.pos_b);
 
-        if verbosity.normal_verbosity()
-            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == n_epochs)
         {
             println!(
                 "  Epoch {}/{} | span = {:.1} | n_boxes = {}",
                 epoch + 1,
-                params.n_epochs,
+                n_epochs,
                 hi - lo,
                 g.n_boxes
             );
@@ -909,7 +909,7 @@ mod tests {
         let (start, graph) = two_clusters(2_000);
         for epochs in [1usize, 5] {
             let params = UmapOptimParams::<f32> {
-                n_epochs: epochs,
+                n_epochs: Some(epochs),
                 ..UmapOptimParams::default_2d()
             };
             let mut cpu = start.clone();

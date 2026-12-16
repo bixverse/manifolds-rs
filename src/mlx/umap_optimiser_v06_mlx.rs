@@ -1,19 +1,18 @@
 //! MLX port of the umap-learn 0.6 Adam ([`crate::training::umap_optimiser_v06`]).
 //!
-//! Same kernels as the cubecl port in `training::umap_optimiser_v06_gpu`: a
-//! per-node gradient walk over the node's CSR row and a per-coordinate Adam
-//! step. MLX outputs are fresh buffers, so the gradient kernel writes the
-//! row's advanced sampling clocks out rather than updating them in place;
-//! every CSR slot belongs to exactly one row, so the clocks are rewritten in
-//! full. The negative order, the hard-negative projection order and the
-//! force-ratio adaptation run on the host, as on the cubecl path. `f32` only.
+//! Same kernels as the cubecl port in `training::umap_optimiser_v06_gpu`.
+//! Large layouts run one fused launch per epoch on stateless firing rates and
+//! hashed Weyl negatives, the CPU's samples. Small layouts keep a per-node
+//! gradient walk that writes the row's advanced sampling clocks out (MLX
+//! outputs are fresh buffers) and a per-coordinate Adam step. The projection
+//! order and the force-ratio adaptation run on the host. `f32` only.
 
 use rand::{rngs::SmallRng, seq::SliceRandom, SeedableRng};
 
 use crate::mlx::ffi::*;
 use crate::mlx::umap_optimiser_mlx::{launch_1d, LOG_EVERY};
 use crate::prelude::*;
-use crate::training::umap_csr::UmapCsrGraph;
+use crate::training::umap_csr::{negative_hash_key, UmapCsrGraph};
 use crate::training::umap_optimiser_v06::*;
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 
@@ -360,17 +359,298 @@ impl V06Kernels {
     }
 }
 
+/// One fused epoch of the 0.6 Adam on a large layout, one thread per node:
+/// the same stateless samples as the CPU's
+/// [`crate::training::umap_csr::SampleSource::resolve`] and the cubecl
+/// `v06_layout_epoch`, then the Adam step written to fresh outputs.
+///
+/// Template ints: `N_DIM`, `WINDOWED`. `up = [n, epoch, range, key, neg_num,
+/// neg_den]`. `fp = [a, b, two_a_b, rep_num, gamma, clip, rep_eps, step,
+/// inv_bc2, beta1, beta2, eps]`.
+const V06_LARGE_SOURCE: &str = r#"
+    uint node = thread_position_in_grid.x;
+    uint n = up[0];
+    if (node >= n) return;
+    uint epoch = up[1];
+    uint range = up[2];
+    uint key = up[3];
+    uint neg_num = up[4];
+    uint neg_den = up[5];
+    float a = fp[0];
+    float b = fp[1];
+    float two_a_b = fp[2];
+    float rep_num = fp[3];
+    float gamma = fp[4];
+    float clip_val = fp[5];
+    float rep_eps = fp[6];
+
+    uint base_self = node * N_DIM;
+    float cur[N_DIM];
+    float g[N_DIM];
+    for (int d = 0; d < N_DIM; d++) {
+        cur[d] = embd[base_self + d];
+        g[d] = 0.0f;
+    }
+
+    uint total = 0;
+    if (epoch >= 1) {
+        uint end = offsets[node + 1];
+        for (uint p = offsets[node]; p < end; p++) {
+            uint rate = rates[p];
+            uint lo = epoch * rate;
+            if ((lo & 0x7fffffffu) >= rate) continue;
+            uint base_j = other[p] * N_DIM;
+            float dsq = 0.0f;
+            for (int d = 0; d < N_DIM; d++) {
+                float diff = cur[d] - embd[base_j + d];
+                dsq += diff * diff;
+            }
+            if (dsq > 0.0f) {
+                float dsq_b = pow(dsq, b);
+                float coeff = -two_a_b * dsq_b / (dsq * (a * dsq_b + 1.0f));
+                for (int d = 0; d < N_DIM; d++) {
+                    g[d] += coeff * (cur[d] - embd[base_j + d]);
+                }
+            }
+            uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
+            uint count = k * neg_num / neg_den - (k - 1) * neg_num / neg_den;
+            if (k == 1 && count > 0) count -= 1;
+            total += count;
+        }
+    }
+
+    uint win_start = 0;
+    uint span = n;
+    if (WINDOWED) {
+        span = range;
+        uint center = ranks[node];
+        uint half_range = range / 2;
+        if (center > half_range) win_start = center - half_range;
+        if (win_start + range > n) win_start = n - range;
+    }
+    uint x = v06_hash32(v06_hash32(key ^ node) ^ epoch);
+    for (uint q = 0; q < total; q++) {
+        x += 0x9e3779b9u;
+        uint kk = win_start + mulhi(x, span);
+        if (WINDOWED) kk = order[kk];
+        uint base_k = kk * N_DIM;
+        float dsq = 0.0f;
+        for (int d = 0; d < N_DIM; d++) {
+            float diff = cur[d] - embd[base_k + d];
+            dsq += diff * diff;
+        }
+        if (dsq > 0.0f) {
+            float c = rep_num / ((rep_eps + dsq) * (a * pow(dsq, b) + 1.0f));
+            float r = sqrt(dsq);
+            float coeff = clip_val * tanh(c * r / gamma) / r;
+            for (int d = 0; d < N_DIM; d++) {
+                g[d] += coeff * (cur[d] - embd[base_k + d]);
+            }
+        }
+    }
+
+    float step = fp[7];
+    float inv_bc2 = fp[8];
+    float beta1 = fp[9];
+    float beta2 = fp[10];
+    float eps = fp[11];
+    for (int d = 0; d < N_DIM; d++) {
+        uint i = base_self + d;
+        float gd = g[d];
+        if (gd != 0.0f) {
+            float mi = beta1 * m[i] + (1.0f - beta1) * gd;
+            float vi = beta2 * v[i] + (1.0f - beta2) * gd * gd;
+            m_out[i] = mi;
+            v_out[i] = vi;
+            embd_out[i] = cur[d] + step * mi / (sqrt(vi * inv_bc2) + eps);
+        } else {
+            m_out[i] = m[i];
+            v_out[i] = v[i];
+            embd_out[i] = cur[d];
+        }
+    }
+"#;
+
+/// Device twin of [`crate::training::umap_csr::hash32`].
+const V06_HASH_HEADER: &str = r#"
+inline uint v06_hash32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+"#;
+
+/// Number of entries in the f32 parameter buffer of [`V06_LARGE_SOURCE`].
+const N_V06_LARGE_PARAMS: usize = 12;
+
+/// Run the 0.6 Adam on MLX for a layout above [`V06_SMALL_LAYOUT_MAX`]
+/// nodes: one fused launch per epoch ([`V06_LARGE_SOURCE`]) on stateless
+/// firing rates, drawing the CPU run's samples. With hard negatives the
+/// embedding comes back every epoch for the projection order; otherwise the
+/// host queues one epoch ahead of the device.
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `csr` - Graph in CSR form
+/// * `cfg` - Layout configuration
+/// * `seed` - Seed for projections, negatives and the scale adaptation
+/// * `verbose` - `0` silent, `1` or `2` print the epoch every 50 epochs
+///
+/// ### Returns
+///
+/// `Ok(())` or `MlxError` if an mlx-c call fails.
+fn optimise_layout_v06_mlx_large(
+    embd: &mut [f32],
+    n_dim: usize,
+    csr: &UmapCsrGraph<f32>,
+    cfg: &V06Config<f32>,
+    seed: u64,
+    verbose: usize,
+) -> Result<(), ManifoldsError> {
+    let verbosity = parse_verbosity_level(verbose);
+    let n = csr.n;
+    let windowed = cfg.neg_selection_range < n;
+    let range = n.min(V06_MIN_NEG_SELECTION_RANGE.max(cfg.neg_selection_range));
+    let mut neg_scale = HardNegScale::new(cfg.neg_selection_range, n);
+    let lut = SplitPowLut::new(cfg.b);
+
+    install_error_handler();
+    let s = Stream::default_gpu();
+    let kernel = MetalKernel::new(
+        "manifolds_umap_v06_large",
+        &[
+            "embd", "m", "v", "offsets", "other", "rates", "order", "ranks", "up", "fp",
+        ],
+        &["embd_out", "m_out", "v_out"],
+        V06_HASH_HEADER,
+        V06_LARGE_SOURCE,
+    );
+
+    let n_entries = csr.csr_other_node.len() as i32;
+    let total = [(n * n_dim) as i32];
+    let zeros = vec![0.0f32; n * n_dim];
+    let offsets = Array::from_u32(&csr.node_edge_offsets, &[n as i32 + 1]);
+    let other = Array::from_u32(&csr.csr_other_node, &[n_entries]);
+    let rates = Array::from_u32(&csr.firing_rates(), &[n_entries]);
+    let mut cur = Array::from_f32(embd, &total);
+    let mut m = Array::from_f32(&zeros, &total);
+    let mut v = Array::from_f32(&zeros, &total);
+    let key = negative_hash_key(seed);
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    let (mut order, mut ranks) = if windowed {
+        projection_order(embd, n_dim, &mut rng)
+    } else {
+        (vec![0u32], vec![0u32])
+    };
+    let mut order_arr = Array::from_u32(&order, &[order.len() as i32]);
+    let mut ranks_arr = Array::from_u32(&ranks, &[ranks.len() as i32]);
+
+    let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
+    let mut fp = [0.0f32; N_V06_LARGE_PARAMS];
+    fp[0] = cfg.a;
+    fp[1] = cfg.b;
+    fp[2] = 2.0 * cfg.a * cfg.b;
+    fp[4] = cfg.gamma;
+    fp[5] = cfg.gamma.min(V06_REP_CLIP_MAX as f32);
+    fp[6] = V06_REP_EPS as f32;
+    fp[9] = V06_BETA1 as f32;
+    fp[10] = V06_BETA2 as f32;
+    fp[11] = V06_ADAM_EPS as f32;
+    let f32_out = |shape| OutputSpec {
+        shape,
+        dtype: MLX_FLOAT32,
+    };
+
+    for epoch in 0..cfg.n_epochs {
+        if windowed && HardNegScale::due(epoch, cfg.n_epochs) {
+            neg_scale.update(negative_force_ratio(
+                embd,
+                n_dim,
+                &order,
+                cfg.neg_selection_range.max(1),
+                cfg,
+                &lut,
+                &mut adapt_rng,
+            ));
+        }
+        let t = (epoch + 1) as i32;
+        let bc1 = 1.0 - V06_BETA1.powi(t);
+        let bc2 = 1.0 - V06_BETA2.powi(t);
+        fp[3] = (neg_scale.scale * 2.0 * cfg.gamma as f64 * cfg.b as f64) as f32;
+        fp[7] = (alphas[epoch] / bc1) as f32;
+        fp[8] = (1.0 / bc2) as f32;
+        let up = Array::from_u32(
+            &[
+                n as u32,
+                epoch as u32,
+                range as u32,
+                key,
+                2 * cfg.neg_sample_rate as u32,
+                3,
+            ],
+            &[6],
+        );
+        let fp_arr = Array::from_f32(&fp, &[N_V06_LARGE_PARAMS as i32]);
+
+        let (grid, tg) = launch_1d(n);
+        let mut out = kernel
+            .apply(
+                &[
+                    &cur, &m, &v, &offsets, &other, &rates, &order_arr, &ranks_arr, &up, &fp_arr,
+                ],
+                &[f32_out(&total), f32_out(&total), f32_out(&total)],
+                grid,
+                tg,
+                &[("N_DIM", n_dim as i32), ("WINDOWED", windowed as i32)],
+                &s,
+            )?
+            .into_iter();
+        let mut next = || out.next().expect("the layout kernel has three outputs");
+        let (e_next, m_next, v_next) = (next(), next(), next());
+
+        if windowed {
+            eval_all(&[&e_next, &m_next, &v_next], false)?;
+            embd.copy_from_slice(e_next.as_f32()?);
+            (order, ranks) = projection_order(embd, n_dim, &mut rng);
+            order_arr = Array::from_u32(&order, &[n as i32]);
+            ranks_arr = Array::from_u32(&ranks, &[n as i32]);
+        } else {
+            eval_all(&[&e_next, &m_next, &v_next], true)?;
+            eval_all(&[&cur], false)?;
+        }
+        (cur, m, v) = (e_next, m_next, v_next);
+
+        if verbosity.normal_verbosity()
+            && ((epoch + 1) % LOG_EVERY == 0 || epoch + 1 == cfg.n_epochs)
+        {
+            println!("  Epoch {}/{}", epoch + 1, cfg.n_epochs);
+        }
+    }
+
+    eval_all(&[&cur], false)?;
+    embd.copy_from_slice(cur.as_f32()?);
+    drop((cur, m, v));
+    clear_cache()
+}
+
 //////////
 // Main //
 //////////
 
 /// Run the 0.6 Adam layout on MLX.
 ///
-/// Same schedule, negatives and adaptation as [`optimise_layout_v06`]; a seed
-/// draws the same orders as the CPU run. Differs only in float rounding
-/// (device `pow` against the CPU's lookup table). With hard negatives the
-/// embedding comes back to the host every epoch for the projection order, so
-/// each epoch blocks; otherwise the host runs one epoch ahead of the device.
+/// Layouts above [`V06_SMALL_LAYOUT_MAX`] nodes take
+/// [`optimise_layout_v06_mlx_large`]. Smaller ones run the small-layout
+/// kernels here, as the CPU's small-layout path: stateful clocks and a node
+/// order shuffled, or re-projected with hard negatives, on the host every
+/// epoch. A seed draws the CPU run's orders; results differ only in float
+/// rounding.
 ///
 /// ### Params
 ///
@@ -402,18 +682,11 @@ fn optimise_layout_v06_mlx(
         });
     }
 
-    let small = n <= V06_SMALL_LAYOUT_MAX;
+    if n > V06_SMALL_LAYOUT_MAX {
+        return optimise_layout_v06_mlx_large(embd, n_dim, csr, cfg, seed, verbose);
+    }
     let hard_negatives = cfg.neg_selection_range < n;
-    let windowed = hard_negatives && !small;
-    let range = n.min(V06_MIN_NEG_SELECTION_RANGE.max(cfg.neg_selection_range));
-    let modulus = if small { n } else { range };
-    let mut neg_scale = HardNegScale::new(cfg.neg_selection_range, n);
-    let lut = SplitPowLut::new(cfg.b);
-    let attr_scale = if small {
-        V06_SMALL_ATTRACTION_SCALE as f32
-    } else {
-        1.0
-    };
+    let attr_scale = V06_SMALL_ATTRACTION_SCALE as f32;
 
     let n_entries = csr.csr_edge_idx.len();
     let neg_period_scale = V06_NEG_PERIOD_SCALE as f32 / cfg.neg_sample_rate.max(1) as f32;
@@ -457,14 +730,9 @@ fn optimise_layout_v06_mlx(
     };
 
     let mut rng = SmallRng::seed_from_u64(seed);
-    let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    let (mut order, mut ranks): (Vec<u32>, Vec<u32>) = if windowed {
-        projection_order(embd, n_dim, &mut rng)
-    } else {
-        ((0..n as u32).collect(), vec![0u32; 1])
-    };
+    let mut order: Vec<u32> = (0..n as u32).collect();
     let mut order_arr = Array::from_u32(&order, &[n as i32]);
-    let mut ranks_arr = Array::from_u32(&ranks, &[ranks.len() as i32]);
+    let ranks_arr = Array::from_u32(&[0u32], &[1]);
 
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
     let mut fp = [0.0f32; N_V06_PARAMS];
@@ -480,32 +748,17 @@ fn optimise_layout_v06_mlx(
     fp[13] = V06_ADAM_EPS as f32;
 
     for epoch in 0..cfg.n_epochs {
-        if windowed && HardNegScale::due(epoch, cfg.n_epochs) {
-            neg_scale.update(negative_force_ratio(
-                embd,
-                n_dim,
-                &order,
-                cfg.neg_selection_range.max(1),
-                cfg,
-                &lut,
-                &mut adapt_rng,
-            ));
-        }
-
         let t = (epoch + 1) as i32;
         let bc1 = 1.0 - V06_BETA1.powi(t);
         let bc2 = 1.0 - V06_BETA2.powi(t);
         fp[0] = epoch as f32;
-        fp[8] = if small { 1.0 } else { neg_scale.scale as f32 };
+        fp[8] = 1.0;
         fp[9] = (alphas[epoch] / bc1) as f32;
         fp[10] = (1.0 / bc2) as f32;
-        let up = Array::from_u32(
-            &[n as u32, epoch as u32, range as u32, modulus as u32],
-            &[4],
-        );
+        let up = Array::from_u32(&[n as u32, epoch as u32, n as u32, n as u32], &[4]);
         let fp_arr = Array::from_f32(&fp, &[N_V06_PARAMS as i32]);
 
-        let next = k.epoch(&st, &g, &order_arr, &ranks_arr, windowed, &up, &fp_arr, &s)?;
+        let next = k.epoch(&st, &g, &order_arr, &ranks_arr, false, &up, &fp_arr, &s)?;
         let state = [
             &next.embd,
             &next.m,
@@ -516,8 +769,7 @@ fn optimise_layout_v06_mlx(
         if hard_negatives {
             eval_all(&state, false)?;
             embd.copy_from_slice(next.embd.as_f32()?);
-            (order, ranks) = projection_order(embd, n_dim, &mut rng);
-            ranks_arr = Array::from_u32(&ranks, &[n as i32]);
+            (order, _) = projection_order(embd, n_dim, &mut rng);
         } else {
             eval_all(&state, true)?;
             eval_all(&[&st.embd], false)?;
@@ -597,7 +849,7 @@ where
         b: params.b,
         gamma: params.gamma,
         lr: params.lr,
-        n_epochs: params.n_epochs,
+        n_epochs: params.epochs(n),
         neg_sample_rate: params.neg_sample_rate,
         neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
         good_init,
@@ -687,9 +939,10 @@ mod tests {
 
     #[test]
     fn test_v06_mlx_matches_cpu_hard_negatives() {
-        // a few epochs only: rounding eventually swaps two near-tied ranks in
-        // the projection order, after which the two draw different negatives
-        let gap = cpu_mlx_gap(1500, 500, 3);
+        // two epochs only (nothing fires at epoch 0): rounding soon swaps two
+        // near-tied ranks in the projection order, after which the two draw
+        // different negatives
+        let gap = cpu_mlx_gap(1500, 500, 2);
         assert!(gap < 1e-3, "relative gap {gap}");
     }
 
@@ -705,7 +958,7 @@ mod tests {
             })
             .collect();
         let mut p = UmapOptimParams::<f32>::default_2d();
-        p.n_epochs = 50;
+        p.n_epochs = Some(50);
         let run = || {
             let mut e = start.clone();
             optimise_embedding_adam_v06_mlx(&mut e, &graph, &p, false, 42, 0).unwrap();

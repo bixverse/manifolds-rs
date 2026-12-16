@@ -26,6 +26,12 @@ harness = false
 required-features = ["large_scale_diagnostics"]
 
 ## Timing and recall of the CPU NN-Descent and IVF kNN graphs. Plain `main`.
+## Timing and kNN preservation of the CPU UMAP Adam optimisers on real data. Plain `main`.
+[[bench]]
+name = "umap_cpu_optim"
+harness = false
+required-features = ["large_scale_diagnostics"]
+
 [[bench]]
 name = "knn"
 harness = false

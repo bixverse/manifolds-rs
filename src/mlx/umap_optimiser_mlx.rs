@@ -1,11 +1,11 @@
-//! UMAP / densMAP Adam optimiser on MLX. Same maths, hash and edge schedule as
-//! the cubecl version in `training::umap_optimiser_gpu`, so the two agree up to
-//! float rounding.
+//! UMAP / densMAP Adam optimiser on MLX. Same maths and stateless edge
+//! sampling as the cubecl version in `training::umap_optimiser_gpu`, so the
+//! two agree up to float rounding.
 //!
-//! One epoch is three kernels, as on the cubecl path: gradient per node, Adam
-//! step per coordinate, schedule advance per edge. MLX kernels write fresh
-//! output buffers, so fusing all three into one per-node kernel would be race-free,
-//! but it runs slower than the split.
+//! One epoch is two kernels, as on the cubecl path: gradient per node, then
+//! the Adam step per coordinate. MLX kernels write fresh output buffers, so
+//! fusing them into one per-node kernel would be race-free, but it ran slower
+//! than the split.
 //!
 //! The host stays at most one epoch ahead of the device: it submits epoch
 //! `t` asynchronously, then waits on epoch `t - 1`. Unbounded, it would queue
@@ -44,43 +44,34 @@ pub(super) const HILBERT_MIN_N: usize = 100_000;
 // Kernel sources //
 ////////////////////
 
-/// Splitmix-style negative-sampling hash, bit-identical to the cubecl
-/// `gpu_hash_neg` and the host `cpu_hash_neg`.
+/// Device twin of [`crate::training::umap_csr::hash32`].
 const HASH_HEADER: &str = r#"
-inline uint hash_neg(uint seed, uint node, uint epoch, uint edge_local, uint neg, uint n) {
-    uint h = seed
-        ^ (node * 0x9E3779B1u)
-        ^ (epoch * 0x85EBCA77u)
-        ^ (edge_local * 0xC2B2AE3Du)
-        ^ (neg * 0x27D4EB2Fu);
-    h ^= h >> 16;
-    h *= 0x7FEB352Du;
-    h ^= h >> 15;
-    h *= 0x846CA68Bu;
-    h ^= h >> 16;
-    return h % n;
+inline uint umap_hash32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
 }
 "#;
 
-/// Gradient, one thread per node over its CSR slice: attraction, the densMAP
-/// term and the negatives. Writes the full gradient and whether any edge
-/// fired.
+/// Gradient, one thread per node over its CSR slice: attraction and the
+/// densMAP term on the edges that fire, then the node's negatives as one
+/// Weyl sequence. The CPU's stateless samples, as the cubecl
+/// `umap_grad_accum`. Writes the full gradient and whether any edge fired.
 ///
-/// Template ints: `N_DIM`, `NEG_RATE`, `DENS` (0 or 1, compiles the density
-/// term in or out). `up = [n, epoch, seed, n_edges]`. `fp = [epoch_f, a, b,
-/// 2ab, 2 gamma b, clip, rep_eps, dist_sq_threshold, lr_alpha, epsc,
-/// 1 - beta1, 1 - beta2, dens_coeff]`, shared by all three epoch kernels.
-///
-/// Negatives are gathered before any is consumed so the random row loads are
-/// in flight together.
+/// Template ints: `N_DIM`, `DENS` (0 or 1, compiles the density term in or
+/// out). `up = [n, epoch, key, neg_rate]`. `fp = [unused, a, b, 2ab,
+/// 2 gamma b, clip, rep_eps, dist_sq_threshold, lr_alpha, epsc, 1 - beta1,
+/// 1 - beta2, dens_coeff]`, shared by both epoch kernels.
 const GRAD_SOURCE: &str = r#"
     uint node = thread_position_in_grid.x;
     uint n = up[0];
     if (node >= n) return;
     uint epoch = up[1];
-    uint seed = up[2];
+    uint key = up[2];
+    uint neg_rate = up[3];
 
-    float epoch_f = fp[0];
     float a = fp[1];
     float b = fp[2];
     float two_a_b = fp[3];
@@ -98,21 +89,17 @@ const GRAD_SOURCE: &str = r#"
         grad[d] = 0.0f;
     }
 
-    constexpr int NEG_SLOTS = NEG_RATE > 0 ? NEG_RATE : 1;
-    uint neg_node[NEG_SLOTS];
-    float neg_pos[NEG_SLOTS * N_DIM];
-
     uint start = node_edge_offsets[node];
     uint end = node_edge_offsets[node + 1];
     bool active = false;
-    uint edge_local = 0;
-    for (uint pos = start; pos < end; pos++, edge_local++) {
+    uint total = 0;
+    for (uint pos = start; epoch >= 1 && pos < end; pos++) {
+        uint rate = rates[pos];
+        uint lo = epoch * rate;
+        if ((lo & 0x7fffffffu) >= rate) continue;
+        active = true;
         uint e = csr_edge_idx[pos];
         uint other = csr_other_node[pos];
-        float next = epoch_of_next_sample[e];
-        bool fires = next <= epoch_f;
-        if (!fires) continue;
-        active = true;
 
         uint base_other = other * N_DIM;
         float delta[N_DIM];
@@ -152,27 +139,30 @@ const GRAD_SOURCE: &str = r#"
             }
         }
 
-        for (int k = 0; k < NEG_RATE; k++) {
-            uint kn = hash_neg(seed, node, epoch, edge_local, (uint)k, n);
-            neg_node[k] = kn;
-            for (int d = 0; d < N_DIM; d++) {
-                neg_pos[k * N_DIM + d] = embd[kn * N_DIM + d];
-            }
+        // negatives once per undirected edge, from its lower endpoint
+        if (other > node) {
+            uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
+            total += (k == 1 && neg_rate > 0) ? neg_rate - 1 : neg_rate;
         }
-        for (int k = 0; k < NEG_RATE; k++) {
-            if (neg_node[k] == node) continue;
-            float dist_sq_k = 0.0f;
-            for (int d = 0; d < N_DIM; d++) {
-                float diff = self_pos[d] - neg_pos[k * N_DIM + d];
-                dist_sq_k += diff * diff;
-            }
-            float dist_sq_safe = dist_sq_k + rep_eps;
-            float dist_sq_b = pow(dist_sq_safe, b);
-            float denom = dist_sq_safe * (1.0f + a * dist_sq_b);
-            float grad_coeff = clamp(two_gamma_b / denom, -clip_val, clip_val);
-            for (int d = 0; d < N_DIM; d++) {
-                grad[d] += grad_coeff * (self_pos[d] - neg_pos[k * N_DIM + d]);
-            }
+    }
+
+    uint x = umap_hash32(umap_hash32(key ^ node) ^ epoch);
+    for (uint q = 0; q < total; q++) {
+        x += 0x9e3779b9u;
+        uint kn = mulhi(x, n);
+        if (kn == node) continue;
+        uint base_k = kn * N_DIM;
+        float dist_sq_k = 0.0f;
+        for (int d = 0; d < N_DIM; d++) {
+            float diff = self_pos[d] - embd[base_k + d];
+            dist_sq_k += diff * diff;
+        }
+        float dist_sq_safe = dist_sq_k + rep_eps;
+        float dist_sq_b = pow(dist_sq_safe, b);
+        float denom = dist_sq_safe * (1.0f + a * dist_sq_b);
+        float grad_coeff = min(two_gamma_b / denom, clip_val);
+        for (int d = 0; d < N_DIM; d++) {
+            grad[d] += grad_coeff * (self_pos[d] - embd[base_k + d]);
         }
     }
 
@@ -209,17 +199,6 @@ const ADAM_SOURCE: &str = r#"
         v_out[i] = v_old;
         embd_out[i] = e_old;
     }
-"#;
-
-/// Edge schedule advance, one thread per edge: cursors that fired this epoch
-/// move on by one period.
-///
-/// `up` and `fp` as in [`GRAD_SOURCE`].
-const SCHED_SOURCE: &str = r#"
-    uint e = thread_position_in_grid.x;
-    if (e >= up[3]) return;
-    float next = epoch_of_next_sample[e];
-    next_out[e] = next <= fp[0] ? next + epochs_per_sample[e] : next;
 "#;
 
 /// densMAP embedding radii, one thread per node over its full CSR slice.
@@ -266,8 +245,6 @@ struct EpochState {
     m: Array,
     /// Second Adam moment `[n * n_dim]`
     v: Array,
-    /// Edge sampling cursors `[n_edges]`
-    epoch_of_next_sample: Array,
 }
 
 /// Arrays uploaded once and read by every epoch.
@@ -278,8 +255,8 @@ struct GraphArrays {
     csr_edge_idx: Array,
     /// CSR other endpoints `[2 * n_edges]`
     csr_other_node: Array,
-    /// Sampling period per edge `[n_edges]`
-    epochs_per_sample: Array,
+    /// Fixed-point firing rate per CSR entry `[2 * n_edges]`
+    rates: Array,
     /// Graph weight per edge `[n_edges]`, read only by the density term
     mu: Array,
 }
@@ -329,16 +306,12 @@ struct Kernels {
     grad: MetalKernel,
     /// [`ADAM_SOURCE`]
     adam: MetalKernel,
-    /// [`SCHED_SOURCE`]
-    sched: MetalKernel,
     /// densMAP radii kernel, [`RADII_KERNEL_SOURCE`]
     radii: MetalKernel,
     /// Number of nodes
     n: usize,
     /// Embedding dimensionality
     n_dim: usize,
-    /// Number of unique undirected edges
-    n_edges: usize,
 }
 
 impl Kernels {
@@ -348,17 +321,16 @@ impl Kernels {
     ///
     /// * `n` - Number of nodes
     /// * `n_dim` - Embedding dimensionality
-    /// * `n_edges` - Number of unique undirected edges
     ///
     /// ### Returns
     ///
     /// The kernel set
-    fn new(n: usize, n_dim: usize, n_edges: usize) -> Self {
+    fn new(n: usize, n_dim: usize) -> Self {
         let grad = MetalKernel::new(
             "manifolds_umap_grad",
             &[
                 "embd",
-                "epoch_of_next_sample",
+                "rates",
                 "node_edge_offsets",
                 "csr_edge_idx",
                 "csr_other_node",
@@ -380,13 +352,6 @@ impl Kernels {
             "",
             ADAM_SOURCE,
         );
-        let sched = MetalKernel::new(
-            "manifolds_umap_sched",
-            &["epoch_of_next_sample", "epochs_per_sample", "up", "fp"],
-            &["next_out"],
-            "",
-            SCHED_SOURCE,
-        );
         let radii = MetalKernel::new(
             "manifolds_umap_dens_radii",
             &["embd", "node_edge_offsets", "csr_other_node", "up", "rp"],
@@ -397,11 +362,9 @@ impl Kernels {
         Self {
             grad,
             adam,
-            sched,
             radii,
             n,
             n_dim,
-            n_edges,
         }
     }
 
@@ -414,7 +377,7 @@ impl Kernels {
         launch_1d(self.n)
     }
 
-    /// Queue one epoch: gradient, Adam step, schedule advance.
+    /// Queue one epoch: gradient, then the Adam step.
     ///
     /// ### Params
     ///
@@ -422,8 +385,7 @@ impl Kernels {
     /// * `g` - Constant graph arrays
     /// * `dens` - Density arrays, or dummies when `dens_on` is false
     /// * `dens_on` - Compile in the density term
-    /// * `neg_rate` - Negatives per firing edge
-    /// * `up` - `[n, epoch, seed, n_edges]`
+    /// * `up` - `[n, epoch, key, neg_rate]`
     /// * `fp` - Per-epoch f32 parameters, see [`GRAD_SOURCE`]
     /// * `s` - Stream to run on
     ///
@@ -437,21 +399,19 @@ impl Kernels {
         g: &GraphArrays,
         dens: &DensArrays,
         dens_on: bool,
-        neg_rate: usize,
         up: &Array,
         fp: &Array,
         s: &Stream,
     ) -> Result<EpochState, ManifoldsError> {
         let total = [(self.n * self.n_dim) as i32];
         let nodes = [self.n as i32];
-        let edges = [self.n_edges as i32];
         let (grid, tg) = self.node_grid();
         let mut g_out = self
             .grad
             .apply(
                 &[
                     &st.embd,
-                    &st.epoch_of_next_sample,
+                    &g.rates,
                     &g.node_edge_offsets,
                     &g.csr_edge_idx,
                     &g.csr_other_node,
@@ -474,11 +434,7 @@ impl Kernels {
                 ],
                 grid,
                 tg,
-                &[
-                    ("N_DIM", self.n_dim as i32),
-                    ("NEG_RATE", neg_rate as i32),
-                    ("DENS", dens_on as i32),
-                ],
+                &[("N_DIM", self.n_dim as i32), ("DENS", dens_on as i32)],
                 s,
             )?
             .into_iter();
@@ -511,29 +467,11 @@ impl Kernels {
             )?
             .into_iter();
 
-        let (grid, tg) = launch_1d(self.n_edges);
-        let next = self
-            .sched
-            .apply(
-                &[&st.epoch_of_next_sample, &g.epochs_per_sample, up, fp],
-                &[OutputSpec {
-                    shape: &edges,
-                    dtype: MLX_FLOAT32,
-                }],
-                grid,
-                tg,
-                &[],
-                s,
-            )?
-            .pop()
-            .expect("the schedule kernel has one output");
-
         let mut next_a = || a_out.next().expect("the Adam kernel has three outputs");
         Ok(EpochState {
             embd: next_a(),
             m: next_a(),
             v: next_a(),
-            epoch_of_next_sample: next,
         })
     }
 
@@ -681,6 +619,7 @@ where
     T: ManifoldsFloat,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -710,7 +649,7 @@ where
 
     install_error_handler();
     let s = Stream::default_gpu();
-    let k = Kernels::new(n, n_dim, csr.n_edges);
+    let k = Kernels::new(n, n_dim);
 
     let total = [(n * n_dim) as i32];
     let edges = [csr.n_edges as i32];
@@ -720,16 +659,15 @@ where
         node_edge_offsets: Array::from_u32(&csr.node_edge_offsets, &[n as i32 + 1]),
         csr_edge_idx: Array::from_u32(&csr.csr_edge_idx, &csr_len),
         csr_other_node: Array::from_u32(&csr.csr_other_node, &csr_len),
-        epochs_per_sample: Array::from_f32(&csr.epochs_per_sample, &edges),
+        rates: Array::from_u32(&csr.firing_rates(), &csr_len),
         mu: Array::from_f32(&csr.mu, &edges),
     };
-    // cursors start one period in, the first sample event
     let mut st = EpochState {
         embd: Array::from_f32(&embd_flat, &total),
         m: Array::from_f32(&zeros, &total),
         v: Array::from_f32(&zeros, &total),
-        epoch_of_next_sample: Array::from_f32(&csr.epochs_per_sample, &edges),
     };
+    let key = negative_hash_key(seed);
 
     let two = 2.0f32;
     let mut fp = [0.0f32; N_EPOCH_PARAMS];
@@ -743,23 +681,22 @@ where
     fp[10] = 1.0 - params.beta1;
     fp[11] = 1.0 - params.beta2;
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         // radii and weights before the gradient, so both see the same embedding
         let (dens_arrays, dens_coeff) = match dens.as_ref() {
-            Some(d) if d.is_active(epoch, params.n_epochs) => {
+            Some(d) if d.is_active(epoch, n_epochs) => {
                 let (arrays, coeff) = dens_update(&k, &st.embd, &g, &params, d, &s)?;
                 (arrays, Some(coeff))
             }
             _ => (DensArrays::dummy(), None),
         };
 
-        let (lr_alpha, epsc) = adam_epoch_scalars(&params, epoch);
-        fp[0] = epoch as f32;
+        let (lr_alpha, epsc) = adam_epoch_scalars(&params, epoch, n_epochs);
         fp[8] = lr_alpha;
         fp[9] = epsc;
         fp[12] = dens_coeff.unwrap_or(0.0);
         let up = Array::from_u32(
-            &[n as u32, epoch as u32, seed as u32, csr.n_edges as u32],
+            &[n as u32, epoch as u32, key, params.neg_sample_rate as u32],
             &[4],
         );
         let fp_arr = Array::from_f32(&fp, &[N_EPOCH_PARAMS as i32]);
@@ -769,22 +706,16 @@ where
             &g,
             &dens_arrays,
             dens_coeff.is_some(),
-            params.neg_sample_rate,
             &up,
             &fp_arr,
             &s,
         )?;
-        eval_all(
-            &[&next.embd, &next.m, &next.v, &next.epoch_of_next_sample],
-            true,
-        )?;
+        eval_all(&[&next.embd, &next.m, &next.v], true)?;
         eval_all(&[&st.embd], false)?;
         st = next;
 
-        if verbosity.normal_verbosity()
-            && ((epoch + 1) % LOG_EVERY == 0 || epoch + 1 == params.n_epochs)
-        {
-            println!("  Epoch {}/{}", epoch + 1, params.n_epochs);
+        if verbosity.normal_verbosity() && ((epoch + 1) % LOG_EVERY == 0 || epoch + 1 == n_epochs) {
+            println!("  Epoch {}/{}", epoch + 1, n_epochs);
         }
     }
 
@@ -842,7 +773,7 @@ mod tests {
             b: 0.9,
             lr: 1.0,
             gamma: 1.0,
-            n_epochs: 50,
+            n_epochs: Some(50),
             neg_sample_rate: 5,
             min_dist: 0.1,
             beta1: 0.5,
@@ -873,8 +804,8 @@ mod tests {
         }
     }
 
-    /// Host state of one epoch: embedding, moments, cursors.
-    type HostState = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+    /// Host state of one epoch: embedding and moments.
+    type HostState = (Vec<f32>, Vec<f32>, Vec<f32>);
 
     /// Density radii and weights, when the density term ran.
     type DensOut = Option<(Vec<f32>, Vec<f32>)>;
@@ -886,12 +817,12 @@ mod tests {
         st: &HostState,
         params: &UmapOptimParams<f32>,
         epoch: usize,
-        seed: u32,
+        key: u32,
         dens: Option<&DensState<f32>>,
     ) -> (HostState, DensOut) {
         let n = csr.n;
         let s = Stream::default_gpu();
-        let k = Kernels::new(n, 2, csr.n_edges);
+        let k = Kernels::new(n, 2);
         let total = [2 * n as i32];
         let edges = [csr.n_edges as i32];
         let csr_len = [2 * csr.n_edges as i32];
@@ -899,14 +830,13 @@ mod tests {
             node_edge_offsets: Array::from_u32(&csr.node_edge_offsets, &[n as i32 + 1]),
             csr_edge_idx: Array::from_u32(&csr.csr_edge_idx, &csr_len),
             csr_other_node: Array::from_u32(&csr.csr_other_node, &csr_len),
-            epochs_per_sample: Array::from_f32(&csr.epochs_per_sample, &edges),
+            rates: Array::from_u32(&csr.firing_rates(), &csr_len),
             mu: Array::from_f32(&csr.mu, &edges),
         };
         let state = EpochState {
             embd: Array::from_f32(&st.0, &total),
             m: Array::from_f32(&st.1, &total),
             v: Array::from_f32(&st.2, &total),
-            epoch_of_next_sample: Array::from_f32(&st.3, &edges),
         };
         let (dens_arrays, coeff) = match dens {
             Some(d) => {
@@ -915,9 +845,9 @@ mod tests {
             }
             None => (DensArrays::dummy(), None),
         };
-        let (lr_alpha, epsc) = adam_epoch_scalars(params, epoch);
+        let (lr_alpha, epsc) = adam_epoch_scalars(params, epoch, params.epochs(n));
         let fp = [
-            epoch as f32,
+            0.0,
             params.a,
             params.b,
             2.0 * params.a * params.b,
@@ -937,17 +867,15 @@ mod tests {
                 &g,
                 &dens_arrays,
                 coeff.is_some(),
-                params.neg_sample_rate,
-                &Array::from_u32(&[n as u32, epoch as u32, seed, csr.n_edges as u32], &[4]),
+                &Array::from_u32(
+                    &[n as u32, epoch as u32, key, params.neg_sample_rate as u32],
+                    &[4],
+                ),
                 &Array::from_f32(&fp, &[N_EPOCH_PARAMS as i32]),
                 &s,
             )
             .unwrap();
-        eval_all(
-            &[&next.embd, &next.m, &next.v, &next.epoch_of_next_sample],
-            false,
-        )
-        .unwrap();
+        eval_all(&[&next.embd, &next.m, &next.v], false).unwrap();
         let dens_out = coeff.map(|_| {
             (
                 dens_arrays.re.as_f32().unwrap().to_vec(),
@@ -959,7 +887,6 @@ mod tests {
                 next.embd.as_f32().unwrap().to_vec(),
                 next.m.as_f32().unwrap().to_vec(),
                 next.v.as_f32().unwrap().to_vec(),
-                next.epoch_of_next_sample.as_f32().unwrap().to_vec(),
             ),
             dens_out,
         )
@@ -971,18 +898,17 @@ mod tests {
         st: &HostState,
         params: &UmapOptimParams<f32>,
         epoch: usize,
-        seed: u32,
+        key: u32,
         dens: Option<&CpuDensRef<f32>>,
     ) -> HostState {
         let n = csr.n;
-        let epoch_f = epoch as f32;
+        let rates = csr.firing_rates();
         let grad = cpu_grad_accum(
             &st.0,
             csr,
-            &st.3,
             2,
             epoch,
-            seed,
+            key,
             params.neg_sample_rate,
             params,
             dens,
@@ -991,7 +917,7 @@ mod tests {
             .map(|node| {
                 let s0 = csr.node_edge_offsets[node] as usize;
                 let s1 = csr.node_edge_offsets[node + 1] as usize;
-                (s0..s1).any(|p| st.3[csr.csr_edge_idx[p] as usize] <= epoch_f) as u32
+                (epoch >= 1 && (s0..s1).any(|p| fires(rates[p], epoch as u64))) as u32
             })
             .collect();
         let (mut embd, mut m, mut v) = (st.0.clone(), st.1.clone(), st.2.clone());
@@ -1005,14 +931,9 @@ mod tests {
             2,
             params,
             epoch,
-            params.n_epochs,
+            params.epochs(n),
         );
-        let next: Vec<f32> =
-            st.3.iter()
-                .zip(&csr.epochs_per_sample)
-                .map(|(&c, &p)| if c <= epoch_f { c + p } else { c })
-                .collect();
-        (embd, m, v, next)
+        (embd, m, v)
     }
 
     /// Non-trivial starting state: spread embedding, non-zero moments.
@@ -1022,7 +943,7 @@ mod tests {
         let v: Vec<f32> = (0..2 * n)
             .map(|i| 0.01 + (i as f32 * 0.11).cos().abs())
             .collect();
-        (spread_embd(n), m, v, csr.epochs_per_sample.clone())
+        (spread_embd(n), m, v)
     }
 
     #[test]
@@ -1036,20 +957,18 @@ mod tests {
         assert_close(&got.0, &want.0, 1e-4, "embd");
         assert_close(&got.1, &want.1, 1e-4, "m");
         assert_close(&got.2, &want.2, 1e-4, "v");
-        assert_eq!(got.3, want.3, "edge cursors");
-        assert!(got.3 != st.3, "no edge fired, the test proves nothing");
+        assert!(got.0 != st.0, "no edge fired, the test proves nothing");
     }
 
     #[test]
     fn test_mlx_epoch_nothing_fires_is_identity() {
         let csr = UmapCsrGraph::from_graph(&ring_graph(32)).unwrap();
         let st = start_state(&csr);
-        // every period is >= 1, so nothing is due at epoch 0
+        // nothing fires at epoch 0
         let (got, _) = mlx_epoch(&csr, &st, &params(), 0, 7, None);
         assert_eq!(got.0, st.0);
         assert_eq!(got.1, st.1);
         assert_eq!(got.2, st.2);
-        assert_eq!(got.3, st.3);
     }
 
     #[test]

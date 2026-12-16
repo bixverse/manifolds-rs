@@ -748,7 +748,7 @@ fn umap_integration_precomputed_graph_truncated_to_k() {
     .unwrap();
 
     let mut params = UmapParams::<f64>::default();
-    params.optim_params.n_epochs = 20;
+    params.optim_params.n_epochs = Some(20);
 
     let run = |k: usize, width: usize| {
         let knn = (

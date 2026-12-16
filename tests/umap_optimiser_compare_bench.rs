@@ -341,7 +341,7 @@ fn run_embedding_quality(n: usize, d: usize) {
     let knn = |ann: &str| run_ann_search(data.as_ref(), K, ann.into(), &nn, 42, 0).unwrap();
     let exact = knn("exhaustive_mlx");
     let params = UmapOptimParams::<f32> {
-        n_epochs: N_EPOCHS,
+        n_epochs: Some(N_EPOCHS),
         ..Default::default()
     };
 
@@ -424,7 +424,7 @@ fn run_compare(n_per_cluster: usize, v06: bool) {
     );
 
     let params = UmapOptimParams::<f32> {
-        n_epochs: N_EPOCHS,
+        n_epochs: Some(N_EPOCHS),
         ..Default::default()
     };
     let init = random_embedding(n, 7);
