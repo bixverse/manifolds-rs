@@ -273,6 +273,9 @@ pub fn ibumap_hadamard<F: Float + CubeElement + LaunchArg>(
 /// * `norm_eps` - Guard on the norm in the clip
 /// * `wg` - Workgroup width; comptime
 /// * `log2_wg` - `log2(wg)`; comptime
+/// * `plane_rows` - Walk the CSR one row per plane, lanes striding the row's
+///   entries, so the CSR reads coalesce; comptime. Needs a fixed plane size
+///   dividing `wg`
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
@@ -300,6 +303,7 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
     norm_eps: F,
     #[comptime] wg: u32,
     #[comptime] log2_wg: u32,
+    #[comptime] plane_rows: bool,
 ) {
     let mut sh_lo = Shared::<[F]>::new_slice(wg as usize);
     let mut sh_hi = Shared::<[F]>::new_slice(wg as usize);
@@ -312,12 +316,53 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
     // neutral elements; f32 range covers any embedding
     let mut lo = F::new(3.0e38_f32);
     let mut hi = F::new(-3.0e38_f32);
+    let mut xi = zero;
+    let mut yi = zero;
     if i < n {
-        let xi = pos_in[(2u32 * i) as usize];
-        let yi = pos_in[(2u32 * i + 1u32) as usize];
-
-        let mut ax = zero;
-        let mut ay = zero;
+        xi = pos_in[(2u32 * i) as usize];
+        yi = pos_in[(2u32 * i + 1u32) as usize];
+    }
+    let mut ax = zero;
+    let mut ay = zero;
+    if plane_rows {
+        // one row at a time per plane: the lanes stride the row's entries so
+        // the CSR reads are coalesced, and lane r keeps row r
+        let lane = UNIT_POS_PLANE;
+        let row0 = i - lane;
+        for r in 0..PLANE_DIM {
+            let row = row0 + r;
+            if row >= n {
+                break;
+            }
+            let rx = plane_shuffle(xi, r);
+            let ry = plane_shuffle(yi, r);
+            let mut sx = zero;
+            let mut sy = zero;
+            let end = node_edge_offsets[(row + 1u32) as usize];
+            let mut p = node_edge_offsets[row as usize] + lane;
+            while p < end {
+                if epoch_of_next_sample[p as usize] <= epoch_f {
+                    let j = csr_other_node[p as usize];
+                    let dx = rx - pos_in[(2u32 * j) as usize];
+                    let dy = ry - pos_in[(2u32 * j + 1u32) as usize];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > zero {
+                        let pb = F::powf(d2, b);
+                        let g = -two_ab * (pb / d2) / (a * pb + one);
+                        sx += alpha * F::max(F::min(g * dx, clip), -clip);
+                        sy += alpha * F::max(F::min(g * dy, clip), -clip);
+                    }
+                }
+                p += PLANE_DIM;
+            }
+            let tx = plane_sum(sx);
+            let ty = plane_sum(sy);
+            if lane == r {
+                ax = tx;
+                ay = ty;
+            }
+        }
+    } else if i < n {
         let end = node_edge_offsets[(i + 1u32) as usize];
         let mut p = node_edge_offsets[i as usize];
         while p < end {
@@ -335,7 +380,9 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
             }
             p += 1u32;
         }
+    }
 
+    if i < n {
         let bx = box_id[i as usize];
         let o = (nb + bx / nb) * n_fft + nb + bx % nb;
         let s = alpha * rep_weight[i as usize];
@@ -841,6 +888,7 @@ where
                 f(IBFFT_NORM_EPS),
                 wg,
                 wg.trailing_zeros(),
+                plane_partitions(wg, &limits).is_some(),
             );
             umap_edge_schedule_update::launch_unchecked::<T>(
                 &client,
