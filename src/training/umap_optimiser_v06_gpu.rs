@@ -842,8 +842,8 @@ fn optimise_layout_v06_gpu_large(
 /// Optimise a UMAP embedding with the umap-learn 0.6 Adam on the GPU.
 ///
 /// Puts the initialisation at its force-balance scale on the host
-/// (`rescale_balance`), then runs the layout on the device. `beta1`, `beta2` and `eps` in `params` are
-/// ignored; the 0.6 constants are fixed.
+/// (`rescale_balance`), then runs the layout on the device. `beta1`, `beta2`
+/// and `eps` in `params` are ignored; the 0.6 constants are fixed.
 ///
 /// ### Params
 ///

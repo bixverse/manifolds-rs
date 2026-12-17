@@ -37,9 +37,9 @@ pub(crate) const GRAD_DIST_SQ_THRESHOLD: f64 = 1e-8;
 
 /// Host-side CSR representation of the symmetrised UMAP graph, ready to be
 /// uploaded to the device (cubecl or MLX). Each undirected edge `(i, j, w)`
-/// with `i < j` appears twice in the CSR arrays: once under node `i` and once under node `j`. Only
-/// the smaller-indexed side of an edge schedules negative samples, matching
-/// the CPU code.
+/// with `i < j` appears twice in the CSR arrays: once under node `i` and once
+/// under node `j`. Only the smaller-indexed side of an edge schedules negative
+/// samples, matching the CPU code.
 pub struct UmapCsrGraph<T> {
     /// Number of nodes.
     pub n: usize,
@@ -221,9 +221,9 @@ where
     /// `(j, i)`, so there is no transpose and the build runs in parallel;
     /// `csr_edge_idx` is the identity and `n_edges` counts entries. Every
     /// per-entry quantity (rate, weight) matches `from_graph` when the graph
-    /// has symmetric weights and rows sorted by column. For the v06 CPU
-    /// optimiser and its balance rescale only, which read nothing per
-    /// undirected edge.
+    /// has symmetric weights and rows sorted by column. For the optimisers that
+    /// read nothing per undirected edge: `adam_parallel`, the v06 optimisers on
+    /// every backend, their balance rescale and the recursive initialisation.
     ///
     /// ### Params
     ///

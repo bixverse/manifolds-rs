@@ -7,7 +7,9 @@
 //! into a per-epoch node order, and "hard negatives" on large layouts, i.e.
 //! negatives drawn from a window around each node in a random 1-D projection
 //! of the embedding. Every epoch is a Jacobi step: gradients are accumulated
-//! against the frozen embedding, then all nodes take their Adam step.
+//! against the frozen embedding, then all nodes take their Adam step. A full
+//! run starts by rescaling the initialisation to its force-balance scale
+//! ([`crate::training::umap_init_balance`]).
 
 use rand::{rngs::SmallRng, seq::SliceRandom, Rng, SeedableRng};
 use rand_distr::StandardNormal;
@@ -1297,8 +1299,9 @@ fn optimise_layout_v06_small<T>(
 /// Optimise a UMAP embedding with the umap-learn 0.6 Adam.
 ///
 /// Puts the initialisation at its force-balance scale first
-/// ([`rescale_balance`]), as umap-learn does, then runs `optimise_layout_v06`. `beta1`, `beta2` and
-/// `eps` in `params` are ignored; the 0.6 constants are fixed.
+/// (`rescale_balance`), as umap-learn does, then runs `optimise_layout_v06`.
+/// `beta1`, `beta2` and `eps` in `params` are ignored; the 0.6 constants are
+/// fixed.
 ///
 /// ### Params
 ///

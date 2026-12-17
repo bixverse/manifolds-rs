@@ -173,7 +173,7 @@ mf.UMAPGpu().fit_transform(X[:2_000]).dtype
 # ## Reproducibility
 #
 # GPU embeddings are reproducible in structure, not always in coordinates. The
-# device neighbour searches are not bit-stable at scale, and 500 epochs of Adam
+# device neighbour searches are not bit-stable at scale, and hundreds of epochs of Adam
 # turn a tiny difference in the graph into visibly different coordinates. The
 # clusters, branches and separations come back; the exact positions may not.
 # The Adam update itself is bit-stable given a fixed graph, so hand in a

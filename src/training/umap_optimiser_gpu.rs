@@ -1132,7 +1132,7 @@ where
 /// is uploaded once, two kernels run per epoch (gradient accumulation, Adam
 /// step) and the embedding is read back once at the end.
 ///
-/// Without densMAP and from [`HILBERT_MIN_N`] nodes, the nodes are relabelled
+/// Without densMAP and from `HILBERT_MIN_N` nodes, the nodes are relabelled
 /// along a Hilbert curve over the initial layout before upload and mapped back
 /// on readback. Same result in distribution, but the samples differ from an
 /// unordered run at the same seed.

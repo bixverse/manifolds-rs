@@ -1633,6 +1633,9 @@ where
 /// - Plain 2D embeddings take a dedicated loop on `[T; 2]` points; densMAP
 ///   epochs and other dimensions use the generic loop
 /// - Utilises CSR (Compressed Sparse Row) graph structures for cache locality
+/// - Edge sampling is stateless: a fixed-point firing rate per CSR entry
+///   decides from the epoch alone whether an edge fires and how many negatives
+///   it draws, and a node's negatives are hashed from the seed, node and epoch
 /// - Utilises LUTs to avoid expensive float powers
 ///
 /// ### Params
