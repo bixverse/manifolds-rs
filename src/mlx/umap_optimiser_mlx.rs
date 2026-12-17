@@ -57,7 +57,8 @@ inline uint umap_hash32(uint x) {
 
 /// Gradient, one thread per node over its CSR slice: attraction and the
 /// densMAP term on the edges that fire, then the node's negatives as one
-/// Weyl sequence. The CPU's stateless samples, as the cubecl
+/// Weyl sequence. Without densMAP a SIMD group walks its 32 rows in turn,
+/// lanes striding each row, so the CSR reads coalesce. The CPU's stateless samples, as the cubecl
 /// `umap_grad_accum`. Writes the full gradient and whether any edge fired.
 ///
 /// Template ints: `N_DIM`, `DENS` (0 or 1, compiles the density term in or
@@ -67,7 +68,6 @@ inline uint umap_hash32(uint x) {
 const GRAD_SOURCE: &str = r#"
     uint node = thread_position_in_grid.x;
     uint n = up[0];
-    if (node >= n) return;
     uint epoch = up[1];
     uint key = up[2];
     uint neg_rate = up[3];
@@ -85,63 +85,122 @@ const GRAD_SOURCE: &str = r#"
     float self_pos[N_DIM];
     float grad[N_DIM];
     for (int d = 0; d < N_DIM; d++) {
-        self_pos[d] = embd[base_self + d];
+        self_pos[d] = node < n ? embd[base_self + d] : 0.0f;
         grad[d] = 0.0f;
     }
 
-    uint start = node_edge_offsets[node];
-    uint end = node_edge_offsets[node + 1];
     bool active = false;
     uint total = 0;
-    for (uint pos = start; epoch >= 1 && pos < end; pos++) {
-        uint rate = rates[pos];
-        uint lo = epoch * rate;
-        if ((lo & 0x7fffffffu) >= rate) continue;
-        active = true;
-        uint other = csr_other_node[pos];
-
-        uint base_other = other * N_DIM;
-        float delta[N_DIM];
-        float dist_sq = 0.0f;
-        for (int d = 0; d < N_DIM; d++) {
-            delta[d] = embd[base_other + d] - self_pos[d];
-            dist_sq += delta[d] * delta[d];
-        }
-
-        if (dist_sq >= dsq_thr) {
-            float dist_sq_b = pow(dist_sq, b);
-            float denom = 1.0f + a * dist_sq_b;
-            float grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
+    if (!DENS) {
+        // one row at a time per SIMD group: the lanes stride the row's
+        // entries so the CSR reads are coalesced, and lane r keeps row r.
+        // Every lane takes part, so nodes past n leave only after the walk.
+        uint lane = thread_index_in_simdgroup;
+        uint row0 = node - lane;
+        for (uint r = 0; r < 32; r++) {
+            uint row = row0 + r;
+            if (row >= n) break;
+            float rs[N_DIM];
+            float acc[N_DIM];
             for (int d = 0; d < N_DIM; d++) {
-                grad[d] += 2.0f * grad_coeff * delta[d];
+                rs[d] = simd_shuffle(self_pos[d], (ushort)r);
+                acc[d] = 0.0f;
             }
-
-            // densMAP, signed along (self - other): ascent on the correlation.
-            // The factor 2 mirrors the attractive term, as each undirected
-            // edge is visited once per endpoint.
-            if (DENS) {
-                float phi = 1.0f / denom;
-                float dphi_term = a * b * dist_sq_b / dist_sq * phi;
-                float common = 1.0f - b * (1.0f - phi);
-                float dr_self = (phi / dens_phi_sum[node])
-                    * (common / exp(dens_re[node]) + dphi_term);
-                float dr_other = (phi / dens_phi_sum[other])
-                    * (common / exp(dens_re[other]) + dphi_term);
-                float cor = dens_coeff
-                    * (dens_weight[node] * dr_self + dens_weight[other] * dr_other)
-                    / mu[csr_edge_idx[pos]];
-                float two_cor = 2.0f * cor;
+            uint cnt = 0;
+            uint act = 0;
+            uint row_end = node_edge_offsets[row + 1];
+            for (uint pos = node_edge_offsets[row] + lane; epoch >= 1 && pos < row_end; pos += 32) {
+                uint rate = rates[pos];
+                uint lo = epoch * rate;
+                if ((lo & 0x7fffffffu) >= rate) continue;
+                act = 1;
+                uint other = csr_other_node[pos];
+                uint base_other = other * N_DIM;
+                float delta[N_DIM];
+                float dist_sq = 0.0f;
                 for (int d = 0; d < N_DIM; d++) {
-                    float g = clamp(two_cor * -delta[d], -clip_val, clip_val);
-                    grad[d] += 2.0f * g;
+                    delta[d] = embd[base_other + d] - rs[d];
+                    dist_sq += delta[d] * delta[d];
+                }
+                if (dist_sq >= dsq_thr) {
+                    float dist_sq_b = pow(dist_sq, b);
+                    float denom = 1.0f + a * dist_sq_b;
+                    float grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
+                    for (int d = 0; d < N_DIM; d++) {
+                        acc[d] += 2.0f * grad_coeff * delta[d];
+                    }
+                }
+                if (other > row) {
+                    uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
+                    cnt += (k == 1 && neg_rate > 0) ? neg_rate - 1 : neg_rate;
                 }
             }
+            uint row_total = simd_sum(cnt);
+            uint row_active = simd_max(act);
+            for (int d = 0; d < N_DIM; d++) {
+                float g = simd_sum(acc[d]);
+                if (lane == r) grad[d] = g;
+            }
+            if (lane == r) {
+                total = row_total;
+                active = row_active != 0;
+            }
         }
+        if (node >= n) return;
+    } else {
+        if (node >= n) return;
+        uint start = node_edge_offsets[node];
+        uint end = node_edge_offsets[node + 1];
+        for (uint pos = start; epoch >= 1 && pos < end; pos++) {
+            uint rate = rates[pos];
+            uint lo = epoch * rate;
+            if ((lo & 0x7fffffffu) >= rate) continue;
+            active = true;
+            uint other = csr_other_node[pos];
 
-        // negatives once per undirected edge, from its lower endpoint
-        if (other > node) {
-            uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
-            total += (k == 1 && neg_rate > 0) ? neg_rate - 1 : neg_rate;
+            uint base_other = other * N_DIM;
+            float delta[N_DIM];
+            float dist_sq = 0.0f;
+            for (int d = 0; d < N_DIM; d++) {
+                delta[d] = embd[base_other + d] - self_pos[d];
+                dist_sq += delta[d] * delta[d];
+            }
+
+            if (dist_sq >= dsq_thr) {
+                float dist_sq_b = pow(dist_sq, b);
+                float denom = 1.0f + a * dist_sq_b;
+                float grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
+                for (int d = 0; d < N_DIM; d++) {
+                    grad[d] += 2.0f * grad_coeff * delta[d];
+                }
+
+                // densMAP, signed along (self - other): ascent on the correlation.
+                // The factor 2 mirrors the attractive term, as each undirected
+                // edge is visited once per endpoint.
+                if (DENS) {
+                    float phi = 1.0f / denom;
+                    float dphi_term = a * b * dist_sq_b / dist_sq * phi;
+                    float common = 1.0f - b * (1.0f - phi);
+                    float dr_self = (phi / dens_phi_sum[node])
+                        * (common / exp(dens_re[node]) + dphi_term);
+                    float dr_other = (phi / dens_phi_sum[other])
+                        * (common / exp(dens_re[other]) + dphi_term);
+                    float cor = dens_coeff
+                        * (dens_weight[node] * dr_self + dens_weight[other] * dr_other)
+                        / mu[csr_edge_idx[pos]];
+                    float two_cor = 2.0f * cor;
+                    for (int d = 0; d < N_DIM; d++) {
+                        float g = clamp(two_cor * -delta[d], -clip_val, clip_val);
+                        grad[d] += 2.0f * g;
+                    }
+                }
+            }
+
+            // negatives once per undirected edge, from its lower endpoint
+            if (other > node) {
+                uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
+                total += (k == 1 && neg_rate > 0) ? neg_rate - 1 : neg_rate;
+            }
         }
     }
 
