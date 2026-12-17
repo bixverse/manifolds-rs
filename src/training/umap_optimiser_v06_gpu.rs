@@ -31,9 +31,9 @@ use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 /// in a `u32`.
 const V06_MULMOD_LIMB: u32 = 10;
 
-// The hash modulus is the window or the node count, never above the default
-// window on the GPU path, so the limb split above cannot overflow.
-const _: () = assert!(V06_DEFAULT_NEG_SELECTION_RANGE < 1 << (2 * V06_MULMOD_LIMB));
+// The hash modulus is the node count of a small layout, so the limb split
+// above cannot overflow.
+const _: () = assert!(V06_SMALL_LAYOUT_MAX < 1 << (2 * V06_MULMOD_LIMB));
 
 //////////////////
 // Device state //
@@ -885,7 +885,7 @@ pub fn optimise_embedding_adam_v06_gpu(
         lr: params.lr,
         n_epochs: params.epochs(n),
         neg_sample_rate: params.neg_sample_rate,
-        neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
+        neg_selection_range: auto_neg_selection_range(n),
         good_init,
     };
     rescale_balance(&mut flat, n_dim, &csr, &cfg);
@@ -972,14 +972,14 @@ mod tests {
 
     #[test]
     fn test_v06_gpu_matches_cpu_small_layout() {
-        if let Some(gap) = cpu_gpu_gap(200, V06_DEFAULT_NEG_SELECTION_RANGE, 5) {
+        if let Some(gap) = cpu_gpu_gap(200, 800, 5) {
             assert!(gap < 1e-3, "relative gap {gap}");
         }
     }
 
     #[test]
     fn test_v06_gpu_matches_cpu_uniform_negatives() {
-        if let Some(gap) = cpu_gpu_gap(1500, V06_DEFAULT_NEG_SELECTION_RANGE, 5) {
+        if let Some(gap) = cpu_gpu_gap(1500, 6000, 5) {
             assert!(gap < 1e-3, "relative gap {gap}");
         }
     }

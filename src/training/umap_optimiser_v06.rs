@@ -62,9 +62,19 @@ pub(crate) const V06_SMALL_LAYOUT_MAX: usize = 1024;
 /// Attraction multiplier on the small-layout path.
 pub(crate) const V06_SMALL_ATTRACTION_SCALE: f64 = 0.5;
 
-/// Default hard-negative window. Layouts with fewer nodes than this draw
-/// negatives from the whole embedding.
-pub const V06_DEFAULT_NEG_SELECTION_RANGE: usize = 200_000;
+/// Hard-negative window as a fraction of the nodes, umap-learn's `"auto"`
+/// rule. See [`auto_neg_selection_range`].
+const V06_AUTO_RANGE_FRACTION: f64 = 0.15;
+
+/// Smallest window of the `"auto"` rule.
+const V06_AUTO_RANGE_FLOOR: usize = 1_000;
+
+/// Largest window of the `"auto"` rule.
+const V06_AUTO_RANGE_CEILING: usize = 100_000;
+
+/// Above this fraction of the nodes the `"auto"` window switches hard
+/// negatives off.
+const V06_AUTO_RANGE_MAX_FRACTION: f64 = 0.5;
 
 /// Floor on the hard-negative window, so a small configured range still
 /// leaves a usable candidate pool.
@@ -177,6 +187,29 @@ struct EdgeClock<T> {
     next_sample: T,
     /// Epoch up to which negatives have been drawn for this entry
     next_neg: T,
+}
+
+/// Hard-negative window for a layout of `n` nodes, as umap-learn's
+/// `negative_selection_range="auto"`: [`V06_AUTO_RANGE_FRACTION`] of the
+/// nodes, clamped to [`V06_AUTO_RANGE_FLOOR`] and [`V06_AUTO_RANGE_CEILING`].
+/// A window above [`V06_AUTO_RANGE_MAX_FRACTION`] of the nodes means no hard
+/// negatives (below 2000 nodes).
+///
+/// ### Params
+///
+/// * `n` - Number of nodes
+///
+/// ### Returns
+///
+/// The window, `n` when hard negatives are off.
+pub fn auto_neg_selection_range(n: usize) -> usize {
+    let window = (V06_AUTO_RANGE_FRACTION * n as f64)
+        .max(V06_AUTO_RANGE_FLOOR as f64)
+        .min(V06_AUTO_RANGE_CEILING as f64);
+    if window > V06_AUTO_RANGE_MAX_FRACTION * n as f64 {
+        return n;
+    }
+    (window.round() as usize).clamp(1, n.max(1))
 }
 
 /// Mean negatives per edge firing of the stateless samplers,
@@ -1362,7 +1395,7 @@ where
         lr: params.lr,
         n_epochs: params.epochs(n),
         neg_sample_rate: params.neg_sample_rate,
-        neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
+        neg_selection_range: auto_neg_selection_range(n),
         good_init,
     };
     rescale_balance(&mut flat, n_dim, &csr, &cfg);
@@ -1533,7 +1566,7 @@ mod tests {
     fn test_v06_reproducible_same_seed() {
         let graph = two_rings(100, 5);
         let csr = UmapCsrGraph::from_graph(&graph).unwrap();
-        let cfg = config(50, V06_DEFAULT_NEG_SELECTION_RANGE);
+        let cfg = config(50, 200);
         let mut a = random_flat(200, 2, 3);
         let mut b = a.clone();
         optimise_layout_v06(&mut a, 2, &csr, &cfg, 11, 0).unwrap();
@@ -1547,15 +1580,7 @@ mod tests {
         let csr = UmapCsrGraph::from_graph(&graph).unwrap();
         let mut embd = random_flat(400, 2, 5);
         rescale_isotropic(&mut embd, 2, 1.0);
-        optimise_layout_v06(
-            &mut embd,
-            2,
-            &csr,
-            &config(200, V06_DEFAULT_NEG_SELECTION_RANGE),
-            1,
-            0,
-        )
-        .unwrap();
+        optimise_layout_v06(&mut embd, 2, &csr, &config(200, 400), 1, 0).unwrap();
         assert!(embd.iter().all(|x| x.is_finite()));
         assert!(edge_ratio(&embd, &graph) < 0.2);
     }

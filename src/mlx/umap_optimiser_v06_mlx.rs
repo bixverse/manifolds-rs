@@ -24,9 +24,9 @@ use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 /// [`V06_GRAD_SOURCE`] for the layout.
 const N_V06_PARAMS: usize = 14;
 
-// The hash modulus is the window or the node count, never above the default
-// window, so the 10-bit limb split in [`V06_MULMOD_HEADER`] cannot overflow.
-const _: () = assert!(V06_DEFAULT_NEG_SELECTION_RANGE < 1 << 20);
+// The hash modulus is the node count of a small layout, so the 10-bit limb
+// split in [`V06_MULMOD_HEADER`] cannot overflow.
+const _: () = assert!(V06_SMALL_LAYOUT_MAX < 1 << 20);
 
 ////////////////////
 // Kernel sources //
@@ -841,7 +841,7 @@ where
         lr: params.lr,
         n_epochs: params.epochs(n),
         neg_sample_rate: params.neg_sample_rate,
-        neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
+        neg_selection_range: auto_neg_selection_range(n),
         good_init,
     };
     rescale_balance(&mut flat, n_dim, &csr, &cfg);
@@ -918,13 +918,13 @@ mod tests {
 
     #[test]
     fn test_v06_mlx_matches_cpu_small_layout() {
-        let gap = cpu_mlx_gap(200, V06_DEFAULT_NEG_SELECTION_RANGE, 5);
+        let gap = cpu_mlx_gap(200, 800, 5);
         assert!(gap < 1e-3, "relative gap {gap}");
     }
 
     #[test]
     fn test_v06_mlx_matches_cpu_uniform_negatives() {
-        let gap = cpu_mlx_gap(1500, V06_DEFAULT_NEG_SELECTION_RANGE, 5);
+        let gap = cpu_mlx_gap(1500, 6000, 5);
         assert!(gap < 1e-3, "relative gap {gap}");
     }
 
