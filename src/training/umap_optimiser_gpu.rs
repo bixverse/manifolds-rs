@@ -27,12 +27,14 @@ use crate::utils::math::hilbert_order;
 /// change at a given seed. Not tuned.
 pub(crate) const HILBERT_MIN_N: usize = 100_000;
 
-/// Nodes per negative-sample target window. Negatives are uniform over all
-/// nodes, so once the embedding outgrows the GPU's last-level cache every
-/// repulsive gather goes to DRAM. Drawing them in windows of this many target
-/// nodes, one launch per window, keeps each launch's gathers inside a
-/// cache-sized slice of the embedding. Runs at or below it use one window.
-pub(crate) const NEG_WINDOW_NODES: u32 = 1 << 21;
+/// Most nodes per negative-sample target window. Negatives are uniform over
+/// all nodes, so once the embedding outgrows the GPU's last-level cache every
+/// repulsive gather goes to DRAM. Above this many nodes the targets are split
+/// into equal windows, one launch each, apart from the CSR walk, so each
+/// launch's gathers stay inside a cache-sized slice of the embedding (24 MiB
+/// for 2D `f32`). At or below it the negatives stay in `umap_grad_accum`.
+/// Not tuned beyond one device.
+pub(crate) const NEG_WINDOW_NODES: u32 = 3 << 20;
 
 ///////////
 // Enums //
@@ -238,8 +240,10 @@ where
     /// Negatives each node draws this epoch `[n]`, written by
     /// `umap_grad_accum` and read by the later `umap_neg_window` launches.
     pub neg_total: GpuTensor<u32>,
-    /// Nodes per negative-sample target window, from [`NEG_WINDOW_NODES`].
-    /// One launch per window; a single window when `n` fits.
+    /// Nodes per negative-sample target window, `n` split evenly into windows
+    /// of at most [`NEG_WINDOW_NODES`]. A single window (`>= n`) keeps the
+    /// negatives in `umap_grad_accum`; otherwise each window is its own
+    /// `umap_neg_window` launch.
     pub neg_window: u32,
 
     /// Number of nodes.
@@ -355,7 +359,10 @@ where
 
             has_update: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
             neg_total: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
-            neg_window: NEG_WINDOW_NODES,
+            neg_window: {
+                let n_windows = n.div_ceil(NEG_WINDOW_NODES as usize);
+                n.div_ceil(n_windows) as u32
+            },
 
             grad_norm_partial: GpuTensor::from_slice(&vec![T::zero(); n], vec![n], client)?,
 
@@ -569,8 +576,8 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
 /// `optimise_embedding_adam_parallel`. An edge fires when the fractional part
 /// of `epoch * rate` drops below `rate`; its `k`th firing draws
 /// `neg_sample_rate` negatives (one fewer at the first), counted from the
-/// lower endpoint only, so each undirected edge draws once. Only negatives in
-/// the first target window are gathered here (see `NEG_WINDOW_NODES`). Writes
+/// lower endpoint only, so each undirected edge draws once. Only negatives
+/// below `neg_hi` are gathered here (see `NEG_WINDOW_NODES`). Writes
 /// `node_grad[node]` in full, the negative count to `neg_total[node]`, and
 /// sets `has_update[node]` to `1` iff at least one edge fired. No atomics, no
 /// shared memory, no schedule state.
@@ -589,8 +596,8 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
 /// * `epoch` - Current epoch
 /// * `key` - Negative-sample hash key, from `negative_hash_key`
 /// * `neg_rate` - Negatives per firing
-/// * `neg_hi` - End of the first negative-target window `[0, neg_hi)`; later
-///   windows are drawn by `umap_neg_window`
+/// * `neg_hi` - Negatives below it are gathered here: `n` with a single
+///   target window, `0` when `umap_neg_window` draws them all
 /// * `neg_total` - Negatives per node output `[n]`, for `umap_neg_window`
 /// * `a`, `b` - UMAP curve parameters
 /// * `two_a_b` - Precomputed `2 * a * b`
@@ -852,9 +859,9 @@ fn repulse_window<F: Float + CubeElement>(
     }
 }
 
-/// Repulsion for one later target window, added onto `node_grad`. One thread
-/// per node; runs after `umap_grad_accum`, which handled the first window and
-/// wrote each node's negative count to `neg_total`.
+/// Repulsion for one negative-target window, added onto `node_grad`. One
+/// thread per node; runs after `umap_grad_accum`, which wrote each node's
+/// negative count to `neg_total`.
 ///
 /// ### Params
 ///
@@ -1076,8 +1083,8 @@ pub fn umap_grad_norm_sq<F: Float + CubeElement>(
 // Launcher //
 //////////////
 
-/// Dispatch `umap_grad_accum` for one epoch, then `umap_neg_window` for every
-/// negative-target window past the first.
+/// Dispatch `umap_grad_accum` for one epoch, then, with more than one
+/// negative-target window, `umap_neg_window` once per window.
 ///
 /// ### Params
 ///
@@ -1107,6 +1114,7 @@ pub fn launch_grad_accum<T>(
     let dens_coeff = dens_coeff.unwrap_or_else(T::zero);
     let n = state.n as u32;
     let window = state.neg_window;
+    let fused = window >= n;
     let clip = T::from(GRAD_CLIP_VAL).unwrap();
     let rep_eps = T::from(GRAD_REP_EPS).unwrap();
 
@@ -1127,7 +1135,7 @@ pub fn launch_grad_accum<T>(
             epoch as u32,
             key,
             params.neg_sample_rate as u32,
-            window.min(n),
+            if fused { n } else { 0u32 },
             state.neg_total.into_tensor_arg(),
             params.a,
             params.b,
@@ -1147,7 +1155,7 @@ pub fn launch_grad_accum<T>(
         );
     }
 
-    let mut lo = window;
+    let mut lo = if fused { n } else { 0u32 };
     while lo < n {
         let hi = lo.saturating_add(window).min(n);
         unsafe {
@@ -1873,8 +1881,8 @@ mod tests {
         assert_close(&got, &want, 1e-4, "with-negatives");
     }
 
-    // One-node target windows, so every negative goes through a
-    // `umap_neg_window` launch bar those landing on node 0.
+    // One-node target windows, so every negative goes through its own
+    // `umap_neg_window` launch.
     #[test]
     fn test_grad_negative_windows_match_cpu() {
         let Some(device) = try_device() else { return };
