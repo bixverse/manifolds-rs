@@ -224,7 +224,8 @@ where
 
     /// CSR row pointers `[n + 1]`, uploaded once.
     pub node_edge_offsets: GpuTensor<u32>,
-    /// CSR edge indices, one per CSR entry, uploaded once.
+    /// CSR edge indices, one per CSR entry, uploaded once. densMAP only, a
+    /// `[1]` dummy otherwise.
     pub csr_edge_idx: GpuTensor<u32>,
     /// CSR other endpoints, one per CSR entry, uploaded once.
     pub csr_other_node: GpuTensor<u32>,
@@ -281,7 +282,8 @@ where
     /// Per-node correlation sensitivity `[n]`, rewritten by
     /// `umap_dens_weights` once the host has the epoch statistics.
     pub dens_weight: GpuTensor<T>,
-    /// Graph weight per edge `[n_edges]`, uploaded once.
+    /// Graph weight per edge `[n_edges]`, uploaded once. densMAP only, a `[1]`
+    /// dummy otherwise.
     pub mu: GpuTensor<T>,
 }
 
@@ -352,7 +354,10 @@ where
             node_grad: GpuTensor::from_slice(&zeros, vec![n, n_dim], client)?,
 
             node_edge_offsets: GpuTensor::from_slice(&csr.node_edge_offsets, vec![n + 1], client)?,
-            csr_edge_idx: GpuTensor::from_slice(&csr.csr_edge_idx, vec![n_entries], client)?,
+            csr_edge_idx: match dens_enabled {
+                true => GpuTensor::from_slice(&csr.csr_edge_idx, vec![n_entries], client)?,
+                false => GpuTensor::from_slice(&[0u32], vec![1], client)?,
+            },
             csr_other_node: GpuTensor::from_slice(&csr.csr_other_node, vec![n_entries], client)?,
 
             rates: GpuTensor::from_slice(&csr.firing_rates(), vec![n_entries], client)?,
@@ -371,7 +376,10 @@ where
             dens_re: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
             dens_phi_sum: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
             dens_weight: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
-            mu: GpuTensor::from_slice(&csr.mu, vec![n_edges], client)?,
+            mu: match dens_enabled {
+                true => GpuTensor::from_slice(&csr.mu, vec![n_edges], client)?,
+                false => GpuTensor::from_slice(&[T::zero()], vec![1], client)?,
+            },
 
             n,
             n_dim,
@@ -586,7 +594,7 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
 ///
 /// * `embd` - Current embedding `[n, n_dim]`
 /// * `node_edge_offsets` - CSR row pointers `[n + 1]`
-/// * `csr_edge_idx` - CSR edge indices `[2 * n_edges]`
+/// * `csr_edge_idx` - CSR edge index per entry; densMAP only
 /// * `csr_other_node` - CSR other-endpoint indices `[2 * n_edges]`
 /// * `rates` - Fixed-point firing rate per CSR entry `[2 * n_edges]`
 /// * `node_grad` - Per-node gradient output `[n, n_dim]`
@@ -682,7 +690,6 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
             let lo = epoch * rate;
             if (lo & 0x7fff_ffffu32) < rate {
                 active = 1u32;
-                let edge_idx = csr_edge_idx[pos as usize];
                 let other = csr_other_node[pos as usize];
                 let base_other = other * n_dim;
 
@@ -711,6 +718,7 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
                     // Signed along (y_self - y_other), opposite to the attractive
                     // delta, since this is ascent on the correlation.
                     if dens_enabled {
+                        let edge_idx = csr_edge_idx[pos as usize];
                         let phi = F::new(1.0_f32) / denom;
                         let dphi_term = a * b * dist_sq_b / dist_sq * phi;
                         let common = F::new(1.0_f32) - b * (F::new(1.0_f32) - phi);
@@ -1649,10 +1657,6 @@ mod tests {
         assert_eq!(
             state.node_edge_offsets.clone().read(&client).unwrap(),
             csr.node_edge_offsets
-        );
-        assert_eq!(
-            state.csr_edge_idx.clone().read(&client).unwrap(),
-            csr.csr_edge_idx
         );
         assert_eq!(
             state.csr_other_node.clone().read(&client).unwrap(),
