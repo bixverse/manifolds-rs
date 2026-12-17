@@ -222,12 +222,12 @@ where
 
     /// CSR row pointers `[n + 1]`, uploaded once.
     pub node_edge_offsets: GpuTensor<u32>,
-    /// CSR edge indices `[2 * n_edges]`, uploaded once.
+    /// CSR edge indices, one per CSR entry, uploaded once.
     pub csr_edge_idx: GpuTensor<u32>,
-    /// CSR other endpoints `[2 * n_edges]`, uploaded once.
+    /// CSR other endpoints, one per CSR entry, uploaded once.
     pub csr_other_node: GpuTensor<u32>,
 
-    /// Fixed-point firing rate per CSR entry `[2 * n_edges]`, uploaded once.
+    /// Fixed-point firing rate per CSR entry, uploaded once.
     pub rates: GpuTensor<u32>,
 
     /// Per-node flag `[n]`, `1` if any edge fired this epoch, else `0`.
@@ -246,7 +246,8 @@ where
     pub n: usize,
     /// Embedding dimensionality.
     pub n_dim: usize,
-    /// Number of unique undirected edges.
+    /// Number of edges `mu` holds: undirected edges for a CSR from
+    /// `UmapCsrGraph::from_graph`, CSR entries for one from `from_entry_rows`.
     pub n_edges: usize,
     /// Total number of optimisation epochs.
     pub n_epochs: usize,
@@ -316,6 +317,7 @@ where
         }
         let n_dim = embd[0].len();
         let n_edges = csr.n_edges;
+        let n_entries = csr.csr_other_node.len();
         let n_epochs = params.epochs(n);
 
         let mut embd_flat: Vec<T> = Vec::with_capacity(n * n_dim);
@@ -346,10 +348,10 @@ where
             node_grad: GpuTensor::from_slice(&zeros, vec![n, n_dim], client)?,
 
             node_edge_offsets: GpuTensor::from_slice(&csr.node_edge_offsets, vec![n + 1], client)?,
-            csr_edge_idx: GpuTensor::from_slice(&csr.csr_edge_idx, vec![2 * n_edges], client)?,
-            csr_other_node: GpuTensor::from_slice(&csr.csr_other_node, vec![2 * n_edges], client)?,
+            csr_edge_idx: GpuTensor::from_slice(&csr.csr_edge_idx, vec![n_entries], client)?,
+            csr_other_node: GpuTensor::from_slice(&csr.csr_other_node, vec![n_entries], client)?,
 
-            rates: GpuTensor::from_slice(&csr.firing_rates(), vec![2 * n_edges], client)?,
+            rates: GpuTensor::from_slice(&csr.firing_rates(), vec![n_entries], client)?,
 
             has_update: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
             neg_total: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
@@ -1353,8 +1355,9 @@ where
 /// * `embd` - Initial embedding `[n][n_dim]`, modified in place with the
 ///   optimised coordinates on return
 /// * `graph` - Adjacency-list representation of the symmetrised UMAP graph.
-///   Self-loops are silently dropped; only `i < j` entries are used to build
-///   the CSR
+///   Self-loops are silently dropped. Each entry is its own edge, so a
+///   weight that differs between `(i, j)` and `(j, i)` applies as given in
+///   each direction
 /// * `params` - Adam and UMAP hyperparameters
 /// * `device` - CubeCL runtime device
 /// * `seed` - Random seed for negative sampling, hashed to a `u32` key
@@ -1389,7 +1392,23 @@ where
     // neighbours sit close in memory and the attraction gathers hit cache.
     // densMAP state is indexed in the input labels, so it keeps them.
     let order = (dens.is_none() && n_dim >= 2 && n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
-    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
+    let rank = order.as_ref().map(|order| {
+        let mut rank = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        rank
+    });
+    // one entry per directed edge, built in parallel; the sampling reads
+    // nothing per undirected edge, as in `optimise_embedding_adam_parallel`
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        let old = order.as_ref().map_or(i, |o| o[i]);
+        let rank = rank.as_deref();
+        graph[old]
+            .iter()
+            .map(move |&(j, w)| (rank.map_or(j, |r| r[j]), w))
+    })?;
+    drop(rank);
     let client = device.client();
     let state = match &order {
         Some(order) => {
