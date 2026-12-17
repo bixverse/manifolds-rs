@@ -13,6 +13,7 @@ use faer::Mat;
 use rand::{rngs::SmallRng, seq::index::sample, Rng, SeedableRng};
 use rayon::prelude::*;
 
+use crate::data::graph::row_slices_mut;
 use crate::data::structures::CoordinateList;
 use crate::prelude::*;
 use crate::training::umap_csr::UmapCsrGraph;
@@ -197,16 +198,22 @@ where
 fn csr_from_rows(rows: Vec<Vec<(u32, f64)>>) -> Csr<f64> {
     let mut indptr = Vec::with_capacity(rows.len() + 1);
     indptr.push(0);
-    let nnz = rows.iter().map(Vec::len).sum();
-    let mut indices = Vec::with_capacity(nnz);
-    let mut data = Vec::with_capacity(nnz);
-    for row in rows {
-        for (t, w) in row {
-            indices.push(t);
-            data.push(w);
-        }
-        indptr.push(indices.len());
+    for row in &rows {
+        indptr.push(indptr[indptr.len() - 1] + row.len());
     }
+    let nnz = indptr[rows.len()];
+    let mut indices = vec![0u32; nnz];
+    let mut data = vec![0.0f64; nnz];
+    row_slices_mut(&mut indices, &indptr)
+        .into_par_iter()
+        .zip(row_slices_mut(&mut data, &indptr))
+        .zip(rows.par_iter())
+        .for_each(|((idx, dat), row)| {
+            for ((i, d), &(t, w)) in idx.iter_mut().zip(dat.iter_mut()).zip(row) {
+                *i = t;
+                *d = w;
+            }
+        });
     Csr {
         indptr,
         indices,
@@ -349,30 +356,29 @@ where
 /// provided it is at least the threshold: `LABEL_PROP_TOP_THRESHOLD` at the
 /// top level, `LABEL_PROP_SHARE` of the node's total edge weight below. A
 /// later label equal to the running maximum wins the tie, as in the
-/// reference, whose current label is always unset here.
+/// reference, whose current label is always unset here. Labelled nodes keep
+/// their label, so only `active` is visited.
 ///
 /// ### Params
 ///
 /// * `graph` - Graph of this level
 /// * `labels` - Current labels, `-1` for unlabelled
+/// * `active` - The unlabelled nodes
 /// * `share_rule` - Use the share rule rather than the fixed threshold
 ///
 /// ### Returns
 ///
-/// The labels after the sweep.
-fn label_prop_sweep<W>(graph: &Csr<W>, labels: &[i64], share_rule: bool) -> Vec<i64>
+/// The new label of each node of `active`, `-1` if it stays unlabelled.
+fn label_prop_sweep<W>(graph: &Csr<W>, labels: &[i64], active: &[u32], share_rule: bool) -> Vec<i64>
 where
     W: ManifoldsFloat,
 {
-    (0..graph.n())
-        .into_par_iter()
-        .map_init(Vec::<(i64, f64)>::new, |votes, i| {
-            if labels[i] >= 0 {
-                return labels[i];
-            }
+    active
+        .par_iter()
+        .map_init(Vec::<(i64, f64)>::new, |votes, &i| {
             votes.clear();
             let mut total = 0.0;
-            for (j, w) in graph.row(i) {
+            for (j, w) in graph.row(i as usize) {
                 let w = w.to_f64().unwrap();
                 total += w;
                 let l = labels[j];
@@ -491,12 +497,19 @@ where
     W: ManifoldsFloat,
 {
     let mut labels = seed_hub_labels(graph, n_parts);
-    let count_unlabelled = |l: &[i64]| l.par_iter().filter(|&&x| x < 0).count();
-    let mut prev = count_unlabelled(&labels);
+    let mut active: Vec<u32> = (0..graph.n() as u32)
+        .into_par_iter()
+        .filter(|&i| labels[i as usize] < 0)
+        .collect();
+    let mut prev = active.len();
     for it in 0..LABEL_PROP_MAX_ITER {
-        labels = label_prop_sweep(graph, &labels, share_rule);
+        let new = label_prop_sweep(graph, &labels, &active, share_rule);
+        for (&i, &l) in active.iter().zip(&new) {
+            labels[i as usize] = l;
+        }
+        active.retain(|&i| labels[i as usize] < 0);
         if it % LABEL_PROP_CHECK_EVERY == 0 {
-            let now = count_unlabelled(&labels);
+            let now = active.len();
             if now == 0 || now == prev {
                 break;
             }
