@@ -28,7 +28,8 @@ use std::time::Instant;
 
 use cubecl::wgpu::WgpuDevice;
 use faer::Mat;
-use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use rayon::prelude::*;
 
 use manifolds_rs::prelude::*;
 use manifolds_rs::training::ibumap_optimiser::{ibfft_field, IbumapField, IBFFT_MAX_BOXES_CPU};
@@ -147,6 +148,55 @@ fn knn_cached(data: &Mat<f32>, tag: &str) -> (Vec<Vec<usize>>, Vec<Vec<f32>>) {
 // Tests //
 ///////////
 
+/// Nodes sampled for the kNN preservation score.
+const N_QUALITY: usize = 5_000;
+
+/// Fraction of the input kNN of `N_QUALITY` sampled nodes that are among
+/// their `K` nearest neighbours in the embedding (exhaustive 2D search).
+///
+/// ### Params
+///
+/// * `embd` - Embedding `[n][2]`
+/// * `knn` - Input kNN indices
+///
+/// ### Returns
+///
+/// Preservation in `[0, 1]`.
+fn knn_preservation(embd: &[Vec<f32>], knn: &[Vec<usize>]) -> f64 {
+    let n = embd.len();
+    let mut rng = StdRng::seed_from_u64(0);
+    let sample: Vec<usize> = (0..N_QUALITY.min(n))
+        .map(|_| rng.random_range(0..n))
+        .collect();
+    let (hits, total) = sample
+        .par_iter()
+        .map(|&i| {
+            // running top K, sorted ascending by distance
+            let mut top: Vec<(f32, usize)> = Vec::with_capacity(K + 1);
+            for (j, p) in embd.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let (a, b) = (p[0] - embd[i][0], p[1] - embd[i][1]);
+                let d = a * a + b * b;
+                if top.len() == K && d >= top[K - 1].0 {
+                    continue;
+                }
+                let at = top.partition_point(|x| x.0 <= d);
+                top.insert(at, (d, j));
+                top.truncate(K);
+            }
+            let truth: Vec<usize> = knn[i].iter().copied().filter(|&j| j != i).collect();
+            let hits = truth
+                .iter()
+                .filter(|j| top.iter().any(|x| x.1 == **j))
+                .count();
+            (hits, truth.len())
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    hits as f64 / total as f64
+}
+
 /// End-to-end UMAP on a row sample with one optimiser; prints the stage
 /// times and writes the embedding.
 #[test]
@@ -170,6 +220,7 @@ fn ibumap_pipeline() {
     drop(raw);
 
     let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
+    let knn_idx = knn.0.clone();
     let optim = UmapOptimParams::<f32> {
         n_epochs: Some(epochs),
         ..UmapOptimParams::default_2d()
@@ -256,6 +307,7 @@ fn ibumap_pipeline() {
         other => panic!("unknown IB_OPT {other}"),
     }
     println!("optimiser {opt}: {:.2?}", t.elapsed());
+    println!("kNN preservation: {:.4}", knn_preservation(&embd, &knn_idx));
     println!(
         "{opt}: graph+init+optimiser {:.2?} (n = {n}, seed {seed})",
         start.elapsed()
