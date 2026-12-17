@@ -1638,7 +1638,9 @@ where
 /// ### Params
 ///
 /// * `embd` - Initial embedding, modified in place
-/// * `graph` - Adjacency list representation
+/// * `graph` - Symmetric adjacency list, rows sorted by column. Each entry
+///   is its own edge, so a weight that differs between `(i, j)` and `(j, i)`
+///   applies as given in each direction.
 /// * `params` - Includes Adam hyperparameters
 /// * `dens` - Density-preserving state for densMAP, or `None` for plain UMAP.
 ///   When set, the density gradient is applied over the final
@@ -1688,7 +1690,7 @@ where
     let lut = FastPowLut::new(consts.b, 25.0, 65_536);
     let dist_sq_threshold = T::from(GRAD_DIST_SQ_THRESHOLD).unwrap();
 
-    let csr = UmapCsrGraph::from_graph(graph)?;
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| graph[i].iter().copied())?;
     let rates = csr.firing_rates();
     let max_deg = csr.max_degree();
     let key = negative_hash_key(seed);
