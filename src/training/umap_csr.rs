@@ -6,6 +6,7 @@
 
 use rayon::prelude::*;
 
+use crate::data::graph::row_slices_mut;
 use crate::prelude::*;
 use crate::training::umap_optimisers::UmapOptimParams;
 #[cfg(all(test, any(feature = "gpu", mlx_available)))]
@@ -203,6 +204,104 @@ where
             n_edges,
             node_edge_offsets,
             csr_edge_idx,
+            csr_other_node,
+            epochs_per_sample,
+            mu,
+        })
+    }
+}
+
+impl<T> UmapCsrGraph<T>
+where
+    T: ManifoldsFloat,
+{
+    /// Build a CSR layout in which every entry is its own edge.
+    ///
+    /// Unlike [`UmapCsrGraph::from_graph`] nothing pairs `(i, j)` with
+    /// `(j, i)`, so there is no transpose and the build runs in parallel;
+    /// `csr_edge_idx` is the identity and `n_edges` counts entries. Every
+    /// per-entry quantity (rate, weight) matches `from_graph` when the graph
+    /// has symmetric weights and rows sorted by column. For the v06 CPU
+    /// optimiser and its balance rescale only, which read nothing per
+    /// undirected edge.
+    ///
+    /// ### Params
+    ///
+    /// * `n` - Number of nodes
+    /// * `row` - Entries `(j, w)` of row `i`; self-loops are dropped
+    ///
+    /// ### Returns
+    ///
+    /// The CSR, with the errors of [`UmapCsrGraph::from_graph`].
+    pub(crate) fn from_entry_rows<I>(
+        n: usize,
+        row: impl Fn(usize) -> I + Sync,
+    ) -> Result<Self, ManifoldsError>
+    where
+        I: Iterator<Item = (usize, T)>,
+    {
+        if n == 0 {
+            return Err(ManifoldsError::NoData);
+        }
+        if n > u32::MAX as usize {
+            return Err(ManifoldsError::TooManyVertices { n });
+        }
+        let degree: Vec<usize> = (0..n)
+            .into_par_iter()
+            .map(|i| row(i).filter(|&(j, _)| j != i).count())
+            .collect();
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0usize);
+        for d in degree {
+            offsets.push(offsets[offsets.len() - 1] + d);
+        }
+        let n_edges = offsets[n];
+        if n_edges == 0 {
+            return Err(ManifoldsError::NoGraphEdges);
+        }
+        if n_edges > u32::MAX as usize {
+            return Err(ManifoldsError::TooManyEdges { n_edges });
+        }
+
+        let mut csr_other_node = vec![0u32; n_edges];
+        let mut mu = vec![T::zero(); n_edges];
+        row_slices_mut(&mut csr_other_node, &offsets)
+            .into_par_iter()
+            .zip(row_slices_mut(&mut mu, &offsets))
+            .enumerate()
+            .for_each(|(i, (other, w_out))| {
+                for ((o, w), (j, wj)) in other
+                    .iter_mut()
+                    .zip(w_out.iter_mut())
+                    .zip(row(i).filter(|&(j, _)| j != i))
+                {
+                    *o = j as u32;
+                    *w = wj;
+                }
+            });
+
+        let max_weight = mu
+            .par_iter()
+            .copied()
+            .reduce(T::zero, |a, b| if b > a { b } else { a });
+        let large_epoch = T::from(1e8).unwrap();
+        let epochs_per_sample = mu
+            .par_iter()
+            .map(|&w| {
+                let norm = w / max_weight;
+                if norm > T::zero() {
+                    T::one() / norm
+                } else {
+                    large_epoch
+                }
+            })
+            .collect();
+
+        Ok(Self {
+            n,
+            n_edges,
+            node_edge_offsets: offsets.iter().map(|&x| x as u32).collect(),
+            csr_edge_idx: (0..n_edges as u32).collect(),
             csr_other_node,
             epochs_per_sample,
             mu,

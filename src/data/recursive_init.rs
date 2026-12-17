@@ -155,6 +155,14 @@ where
         for i in 0..n {
             indptr[i + 1] += indptr[i];
         }
+        // a COO already grouped by row (every UMAP graph) needs no scatter
+        if graph.row_indices.par_windows(2).all(|p| p[0] <= p[1]) {
+            return Ok(Self {
+                indptr,
+                indices: graph.col_indices.par_iter().map(|&c| c as u32).collect(),
+                data: graph.values.clone(),
+            });
+        }
         let nnz = indptr[n];
         let mut indices = vec![0u32; nnz];
         let mut data = vec![W::zero(); nnz];
@@ -174,18 +182,6 @@ where
             indices,
             data,
         })
-    }
-
-    /// Adjacency list with self-loops dropped, the input format of
-    /// [`UmapCsrGraph::from_graph`].
-    ///
-    /// ### Returns
-    ///
-    /// `adj[i] = [(j, w), ...]`.
-    fn to_adjacency(&self) -> Vec<Vec<(usize, W)>> {
-        (0..self.n())
-            .map(|i| self.row(i).filter(|&(j, _)| j != i).collect())
-            .collect()
     }
 }
 
@@ -932,10 +928,9 @@ where
     )?;
     let good_init = n_parts / RECURSIVE_COARSENING_RATIO > RECURSIVE_BASE_THRESHOLD;
 
-    let adjacency = layout_edges.to_adjacency();
     // a coarse graph of isolated parts has nothing to optimise
-    if adjacency.iter().any(|r| !r.is_empty()) {
-        let csr = UmapCsrGraph::from_graph(&adjacency)?;
+    if !layout_edges.indices.is_empty() {
+        let csr = UmapCsrGraph::from_entry_rows(n_coarse, |i| layout_edges.row(i))?;
         let range =
             ((RECURSIVE_NEG_RANGE_FRACTION * n_coarse as f64).round() as usize).clamp(1, n_coarse);
         let cfg = V06Config {
