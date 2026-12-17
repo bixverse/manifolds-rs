@@ -98,7 +98,6 @@ const GRAD_SOURCE: &str = r#"
         uint lo = epoch * rate;
         if ((lo & 0x7fffffffu) >= rate) continue;
         active = true;
-        uint e = csr_edge_idx[pos];
         uint other = csr_other_node[pos];
 
         uint base_other = other * N_DIM;
@@ -130,7 +129,7 @@ const GRAD_SOURCE: &str = r#"
                     * (common / exp(dens_re[other]) + dphi_term);
                 float cor = dens_coeff
                     * (dens_weight[node] * dr_self + dens_weight[other] * dr_other)
-                    / mu[e];
+                    / mu[csr_edge_idx[pos]];
                 float two_cor = 2.0f * cor;
                 for (int d = 0; d < N_DIM; d++) {
                     float g = clamp(two_cor * -delta[d], -clip_val, clip_val);
@@ -251,13 +250,13 @@ struct EpochState {
 struct GraphArrays {
     /// CSR row pointers `[n + 1]`
     node_edge_offsets: Array,
-    /// CSR edge indices `[2 * n_edges]`
+    /// CSR edge index per entry; densMAP only, a `[1]` dummy otherwise
     csr_edge_idx: Array,
-    /// CSR other endpoints `[2 * n_edges]`
+    /// CSR other endpoint per entry
     csr_other_node: Array,
-    /// Fixed-point firing rate per CSR entry `[2 * n_edges]`
+    /// Fixed-point firing rate per CSR entry
     rates: Array,
-    /// Graph weight per edge `[n_edges]`, read only by the density term
+    /// Graph weight per edge `[n_edges]`; densMAP only, a `[1]` dummy otherwise
     mu: Array,
 }
 
@@ -663,12 +662,19 @@ where
     let edges = [csr.n_edges as i32];
     let csr_len = [csr.csr_other_node.len() as i32];
     let zeros = vec![0.0f32; n * n_dim];
+    // the edge index and weights only feed the density term
     let g = GraphArrays {
         node_edge_offsets: Array::from_u32(&csr.node_edge_offsets, &[n as i32 + 1]),
-        csr_edge_idx: Array::from_u32(&csr.csr_edge_idx, &csr_len),
+        csr_edge_idx: match dens.is_some() {
+            true => Array::from_u32(&csr.csr_edge_idx, &csr_len),
+            false => Array::from_u32(&[0], &[1]),
+        },
         csr_other_node: Array::from_u32(&csr.csr_other_node, &csr_len),
         rates: Array::from_u32(&csr.firing_rates(), &csr_len),
-        mu: Array::from_f32(&csr.mu, &edges),
+        mu: match dens.is_some() {
+            true => Array::from_f32(&csr.mu, &edges),
+            false => Array::from_f32(&[0.0], &[1]),
+        },
     };
     let mut st = EpochState {
         embd: Array::from_f32(&embd_flat, &total),
