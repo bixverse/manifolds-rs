@@ -27,15 +27,6 @@ use crate::utils::math::hilbert_order;
 /// change at a given seed. Not tuned.
 pub(crate) const HILBERT_MIN_N: usize = 100_000;
 
-/// Most nodes per negative-sample target window. Negatives are uniform over
-/// all nodes, so once the embedding outgrows the GPU's last-level cache every
-/// repulsive gather goes to DRAM. Above this many nodes the targets are split
-/// into equal windows, one launch each, apart from the CSR walk, so each
-/// launch's gathers stay inside a cache-sized slice of the embedding (24 MiB
-/// for 2D `f32`). At or below it the negatives stay in `umap_grad_accum`.
-/// Not tuned beyond one device.
-pub(crate) const NEG_WINDOW_NODES: u32 = 3 << 20;
-
 ///////////
 // Enums //
 ///////////

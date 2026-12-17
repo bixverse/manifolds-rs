@@ -3,7 +3,8 @@
 //! two agree up to float rounding.
 //!
 //! One epoch is two kernels, as on the cubecl path: gradient per node, then
-//! the Adam step per coordinate. MLX kernels write fresh output buffers, so
+//! the Adam step per coordinate. Above `NEG_WINDOW_NODES` nodes the negatives
+//! move out of the gradient kernel into one launch per target window. MLX kernels write fresh output buffers, so
 //! fusing them into one per-node kernel would be race-free, but it ran slower
 //! than the split.
 //!
@@ -53,6 +54,34 @@ inline uint umap_hash32(uint x) {
     x *= 0x846ca68bu;
     return x ^ (x >> 16);
 }
+
+// Repulsion from the node's negatives in the target window [lo, hi): the
+// whole Weyl sequence is replayed, only the targets in the window gathered.
+template <int N_DIM>
+inline void umap_repulse(
+    const device float* embd, thread float* grad, thread const float* self_pos,
+    uint node, uint total, uint n, uint epoch, uint key, uint lo, uint hi,
+    float a, float b, float two_gamma_b, float clip_val, float rep_eps) {
+    uint x = umap_hash32(umap_hash32(key ^ node) ^ epoch);
+    for (uint q = 0; q < total; q++) {
+        x += 0x9e3779b9u;
+        uint kn = mulhi(x, n);
+        if (kn == node || kn < lo || kn >= hi) continue;
+        uint base_k = kn * N_DIM;
+        float dist_sq_k = 0.0f;
+        for (int d = 0; d < N_DIM; d++) {
+            float diff = self_pos[d] - embd[base_k + d];
+            dist_sq_k += diff * diff;
+        }
+        float dist_sq_safe = dist_sq_k + rep_eps;
+        float dist_sq_b = pow(dist_sq_safe, b);
+        float denom = dist_sq_safe * (1.0f + a * dist_sq_b);
+        float grad_coeff = min(two_gamma_b / denom, clip_val);
+        for (int d = 0; d < N_DIM; d++) {
+            grad[d] += grad_coeff * (self_pos[d] - embd[base_k + d]);
+        }
+    }
+}
 "#;
 
 /// Gradient, one thread per node over its CSR slice: attraction and the
@@ -62,7 +91,8 @@ inline uint umap_hash32(uint x) {
 /// `umap_grad_accum`. Writes the full gradient and whether any edge fired.
 ///
 /// Template ints: `N_DIM`, `DENS` (0 or 1, compiles the density term in or
-/// out). `up = [n, epoch, key, neg_rate]`. `fp = [unused, a, b, 2ab,
+/// out). `up = [n, epoch, key, neg_rate, neg_hi]`: negatives below `neg_hi` are
+/// gathered here, later windows by [`NEG_WINDOW_SOURCE`]. `fp = [unused, a, b, 2ab,
 /// 2 gamma b, clip, rep_eps, dist_sq_threshold, lr_alpha, epsc, 1 - beta1,
 /// 1 - beta2, dens_coeff]`, shared by both epoch kernels.
 const GRAD_SOURCE: &str = r#"
@@ -204,30 +234,38 @@ const GRAD_SOURCE: &str = r#"
         }
     }
 
-    uint x = umap_hash32(umap_hash32(key ^ node) ^ epoch);
-    for (uint q = 0; q < total; q++) {
-        x += 0x9e3779b9u;
-        uint kn = mulhi(x, n);
-        if (kn == node) continue;
-        uint base_k = kn * N_DIM;
-        float dist_sq_k = 0.0f;
-        for (int d = 0; d < N_DIM; d++) {
-            float diff = self_pos[d] - embd[base_k + d];
-            dist_sq_k += diff * diff;
-        }
-        float dist_sq_safe = dist_sq_k + rep_eps;
-        float dist_sq_b = pow(dist_sq_safe, b);
-        float denom = dist_sq_safe * (1.0f + a * dist_sq_b);
-        float grad_coeff = min(two_gamma_b / denom, clip_val);
-        for (int d = 0; d < N_DIM; d++) {
-            grad[d] += grad_coeff * (self_pos[d] - embd[base_k + d]);
-        }
-    }
+    umap_repulse<N_DIM>(embd, grad, self_pos, node, total, n, epoch, key, 0, up[4],
+                        a, b, two_gamma_b, clip_val, rep_eps);
 
     for (int d = 0; d < N_DIM; d++) {
         grad_out[base_self + d] = grad[d];
     }
     has_update[node] = active ? 1u : 0u;
+    neg_total[node] = total;
+"#;
+
+/// Repulsion for one negative-target window, added onto the gradient. One
+/// thread per node; runs after [`GRAD_SOURCE`], which wrote each node's
+/// negative count. Writes the whole gradient, as MLX outputs are fresh.
+///
+/// Template int: `N_DIM`. `up = [n, epoch, key, lo, hi]`. `fp` as in
+/// [`GRAD_SOURCE`].
+const NEG_WINDOW_SOURCE: &str = r#"
+    uint node = thread_position_in_grid.x;
+    uint n = up[0];
+    if (node >= n) return;
+    uint base_self = node * N_DIM;
+    float self_pos[N_DIM];
+    float g[N_DIM];
+    for (int d = 0; d < N_DIM; d++) {
+        self_pos[d] = embd[base_self + d];
+        g[d] = grad[base_self + d];
+    }
+    umap_repulse<N_DIM>(embd, g, self_pos, node, neg_total[node], n, up[1], up[2],
+                        up[3], up[4], fp[1], fp[2], fp[4], fp[5], fp[6]);
+    for (int d = 0; d < N_DIM; d++) {
+        grad_out[base_self + d] = g[d];
+    }
 "#;
 
 /// Adam step, one thread per coordinate. Nodes with no firing edge keep
@@ -362,6 +400,8 @@ pub(super) fn launch_1d(total: usize) -> ([i32; 3], [i32; 3]) {
 struct Kernels {
     /// [`GRAD_SOURCE`]
     grad: MetalKernel,
+    /// [`NEG_WINDOW_SOURCE`]
+    neg_window: MetalKernel,
     /// [`ADAM_SOURCE`]
     adam: MetalKernel,
     /// densMAP radii kernel, [`RADII_KERNEL_SOURCE`]
@@ -370,6 +410,10 @@ struct Kernels {
     n: usize,
     /// Embedding dimensionality
     n_dim: usize,
+    /// Nodes per negative-target window, `n` split evenly into windows of at
+    /// most [`NEG_WINDOW_NODES`]. A single window (`>= n`) keeps the
+    /// negatives in the gradient kernel
+    window: usize,
 }
 
 impl Kernels {
@@ -399,9 +443,16 @@ impl Kernels {
                 "up",
                 "fp",
             ],
-            &["grad_out", "has_update"],
+            &["grad_out", "has_update", "neg_total"],
             HASH_HEADER,
             GRAD_SOURCE,
+        );
+        let neg_window = MetalKernel::new(
+            "manifolds_umap_neg_window",
+            &["embd", "neg_total", "grad", "up", "fp"],
+            &["grad_out"],
+            HASH_HEADER,
+            NEG_WINDOW_SOURCE,
         );
         let adam = MetalKernel::new(
             "manifolds_umap_adam",
@@ -417,12 +468,15 @@ impl Kernels {
             "",
             RADII_KERNEL_SOURCE,
         );
+        let n_windows = n.div_ceil(NEG_WINDOW_NODES as usize).max(1);
         Self {
             grad,
+            neg_window,
             adam,
             radii,
             n,
             n_dim,
+            window: n.div_ceil(n_windows),
         }
     }
 
@@ -443,7 +497,9 @@ impl Kernels {
     /// * `g` - Constant graph arrays
     /// * `dens` - Density arrays, or dummies when `dens_on` is false
     /// * `dens_on` - Compile in the density term
-    /// * `up` - `[n, epoch, key, neg_rate]`
+    /// * `epoch` - Epoch
+    /// * `key` - Negative-sample hash key
+    /// * `neg_rate` - Negatives per firing
     /// * `fp` - Per-epoch f32 parameters, see [`GRAD_SOURCE`]
     /// * `s` - Stream to run on
     ///
@@ -457,13 +513,18 @@ impl Kernels {
         g: &GraphArrays,
         dens: &DensArrays,
         dens_on: bool,
-        up: &Array,
+        epoch: u32,
+        key: u32,
+        neg_rate: u32,
         fp: &Array,
         s: &Stream,
     ) -> Result<EpochState, ManifoldsError> {
         let total = [(self.n * self.n_dim) as i32];
         let nodes = [self.n as i32];
         let (grid, tg) = self.node_grid();
+        let fused = self.window >= self.n;
+        let neg_hi = if fused { self.n as u32 } else { 0 };
+        let up = Array::from_u32(&[self.n as u32, epoch, key, neg_rate, neg_hi], &[5]);
         let mut g_out = self
             .grad
             .apply(
@@ -477,13 +538,17 @@ impl Kernels {
                     &dens.re,
                     &dens.phi_sum,
                     &dens.weight,
-                    up,
+                    &up,
                     fp,
                 ],
                 &[
                     OutputSpec {
                         shape: &total,
                         dtype: MLX_FLOAT32,
+                    },
+                    OutputSpec {
+                        shape: &nodes,
+                        dtype: MLX_UINT32,
                     },
                     OutputSpec {
                         shape: &nodes,
@@ -496,14 +561,37 @@ impl Kernels {
                 s,
             )?
             .into_iter();
-        let grad = g_out.next().expect("the gradient kernel has two outputs");
-        let has_update = g_out.next().expect("the gradient kernel has two outputs");
+        let mut grad = g_out.next().expect("the gradient kernel has three outputs");
+        let has_update = g_out.next().expect("the gradient kernel has three outputs");
+        let neg_total = g_out.next().expect("the gradient kernel has three outputs");
+
+        let mut lo = if fused { self.n } else { 0 };
+        while lo < self.n {
+            let hi = (lo + self.window).min(self.n);
+            let wup = Array::from_u32(&[self.n as u32, epoch, key, lo as u32, hi as u32], &[5]);
+            grad = self
+                .neg_window
+                .apply(
+                    &[&st.embd, &neg_total, &grad, &wup, fp],
+                    &[OutputSpec {
+                        shape: &total,
+                        dtype: MLX_FLOAT32,
+                    }],
+                    grid,
+                    tg,
+                    &[("N_DIM", self.n_dim as i32)],
+                    s,
+                )?
+                .pop()
+                .expect("the window kernel has one output");
+            lo = hi;
+        }
 
         let (grid, tg) = launch_1d(self.n * self.n_dim);
         let mut a_out = self
             .adam
             .apply(
-                &[&grad, &has_update, &st.m, &st.v, &st.embd, up, fp],
+                &[&grad, &has_update, &st.m, &st.v, &st.embd, &up, fp],
                 &[
                     OutputSpec {
                         shape: &total,
@@ -641,10 +729,11 @@ fn dens_update(
 
 /// Run the full UMAP (or densMAP) Adam optimisation on MLX.
 ///
-/// Device-resident throughout: graph and state are uploaded once, three
-/// kernels run per epoch, and the embedding is read back once at the end.
-/// densMAP adds a radii kernel and a host round trip on its active epochs,
-/// as on the cubecl path. Computes in `f32` whatever `T` is.
+/// Device-resident throughout: graph and state are uploaded once, the
+/// gradient (one launch per negative window) and Adam kernels run per
+/// epoch, and the embedding is read back once at the end. densMAP adds a
+/// radii kernel and a host round trip on its active epochs, as on the cubecl
+/// path. Computes in `f32` whatever `T` is.
 ///
 /// Without densMAP and from [`HILBERT_MIN_N`] nodes, the nodes are relabelled
 /// along a Hilbert curve over the initial layout before upload and mapped back
@@ -768,10 +857,6 @@ where
         fp[8] = lr_alpha;
         fp[9] = epsc;
         fp[12] = dens_coeff.unwrap_or(0.0);
-        let up = Array::from_u32(
-            &[n as u32, epoch as u32, key, params.neg_sample_rate as u32],
-            &[4],
-        );
         let fp_arr = Array::from_f32(&fp, &[N_EPOCH_PARAMS as i32]);
 
         let next = k.epoch(
@@ -779,7 +864,9 @@ where
             &g,
             &dens_arrays,
             dens_coeff.is_some(),
-            &up,
+            epoch as u32,
+            key,
+            params.neg_sample_rate as u32,
             &fp_arr,
             &s,
         )?;
@@ -892,10 +979,14 @@ mod tests {
         epoch: usize,
         key: u32,
         dens: Option<&DensState<f32>>,
+        window: Option<usize>,
     ) -> (HostState, DensOut) {
         let n = csr.n;
         let s = Stream::default_gpu();
-        let k = Kernels::new(n, 2);
+        let mut k = Kernels::new(n, 2);
+        if let Some(w) = window {
+            k.window = w;
+        }
         let total = [2 * n as i32];
         let edges = [csr.n_edges as i32];
         let csr_len = [2 * csr.n_edges as i32];
@@ -940,10 +1031,9 @@ mod tests {
                 &g,
                 &dens_arrays,
                 coeff.is_some(),
-                &Array::from_u32(
-                    &[n as u32, epoch as u32, key, params.neg_sample_rate as u32],
-                    &[4],
-                ),
+                epoch as u32,
+                key,
+                params.neg_sample_rate as u32,
                 &Array::from_f32(&fp, &[N_EPOCH_PARAMS as i32]),
                 &s,
             )
@@ -1025,7 +1115,7 @@ mod tests {
         let params = params();
         let st = start_state(&csr);
         // epoch 3: the heavier edges fire, the light ones do not
-        let (got, _) = mlx_epoch(&csr, &st, &params, 3, 42, None);
+        let (got, _) = mlx_epoch(&csr, &st, &params, 3, 42, None, None);
         let want = cpu_epoch(&csr, &st, &params, 3, 42, None);
         assert_close(&got.0, &want.0, 1e-4, "embd");
         assert_close(&got.1, &want.1, 1e-4, "m");
@@ -1034,11 +1124,25 @@ mod tests {
     }
 
     #[test]
+    fn test_mlx_epoch_negative_windows_match_cpu() {
+        let csr = UmapCsrGraph::from_graph(&ring_graph(64)).unwrap();
+        let params = params();
+        let st = start_state(&csr);
+        // 7-node windows: every negative goes through a window launch, the
+        // last window ragged
+        let (got, _) = mlx_epoch(&csr, &st, &params, 3, 42, None, Some(7));
+        let want = cpu_epoch(&csr, &st, &params, 3, 42, None);
+        assert_close(&got.0, &want.0, 1e-4, "embd");
+        assert_close(&got.1, &want.1, 1e-4, "m");
+        assert_close(&got.2, &want.2, 1e-4, "v");
+    }
+
+    #[test]
     fn test_mlx_epoch_nothing_fires_is_identity() {
         let csr = UmapCsrGraph::from_graph(&ring_graph(32)).unwrap();
         let st = start_state(&csr);
         // nothing fires at epoch 0
-        let (got, _) = mlx_epoch(&csr, &st, &params(), 0, 7, None);
+        let (got, _) = mlx_epoch(&csr, &st, &params(), 0, 7, None, None);
         assert_eq!(got.0, st.0);
         assert_eq!(got.1, st.1);
         assert_eq!(got.2, st.2);
@@ -1051,7 +1155,7 @@ mod tests {
         let dens = dens_setup(csr.n);
         let st = start_state(&csr);
 
-        let (got, dens_out) = mlx_epoch(&csr, &st, &params, 3, 42, Some(&dens));
+        let (got, dens_out) = mlx_epoch(&csr, &st, &params, 3, 42, Some(&dens), None);
         let (re_mlx, weight_mlx) = dens_out.unwrap();
 
         let (re, phi_sum) = cpu_dens_radii(&st.0, &csr, 2, &params);
@@ -1075,7 +1179,7 @@ mod tests {
         assert_close(&got.0, &want.0, 1e-3, "embd with density");
 
         // the density arm must actually change something
-        let (plain, _) = mlx_epoch(&csr, &st, &params, 3, 42, None);
+        let (plain, _) = mlx_epoch(&csr, &st, &params, 3, 42, None, None);
         let max_diff = got
             .1
             .iter()

@@ -331,6 +331,15 @@ pub(crate) const ATTR_TABLE_EXP: (u32, u32) = (97, 137);
 /// in `[2^-40, 2^20)`.
 pub(crate) const REP_TABLE_EXP: (u32, u32) = (87, 147);
 
+/// Most nodes per negative-sample target window. Negatives are uniform over
+/// all nodes, so once the embedding outgrows the GPU's last-level cache every
+/// repulsive gather goes to DRAM. Above this many nodes the targets are split
+/// into equal windows, one launch each, apart from the CSR walk, so each
+/// launch's gathers stay inside a cache-sized slice of the embedding (24 MiB
+/// for 2D `f32`). At or below it the negatives stay in the gradient kernel.
+/// Not tuned beyond one device.
+pub(crate) const NEG_WINDOW_NODES: u32 = 3 << 20;
+
 /// Nodes per rayon task in the pipelined per-node passes. Each task runs its
 /// nodes through a two-stage pipeline, so it wants enough nodes to keep that
 /// full, and few enough to balance across cores. Not tuned.
