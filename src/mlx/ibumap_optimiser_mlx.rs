@@ -84,7 +84,8 @@ inline float tg_max(float v, threadgroup float* sh, uint sg, uint lane, uint nsg
 
 /// Attraction over the fired edges with hub damping, the field at the box
 /// node with the norm clip, the SGD step, and one `[min, max]` partial of the
-/// new positions per threadgroup.
+/// new positions per threadgroup. A SIMD group walks its 32 CSR rows in turn,
+/// lanes striding each row, so the CSR reads coalesce.
 ///
 /// `gu = [n, nb, nf, n_groups, n_edges]`. `fp = [coord_min, box_width,
 /// epoch, alpha, a, b, 2ab, clip, rep_lim, norm_eps]`.
@@ -93,32 +94,50 @@ const UPDATE_SOURCE: &str = r#"
     uint n = gu[0];
     float lo = INFINITY;
     float hi = -INFINITY;
-    if (i < n) {
-        uint nb = gu[1];
-        uint nf = gu[2];
-        float alpha = fp[3];
-        float a = fp[4];
-        float b = fp[5];
-        float clip = fp[7];
-        float xi = pos[2 * i];
-        float yi = pos[2 * i + 1];
-        float ax = 0.0f;
-        float ay = 0.0f;
-        uint end = indptr[i + 1];
-        for (uint p = indptr[i]; p < end; p++) {
+    float alpha = fp[3];
+    float a = fp[4];
+    float b = fp[5];
+    float clip = fp[7];
+    float xi = i < n ? pos[2 * i] : 0.0f;
+    float yi = i < n ? pos[2 * i + 1] : 0.0f;
+    float ax = 0.0f;
+    float ay = 0.0f;
+    // one row at a time per SIMD group: the lanes stride the row's entries
+    // so the CSR reads are coalesced, and lane r keeps row r
+    uint lane = thread_index_in_simdgroup;
+    uint row0 = i - lane;
+    for (uint r = 0; r < 32; r++) {
+        uint row = row0 + r;
+        if (row >= n) break;
+        float rx = simd_shuffle(xi, (ushort)r);
+        float ry = simd_shuffle(yi, (ushort)r);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        uint end = indptr[row + 1];
+        for (uint p = indptr[row] + lane; p < end; p += 32) {
             if (cursor[p] <= fp[2]) {
                 uint j = other[p];
-                float dx = xi - pos[2 * j];
-                float dy = yi - pos[2 * j + 1];
+                float dx = rx - pos[2 * j];
+                float dy = ry - pos[2 * j + 1];
                 float d2 = dx * dx + dy * dy;
                 if (d2 > 0.0f) {
                     float pb = pow(d2, b);
                     float g = -fp[6] * (pb / d2) / (a * pb + 1.0f);
-                    ax += alpha * clamp(g * dx, -clip, clip);
-                    ay += alpha * clamp(g * dy, -clip, clip);
+                    sx += alpha * clamp(g * dx, -clip, clip);
+                    sy += alpha * clamp(g * dy, -clip, clip);
                 }
             }
         }
+        float tx = simd_sum(sx);
+        float ty = simd_sum(sy);
+        if (lane == r) {
+            ax = tx;
+            ay = ty;
+        }
+    }
+    if (i < n) {
+        uint nb = gu[1];
+        uint nf = gu[2];
         float top = (float)(nb - 1);
         uint bx = (uint)clamp(floor((xi - fp[0]) / fp[1]), 0.0f, top);
         uint by = (uint)clamp(floor((yi - fp[0]) / fp[1]), 0.0f, top);
@@ -142,7 +161,6 @@ const UPDATE_SOURCE: &str = r#"
     }
     threadgroup float sh[32];
     uint sg = simdgroup_index_in_threadgroup;
-    uint lane = thread_index_in_simdgroup;
     uint nsg = simdgroups_per_threadgroup;
     float l = tg_min(lo, sh, sg, lane, nsg);
     float h = tg_max(hi, sh, sg, lane, nsg);
