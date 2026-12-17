@@ -3,6 +3,26 @@
 Changes to the `manifolds-rs` crate. The Python package `manifolds-rs` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.13.0
+
+**Breaking changes**
+
+- `UmapOptimParams::n_epochs` (and its argument in `UmapOptimParams::new`) is
+  now `Option<usize>`. `None`, the default, runs 500 epochs up to 10,000 nodes
+  and 200 above, as umap-learn and uwot; `UmapOptimParams::epochs` resolves it.
+  Results differ at the same seed above 10,000 nodes for every UMAP and densMAP
+  optimiser left on the default.
+
+**Changes**
+
+- `"adam_parallel"`, `"adam_gpu"` and `"adam_mlx"` draw edges and negatives
+  without per-edge or per-node sampling state. Results differ at the same seed.
+- The `"adam_v06"` optimisers start from the force-balance scale of the
+  initialisation, as umap-learn's `init_rescale="balance"`, and order the hard
+  negatives approximately above 262,144 nodes. Results differ at the same seed.
+- `"adam_v06"` and `"adam_parallel"` give each direction of an edge its own
+  weight. Results differ at the same seed only with `mix_weight` below 1.
+
 ## 0.12.0
 
 **Breaking changes**
