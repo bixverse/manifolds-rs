@@ -848,7 +848,9 @@ fn optimise_layout_v06_gpu_large(
 /// ### Params
 ///
 /// * `embd` - Initial embedding `[n][n_dim]`, modified in place
-/// * `graph` - Symmetric adjacency list
+/// * `graph` - Symmetric adjacency list, rows sorted by column. Each entry
+///   is its own edge, so a weight that differs between `(i, j)` and `(j, i)`
+///   applies as given in each direction.
 /// * `params` - Curve, learning rate, repulsion, epochs and negative rate
 /// * `good_init` - Use the short warm-up meant for a good initialisation
 /// * `device` - CubeCL device
@@ -873,7 +875,7 @@ pub fn optimise_embedding_adam_v06_gpu(
     }
     let n_dim = embd[0].len();
     let mut flat: Vec<f32> = embd.iter().flatten().copied().collect();
-    let csr = UmapCsrGraph::from_graph(graph)?;
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| graph[i].iter().copied())?;
     let cfg = V06Config {
         a: params.a,
         b: params.b,

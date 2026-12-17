@@ -802,7 +802,9 @@ fn optimise_layout_v06_mlx(
 /// ### Params
 ///
 /// * `embd` - Initial embedding `[n][n_dim]`, modified in place
-/// * `graph` - Symmetric adjacency list
+/// * `graph` - Symmetric adjacency list, rows sorted by column. Each entry
+///   is its own edge, so a weight that differs between `(i, j)` and `(j, i)`
+///   applies as given in each direction.
 /// * `params` - Curve, learning rate, repulsion, epochs and negative rate
 /// * `good_init` - Use the short warm-up meant for a good initialisation
 /// * `seed` - Random seed
@@ -834,16 +836,9 @@ where
         .flat_map(|p| p.iter().map(|x| x.to_f32().unwrap()))
         .collect();
 
-    let graph_f32: Vec<Vec<(usize, f32)>> = graph
-        .iter()
-        .map(|edges| {
-            edges
-                .iter()
-                .map(|&(j, w)| (j, w.to_f32().unwrap()))
-                .collect()
-        })
-        .collect();
-    let csr = UmapCsrGraph::from_graph(&graph_f32)?;
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        graph[i].iter().map(|&(j, w)| (j, w.to_f32().unwrap()))
+    })?;
     let cfg = V06Config {
         a: params.a,
         b: params.b,

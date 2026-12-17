@@ -16,8 +16,9 @@ Requires `manifolds-rs` 0.13.0.
 - The `"adam_v06"` optimisers start from the force-balance scale of the
   initialisation and order the hard negatives approximately above 262,144
   samples. Results differ at the same seed.
-- `"adam_v06"` and `"adam_parallel"` give each direction of an edge its own
-  weight. Results differ at the same seed only with `mix_weight` below 1.
+- The `"adam_v06"` optimisers and `"adam_parallel"` give each direction of an
+  edge its own weight. Results differ at the same seed only with `mix_weight`
+  below 1.
 
 ## 0.9.0
 
