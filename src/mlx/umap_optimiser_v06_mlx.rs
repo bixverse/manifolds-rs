@@ -364,13 +364,17 @@ impl V06Kernels {
 /// [`crate::training::umap_csr::SampleSource::resolve`] and the cubecl
 /// `v06_layout_epoch`, then the Adam step written to fresh outputs. A SIMD
 /// group walks its 32 rows in turn, lanes striding each row, so the CSR reads
-/// coalesce.
+/// coalesce. Windowed, thread `t` takes node `order[t]` and the hard
+/// negatives read `embd_rank` ([`V06_RANK_GATHER_SOURCE`]).
 ///
 /// Template ints: `N_DIM`, `WINDOWED`. `up = [n, epoch, range, key, neg_num,
 /// neg_den]`. `fp = [a, b, two_a_b, rep_num, gamma, clip, rep_eps, step,
 /// inv_bc2, beta1, beta2, eps]`.
 const V06_LARGE_SOURCE: &str = r#"
-    uint node = thread_position_in_grid.x;
+    // windowed, thread t takes the node of rank t, so a SIMD group's
+    // hard-negative windows overlap and their gathers from embd_rank share
+    // the cache
+    uint t = thread_position_in_grid.x;
     uint n = up[0];
     uint epoch = up[1];
     uint range = up[2];
@@ -385,11 +389,14 @@ const V06_LARGE_SOURCE: &str = r#"
     float clip_val = fp[5];
     float rep_eps = fp[6];
 
+    uint node = t;
+    if (WINDOWED && t < n) node = order[t];
     uint base_self = node * N_DIM;
     float cur[N_DIM];
     float g[N_DIM];
     for (int d = 0; d < N_DIM; d++) {
-        cur[d] = node < n ? embd[base_self + d] : 0.0f;
+        cur[d] = 0.0f;
+        if (t < n) cur[d] = WINDOWED ? embd_rank[t * N_DIM + d] : embd[base_self + d];
         g[d] = 0.0f;
     }
 
@@ -398,10 +405,10 @@ const V06_LARGE_SOURCE: &str = r#"
     // takes part, so nodes past n leave only after the walk.
     uint total = 0;
     uint lane = thread_index_in_simdgroup;
-    uint row0 = node - lane;
+    uint t0 = t - lane;
     for (uint r = 0; epoch >= 1 && r < 32; r++) {
-        uint row = row0 + r;
-        if (row >= n) break;
+        if (t0 + r >= n) break;
+        uint row = simd_shuffle(node, (ushort)r);
         float rs[N_DIM];
         float acc[N_DIM];
         for (int d = 0; d < N_DIM; d++) {
@@ -441,13 +448,13 @@ const V06_LARGE_SOURCE: &str = r#"
         }
         if (lane == r) total = row_total;
     }
-    if (node >= n) return;
+    if (t >= n) return;
 
     uint win_start = 0;
     uint span = n;
     if (WINDOWED) {
         span = range;
-        uint center = ranks[node];
+        uint center = t;
         uint half_range = range / 2;
         if (center > half_range) win_start = center - half_range;
         if (win_start + range > n) win_start = n - range;
@@ -455,12 +462,14 @@ const V06_LARGE_SOURCE: &str = r#"
     uint x = v06_hash32(v06_hash32(key ^ node) ^ epoch);
     for (uint q = 0; q < total; q++) {
         x += 0x9e3779b9u;
+        // windowed, kk is a rank and embd_rank[kk] the embedding of order[kk]
         uint kk = win_start + mulhi(x, span);
-        if (WINDOWED) kk = order[kk];
         uint base_k = kk * N_DIM;
+        float pk[N_DIM];
         float dsq = 0.0f;
         for (int d = 0; d < N_DIM; d++) {
-            float diff = cur[d] - embd[base_k + d];
+            pk[d] = WINDOWED ? embd_rank[base_k + d] : embd[base_k + d];
+            float diff = cur[d] - pk[d];
             dsq += diff * diff;
         }
         // rep_num = 0 (gamma = 0) would give 0 * tanh(0 / 0)
@@ -469,7 +478,7 @@ const V06_LARGE_SOURCE: &str = r#"
             float r = sqrt(dsq);
             float coeff = clip_val * tanh(c * r / gamma) / r;
             for (int d = 0; d < N_DIM; d++) {
-                g[d] += coeff * (cur[d] - embd[base_k + d]);
+                g[d] += coeff * (cur[d] - pk[d]);
             }
         }
     }
@@ -493,6 +502,17 @@ const V06_LARGE_SOURCE: &str = r#"
             v_out[i] = v[i];
             embd_out[i] = cur[d];
         }
+    }
+"#;
+
+/// Copy the embedding into projection order, `embd_rank[t] = embd[order[t]]`,
+/// so the hard negatives of [`V06_LARGE_SOURCE`] gather from a contiguous
+/// window. One thread per rank. Template int: `N_DIM`.
+const V06_RANK_GATHER_SOURCE: &str = r#"
+    uint t = thread_position_in_grid.x;
+    uint node = order[t];
+    for (int d = 0; d < N_DIM; d++) {
+        embd_rank[t * N_DIM + d] = embd[node * N_DIM + d];
     }
 "#;
 
@@ -548,11 +568,27 @@ fn optimise_layout_v06_mlx_large(
     let kernel = MetalKernel::new(
         "manifolds_umap_v06_large",
         &[
-            "embd", "m", "v", "offsets", "other", "rates", "order", "ranks", "up", "fp",
+            "embd",
+            "m",
+            "v",
+            "offsets",
+            "other",
+            "rates",
+            "order",
+            "embd_rank",
+            "up",
+            "fp",
         ],
         &["embd_out", "m_out", "v_out"],
         V06_HASH_HEADER,
         V06_LARGE_SOURCE,
+    );
+    let gather = MetalKernel::new(
+        "manifolds_umap_v06_rank_gather",
+        &["embd", "order"],
+        &["embd_rank"],
+        "",
+        V06_RANK_GATHER_SOURCE,
     );
 
     let n_entries = csr.csr_other_node.len() as i32;
@@ -568,13 +604,13 @@ fn optimise_layout_v06_mlx_large(
 
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    let (mut order, mut ranks) = if windowed {
-        projection_order(embd, n_dim, &mut rng)
+    let mut order = if windowed {
+        projection_order(embd, n_dim, &mut rng).0
     } else {
-        (vec![0u32], vec![0u32])
+        vec![0u32]
     };
     let mut order_arr = Array::from_u32(&order, &[order.len() as i32]);
-    let mut ranks_arr = Array::from_u32(&ranks, &[ranks.len() as i32]);
+    let rank_dummy = Array::from_f32(&[0.0], &[1]);
 
     let (neg_num, neg_den) = neg_per_firing(cfg.neg_sample_rate);
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
@@ -618,10 +654,27 @@ fn optimise_layout_v06_mlx_large(
         let fp_arr = Array::from_f32(&fp, &[N_V06_LARGE_PARAMS as i32]);
 
         let (grid, tg) = launch_1d(n);
+        let gathered;
+        let embd_rank = if windowed {
+            gathered = gather
+                .apply(
+                    &[&cur, &order_arr],
+                    &[f32_out(&total)],
+                    grid,
+                    tg,
+                    &[("N_DIM", n_dim as i32)],
+                    &s,
+                )?
+                .pop()
+                .expect("the gather kernel has one output");
+            &gathered
+        } else {
+            &rank_dummy
+        };
         let mut out = kernel
             .apply(
                 &[
-                    &cur, &m, &v, &offsets, &other, &rates, &order_arr, &ranks_arr, &up, &fp_arr,
+                    &cur, &m, &v, &offsets, &other, &rates, &order_arr, embd_rank, &up, &fp_arr,
                 ],
                 &[f32_out(&total), f32_out(&total), f32_out(&total)],
                 grid,
@@ -636,9 +689,8 @@ fn optimise_layout_v06_mlx_large(
         if windowed {
             eval_all(&[&e_next, &m_next, &v_next], false)?;
             embd.copy_from_slice(e_next.as_f32()?);
-            (order, ranks) = projection_order(embd, n_dim, &mut rng);
+            order = projection_order(embd, n_dim, &mut rng).0;
             order_arr = Array::from_u32(&order, &[n as i32]);
-            ranks_arr = Array::from_u32(&ranks, &[n as i32]);
         } else {
             eval_all(&[&e_next, &m_next, &v_next], true)?;
             eval_all(&[&cur], false)?;
