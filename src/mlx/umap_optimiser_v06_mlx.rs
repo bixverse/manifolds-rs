@@ -362,7 +362,9 @@ impl V06Kernels {
 /// One fused epoch of the 0.6 Adam on a large layout, one thread per node:
 /// the same stateless samples as the CPU's
 /// [`crate::training::umap_csr::SampleSource::resolve`] and the cubecl
-/// `v06_layout_epoch`, then the Adam step written to fresh outputs.
+/// `v06_layout_epoch`, then the Adam step written to fresh outputs. A SIMD
+/// group walks its 32 rows in turn, lanes striding each row, so the CSR reads
+/// coalesce.
 ///
 /// Template ints: `N_DIM`, `WINDOWED`. `up = [n, epoch, range, key, neg_num,
 /// neg_den]`. `fp = [a, b, two_a_b, rep_num, gamma, clip, rep_eps, step,
@@ -370,7 +372,6 @@ impl V06Kernels {
 const V06_LARGE_SOURCE: &str = r#"
     uint node = thread_position_in_grid.x;
     uint n = up[0];
-    if (node >= n) return;
     uint epoch = up[1];
     uint range = up[2];
     uint key = up[3];
@@ -388,36 +389,59 @@ const V06_LARGE_SOURCE: &str = r#"
     float cur[N_DIM];
     float g[N_DIM];
     for (int d = 0; d < N_DIM; d++) {
-        cur[d] = embd[base_self + d];
+        cur[d] = node < n ? embd[base_self + d] : 0.0f;
         g[d] = 0.0f;
     }
 
+    // one row at a time per SIMD group: the lanes stride the row's entries
+    // so the CSR reads are coalesced, and lane r keeps row r. Every lane
+    // takes part, so nodes past n leave only after the walk.
     uint total = 0;
-    if (epoch >= 1) {
-        uint end = offsets[node + 1];
-        for (uint p = offsets[node]; p < end; p++) {
+    uint lane = thread_index_in_simdgroup;
+    uint row0 = node - lane;
+    for (uint r = 0; epoch >= 1 && r < 32; r++) {
+        uint row = row0 + r;
+        if (row >= n) break;
+        float rs[N_DIM];
+        float acc[N_DIM];
+        for (int d = 0; d < N_DIM; d++) {
+            rs[d] = simd_shuffle(cur[d], (ushort)r);
+            acc[d] = 0.0f;
+        }
+        uint cnt = 0;
+        uint row_end = offsets[row + 1];
+        for (uint p = offsets[row] + lane; p < row_end; p += 32) {
             uint rate = rates[p];
             uint lo = epoch * rate;
             if ((lo & 0x7fffffffu) >= rate) continue;
             uint base_j = other[p] * N_DIM;
+            float po[N_DIM];
             float dsq = 0.0f;
             for (int d = 0; d < N_DIM; d++) {
-                float diff = cur[d] - embd[base_j + d];
+                po[d] = embd[base_j + d];
+                float diff = rs[d] - po[d];
                 dsq += diff * diff;
             }
             if (dsq > 0.0f) {
                 float dsq_b = pow(dsq, b);
                 float coeff = -two_a_b * dsq_b / (dsq * (a * dsq_b + 1.0f));
                 for (int d = 0; d < N_DIM; d++) {
-                    g[d] += coeff * (cur[d] - embd[base_j + d]);
+                    acc[d] += coeff * (rs[d] - po[d]);
                 }
             }
             uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
             uint count = k * neg_num / neg_den - (k - 1) * neg_num / neg_den;
             if (k == 1 && count > 0) count -= 1;
-            total += count;
+            cnt += count;
         }
+        uint row_total = simd_sum(cnt);
+        for (int d = 0; d < N_DIM; d++) {
+            float gd = simd_sum(acc[d]);
+            if (lane == r) g[d] = gd;
+        }
+        if (lane == r) total = row_total;
     }
+    if (node >= n) return;
 
     uint win_start = 0;
     uint span = n;
