@@ -8,6 +8,8 @@
 //! `irfft2`. The update recomputes each point's box from its position with
 //! the count kernel's arithmetic. All `f32`.
 
+use rayon::prelude::*;
+
 use crate::mlx::ffi::*;
 use crate::mlx::umap_optimiser_mlx::HILBERT_MIN_N;
 use crate::prelude::*;
@@ -104,7 +106,7 @@ const UPDATE_SOURCE: &str = r#"
         float ay = 0.0f;
         uint end = indptr[i + 1];
         for (uint p = indptr[i]; p < end; p++) {
-            if (cursor[edge_idx[p]] <= fp[2]) {
+            if (cursor[p] <= fp[2]) {
                 uint j = other[p];
                 float dx = xi - pos[2 * j];
                 float dy = yi - pos[2 * j + 1];
@@ -335,7 +337,6 @@ impl Kernels {
                     "pos",
                     "conv",
                     "indptr",
-                    "edge_idx",
                     "other",
                     "cursor",
                     "rep_weight",
@@ -417,16 +418,32 @@ where
     let f = |x: T| x.to_f32().unwrap();
 
     let order = (n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
-    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
+    let rank = order.as_ref().map(|order| {
+        let mut rank = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        rank
+    });
+    // one entry per directed edge, built in parallel: with symmetric weights
+    // the two cursors of an edge tick together, so the samples match the
+    // CPU's undirected edges, and the cursor index is the entry index
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        let old = order.as_ref().map_or(i, |o| o[i]);
+        let rank = rank.as_deref();
+        graph[old]
+            .iter()
+            .map(move |&(j, w)| (rank.map_or(j, |r| r[j]), w))
+    })?;
+    drop(rank);
     let degrees: Vec<T> = (0..n)
+        .into_par_iter()
         .map(|i| {
             let (s, e) = (
                 csr.node_edge_offsets[i] as usize,
                 csr.node_edge_offsets[i + 1] as usize,
             );
-            csr.csr_edge_idx[s..e]
-                .iter()
-                .fold(T::zero(), |acc, &k| acc + csr.mu[k as usize])
+            csr.mu[s..e].iter().fold(T::zero(), |acc, &w| acc + w)
         })
         .collect();
     let (rep_weight, damp) = ibfft_point_weights(&degrees, params.neg_sample_rate);
@@ -452,8 +469,7 @@ where
     let (nn_i, ne) = (n as i32, csr.n_edges);
     let n_groups = n.div_ceil(IBUMAP_MLX_THREADGROUP);
     let indptr = Array::from_u32(&csr.node_edge_offsets, &[nn_i + 1]);
-    let edge_idx = Array::from_u32(&csr.csr_edge_idx, &[2 * ne as i32]);
-    let other = Array::from_u32(&csr.csr_other_node, &[2 * ne as i32]);
+    let other = Array::from_u32(&csr.csr_other_node, &[ne as i32]);
     let epochs_per_sample = Array::from_f32(&eps, &[ne as i32]);
     let rep_weight = Array::from_f32(&rep_weight, &[nn_i]);
     let damp = Array::from_f32(&damp, &[nn_i]);
@@ -553,7 +569,6 @@ where
                     &pos,
                     &conv,
                     &indptr,
-                    &edge_idx,
                     &other,
                     &cursor,
                     &rep_weight,
