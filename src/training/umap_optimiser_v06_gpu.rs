@@ -402,6 +402,42 @@ fn v06_negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_num: u32, neg_den
     count
 }
 
+/// Copy the embedding into projection order, `embd_rank[t] = embd[order[t]]`,
+/// so the hard negatives of `v06_layout_epoch` gather from a contiguous
+/// window instead of from nodes scattered over the whole embedding.
+///
+/// ### Params
+///
+/// * `embd` - Embedding `[n * n_dim]`
+/// * `order` - Projection order `[n]`
+/// * `embd_rank` - Output `[n * n_dim]`
+/// * `n` - Number of nodes
+/// * `wg_size` - Workgroup size; comptime
+/// * `n_dim_ct` - Embedding dimension; comptime
+///
+/// ### Grid mapping
+///
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> rank
+#[cube(launch_unchecked)]
+fn v06_rank_gather<F: Float + CubeElement + LaunchArg>(
+    embd: &Tensor<F>,
+    order: &Tensor<u32>,
+    embd_rank: &mut Tensor<F>,
+    n: u32,
+    #[comptime] wg_size: u32,
+    #[comptime] n_dim_ct: u32,
+) {
+    let t = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
+    if t >= n {
+        terminate!();
+    }
+    let node = order[t as usize];
+    #[unroll]
+    for d in 0..n_dim_ct {
+        embd_rank[(t * n_dim_ct + d) as usize] = embd[(node * n_dim_ct + d) as usize];
+    }
+}
+
 /// One epoch of the 0.6 Adam on a large layout: gradient and Adam step fused,
 /// one thread per node. Same samples as the CPU's
 /// [`crate::training::umap_csr::SampleSource::resolve`]: an edge fires when
@@ -421,7 +457,8 @@ fn v06_negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_num: u32, neg_den
 /// * `other` - Other endpoint per CSR entry
 /// * `rates` - Fixed-point firing rate per CSR entry
 /// * `order` - Projection order `[n]`; read only when `windowed`
-/// * `ranks` - Rank of each node in `order` `[n]`; read only when `windowed`
+/// * `embd_rank` - Embedding in projection order `[n * n_dim]`
+///   (`v06_rank_gather`); read only when `windowed`
 /// * `n` - Number of nodes
 /// * `epoch` - Current epoch
 /// * `key` - Negative-sample hash key
@@ -447,7 +484,8 @@ fn v06_negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_num: u32, neg_den
 ///
 /// ### Grid mapping
 ///
-/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> node
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> rank
+///   `t`, node `order[t]` when `windowed`, else node `t`
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
@@ -459,7 +497,7 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
     other: &Tensor<u32>,
     rates: &Tensor<u32>,
     order: &Tensor<u32>,
-    ranks: &Tensor<u32>,
+    embd_rank: &Tensor<F>,
     n: u32,
     epoch: u32,
     key: u32,
@@ -483,11 +521,13 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
     #[comptime] windowed: bool,
     #[comptime] plane_rows: bool,
 ) {
-    let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
+    // windowed, thread t takes the node of rank t, so a cube's hard-negative
+    // windows overlap and their gathers from `embd_rank` share the cache
+    let t = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
-    let base_self = node * n_dim_ct;
 
+    let mut node = t;
     let mut cur = Array::<F>::new(n_dim_ct as usize);
     let mut g = Array::<F>::new(n_dim_ct as usize);
     #[unroll]
@@ -495,12 +535,21 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
         cur[d as usize] = zero;
         g[d as usize] = zero;
     }
-    if node < n {
-        #[unroll]
-        for d in 0..n_dim_ct {
-            cur[d as usize] = embd[(base_self + d) as usize];
+    if t < n {
+        if windowed {
+            node = order[t as usize];
+            #[unroll]
+            for d in 0..n_dim_ct {
+                cur[d as usize] = embd_rank[(t * n_dim_ct + d) as usize];
+            }
+        } else {
+            #[unroll]
+            for d in 0..n_dim_ct {
+                cur[d as usize] = embd[(node * n_dim_ct + d) as usize];
+            }
         }
     }
+    let base_self = node * n_dim_ct;
 
     let mut total = 0u32;
     if plane_rows {
@@ -508,15 +557,15 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
         // the CSR reads are coalesced, and lane r keeps row r
         if epoch >= 1u32 {
             let lane = UNIT_POS_PLANE;
-            let row0 = node - lane;
+            let t0 = t - lane;
             let mut rs = Array::<F>::new(n_dim_ct as usize);
             let mut acc = Array::<F>::new(n_dim_ct as usize);
             let mut po = Array::<F>::new(n_dim_ct as usize);
             for r in 0..PLANE_DIM {
-                let row = row0 + r;
-                if row >= n {
+                if t0 + r >= n {
                     break;
                 }
+                let row = plane_shuffle(node, r);
                 #[unroll]
                 for d in 0..n_dim_ct {
                     rs[d as usize] = plane_shuffle(cur[d as usize], r);
@@ -562,7 +611,7 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
                 }
             }
         }
-    } else if epoch >= 1u32 && node < n {
+    } else if epoch >= 1u32 && t < n {
         {
             let start = offsets[node as usize];
             let end = offsets[(node + 1u32) as usize];
@@ -596,31 +645,35 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
 
     // nodes past `n` leave here, after the plane walk that needs them. A
     // `terminate!` inside a comptime branch did not stop the thread
-    if node >= n {
+    if t >= n {
         terminate!();
     }
 
     let mut win_start = 0u32;
     let mut span = n;
     if windowed {
-        // centred on the node's rank, clamped into [0, n - range]
+        // centred on the node's rank t, clamped into [0, n - range]
         let half = range / 2u32;
-        win_start = u32::min(u32::max(ranks[node as usize], half) - half, n - range);
+        win_start = u32::min(u32::max(t, half) - half, n - range);
         span = range;
     }
     let mut x = hash32_gpu(hash32_gpu(key ^ node) ^ epoch);
     let mut q = 0u32;
+    let mut pk = Array::<F>::new(n_dim_ct as usize);
     while q < total {
         x += 0x9e37_79b9u32;
-        let mut k = win_start + mul_hi(x, span);
-        if windowed {
-            k = order[k as usize];
-        }
+        // windowed, `k` is a rank and `embd_rank[k]` the embedding of `order[k]`
+        let k = win_start + mul_hi(x, span);
         let base_k = k * n_dim_ct;
         let mut dsq = zero;
         #[unroll]
         for d in 0..n_dim_ct {
-            let diff = cur[d as usize] - embd[(base_k + d) as usize];
+            if windowed {
+                pk[d as usize] = embd_rank[(base_k + d) as usize];
+            } else {
+                pk[d as usize] = embd[(base_k + d) as usize];
+            }
+            let diff = cur[d as usize] - pk[d as usize];
             dsq += diff * diff;
         }
         // rep_num = 0 (gamma = 0) would give 0 * tanh(0 / 0)
@@ -630,7 +683,7 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
             let coeff = clip * F::tanh(c * r / gamma) / r;
             #[unroll]
             for d in 0..n_dim_ct {
-                g[d as usize] += coeff * (cur[d as usize] - embd[(base_k + d) as usize]);
+                g[d as usize] += coeff * (cur[d as usize] - pk[d as usize]);
             }
         }
         q += 1u32;
@@ -851,13 +904,16 @@ fn optimise_layout_v06_gpu_large(
 
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    let (mut order, mut ranks) = if windowed {
-        projection_order(embd, n_dim, &mut rng)
+    let mut order = if windowed {
+        projection_order(embd, n_dim, &mut rng).0
     } else {
-        (vec![0u32], vec![0u32])
+        vec![0u32]
     };
     let mut order_gpu = GpuTensor::from_slice(&order, vec![order.len()], &client)?;
-    let mut ranks_gpu = GpuTensor::from_slice(&ranks, vec![ranks.len()], &client)?;
+    let embd_rank_len = if windowed { total } else { 1 };
+    let embd_rank =
+        GpuTensor::from_slice(&vec![0.0f32; embd_rank_len], vec![embd_rank_len], &client)?;
+    let plane_rows = plane_partitions(wg, &limits).is_some();
 
     let (neg_num, neg_den) = neg_per_firing(cfg.neg_sample_rate);
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
@@ -878,6 +934,21 @@ fn optimise_layout_v06_gpu_large(
         let t = (epoch + 1) as i32;
         let bc1 = 1.0 - V06_BETA1.powi(t);
         let bc2 = 1.0 - V06_BETA2.powi(t);
+        if windowed {
+            unsafe {
+                v06_rank_gather::launch_unchecked::<f32>(
+                    &client,
+                    cubes.clone(),
+                    CubeDim::new_1d(wg),
+                    cur.into_tensor_arg(),
+                    order_gpu.into_tensor_arg(),
+                    embd_rank.into_tensor_arg(),
+                    n as u32,
+                    wg,
+                    n_dim as u32,
+                );
+            }
+        }
         unsafe {
             v06_layout_epoch::launch_unchecked::<f32>(
                 &client,
@@ -891,7 +962,7 @@ fn optimise_layout_v06_gpu_large(
                 other.into_tensor_arg(),
                 rates.into_tensor_arg(),
                 order_gpu.into_tensor_arg(),
-                ranks_gpu.into_tensor_arg(),
+                embd_rank.into_tensor_arg(),
                 n as u32,
                 epoch as u32,
                 key,
@@ -913,16 +984,15 @@ fn optimise_layout_v06_gpu_large(
                 wg,
                 n_dim as u32,
                 windowed,
-                plane_partitions(wg, &limits).is_some(),
+                plane_rows,
             );
         }
         std::mem::swap(&mut cur, &mut nxt);
 
         if windowed {
             embd.copy_from_slice(&cur.clone().read(&client)?);
-            (order, ranks) = projection_order(embd, n_dim, &mut rng);
+            order = projection_order(embd, n_dim, &mut rng).0;
             order_gpu = GpuTensor::from_slice(&order, vec![n], &client)?;
-            ranks_gpu = GpuTensor::from_slice(&ranks, vec![n], &client)?;
         }
         if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == cfg.n_epochs) {
             // launches are async; sync so the print tracks the device
