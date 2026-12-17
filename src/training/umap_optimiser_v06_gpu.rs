@@ -530,7 +530,8 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
             let diff = cur[d as usize] - embd[(base_k + d) as usize];
             dsq += diff * diff;
         }
-        if dsq > zero {
+        // rep_num = 0 (gamma = 0) would give 0 * tanh(0 / 0)
+        if dsq > zero && rep_num > zero {
             let c = rep_num / ((rep_eps + dsq) * (a * F::powf(dsq, b) + one));
             let r = F::sqrt(dsq);
             let coeff = clip * F::tanh(c * r / gamma) / r;
@@ -765,6 +766,7 @@ fn optimise_layout_v06_gpu_large(
     let mut order_gpu = GpuTensor::from_slice(&order, vec![order.len()], &client)?;
     let mut ranks_gpu = GpuTensor::from_slice(&ranks, vec![ranks.len()], &client)?;
 
+    let (neg_num, neg_den) = neg_per_firing(cfg.neg_sample_rate);
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
     let clip = cfg.gamma.min(V06_REP_CLIP_MAX as f32);
 
@@ -800,8 +802,8 @@ fn optimise_layout_v06_gpu_large(
                 n as u32,
                 epoch as u32,
                 key,
-                2 * cfg.neg_sample_rate as u32,
-                3,
+                neg_num,
+                neg_den,
                 range as u32,
                 cfg.a,
                 cfg.b,

@@ -439,7 +439,8 @@ const V06_LARGE_SOURCE: &str = r#"
             float diff = cur[d] - embd[base_k + d];
             dsq += diff * diff;
         }
-        if (dsq > 0.0f) {
+        // rep_num = 0 (gamma = 0) would give 0 * tanh(0 / 0)
+        if (dsq > 0.0f && rep_num > 0.0f) {
             float c = rep_num / ((rep_eps + dsq) * (a * pow(dsq, b) + 1.0f));
             float r = sqrt(dsq);
             float coeff = clip_val * tanh(c * r / gamma) / r;
@@ -551,6 +552,7 @@ fn optimise_layout_v06_mlx_large(
     let mut order_arr = Array::from_u32(&order, &[order.len() as i32]);
     let mut ranks_arr = Array::from_u32(&ranks, &[ranks.len() as i32]);
 
+    let (neg_num, neg_den) = neg_per_firing(cfg.neg_sample_rate);
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
     let mut fp = [0.0f32; N_V06_LARGE_PARAMS];
     fp[0] = cfg.a;
@@ -586,14 +588,7 @@ fn optimise_layout_v06_mlx_large(
         fp[7] = (alphas[epoch] / bc1) as f32;
         fp[8] = (1.0 / bc2) as f32;
         let up = Array::from_u32(
-            &[
-                n as u32,
-                epoch as u32,
-                range as u32,
-                key,
-                2 * cfg.neg_sample_rate as u32,
-                3,
-            ],
+            &[n as u32, epoch as u32, range as u32, key, neg_num, neg_den],
             &[6],
         );
         let fp_arr = Array::from_f32(&fp, &[N_V06_LARGE_PARAMS as i32]);

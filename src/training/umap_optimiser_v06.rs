@@ -40,8 +40,12 @@ pub(crate) const V06_ADAM_EPS: f64 = 1e-4;
 /// Stretch on the negative-sampling period, so the 0.6 optimiser draws
 /// `1 / 1.5` as many negatives per positive as the nominal rate. Both
 /// endpoints of an edge draw them, so the total is still above the classic
-/// single-endpoint scheme.
-pub(crate) const V06_NEG_PERIOD_SCALE: f64 = 1.5;
+/// single-endpoint scheme. Kept as the fraction [`V06_NEG_PERIOD`], so the
+/// stateless samplers can count negatives in integers.
+pub(crate) const V06_NEG_PERIOD_SCALE: f64 = V06_NEG_PERIOD.0 as f64 / V06_NEG_PERIOD.1 as f64;
+
+/// [`V06_NEG_PERIOD_SCALE`] as `(numerator, denominator)`.
+pub(crate) const V06_NEG_PERIOD: (u32, u32) = (3, 2);
 
 /// Additive epsilon on the repulsive squared distance.
 pub(crate) const V06_REP_EPS: f64 = 0.001;
@@ -175,6 +179,20 @@ struct EdgeClock<T> {
     next_neg: T,
 }
 
+/// Mean negatives per edge firing of the stateless samplers,
+/// `neg_sample_rate / V06_NEG_PERIOD_SCALE` as an exact fraction.
+///
+/// ### Params
+///
+/// * `neg_sample_rate` - Nominal negatives per positive
+///
+/// ### Returns
+///
+/// `(numerator, denominator)`.
+pub(crate) fn neg_per_firing(neg_sample_rate: usize) -> (u32, u32) {
+    (neg_sample_rate as u32 * V06_NEG_PERIOD.1, V06_NEG_PERIOD.0)
+}
+
 /// Attractive gradient coefficient `-2ab t^(b-1) / (1 + a t^b)` at squared
 /// distance `t`.
 ///
@@ -211,7 +229,8 @@ fn attraction_coeff(t: f64, a: f64, b: f64) -> f64 {
 ///
 /// The coefficient on `(y_i - y_k)`, `0` at `t = 0`.
 fn repulsion_coeff_f64(t: f64, a: f64, b: f64, gamma: f64, clip: f64, scale: f64) -> f64 {
-    if t <= 0.0 {
+    // gamma = 0 would give 0 * tanh(0 / 0)
+    if t <= 0.0 || gamma <= 0.0 {
         return 0.0;
     }
     let c = scale * 2.0 * gamma * b / ((V06_REP_EPS + t) * (a * t.powf(b) + 1.0));
@@ -929,8 +948,7 @@ fn optimise_layout_v06_large<T>(
     let attr_table = RadialTable::new(ATTR_TABLE_EXP, |t| attraction_coeff(t, a, b));
     let mut rep_table: Option<(f64, RadialTable)> = None;
 
-    // neg_sample_rate / V06_NEG_PERIOD_SCALE as an exact fraction
-    let neg_per_firing = (2 * cfg.neg_sample_rate as u32, 3);
+    let neg_per_firing = neg_per_firing(cfg.neg_sample_rate);
     let rates = csr.firing_rates();
     let max_deg = csr.max_degree();
     let key = negative_hash_key(seed);
