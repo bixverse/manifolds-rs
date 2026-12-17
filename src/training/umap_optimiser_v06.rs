@@ -116,6 +116,10 @@ const V06_TASK_ENTRIES: usize = 4_096;
 /// work at the sizes of the coarse levels. Not tuned above that.
 const V06_PAR_SORT_MIN: usize = 262_144;
 
+/// Bins of the approximate projection order from [`V06_PAR_SORT_MIN`]
+/// nodes.
+const V06_ORDER_BINS: usize = 2048;
+
 /// Buckets per pass of [`radix_order`] (11-bit digits, three passes over a
 /// 32-bit key).
 const RADIX_BUCKETS: usize = 1 << 11;
@@ -273,6 +277,8 @@ pub(crate) fn alpha_schedule(n_epochs: usize, lr: f64, good_init: bool) -> Vec<f
 ///
 /// Hard negatives for a node are drawn from a window around its rank, so
 /// they are nodes that are close in the embedding along that direction.
+/// From [`V06_PAR_SORT_MIN`] nodes the order is binned ([`binned_ranks`]),
+/// below it exact up to [`radix_order`]'s key precision.
 ///
 /// ### Params
 ///
@@ -314,25 +320,84 @@ where
         embd.chunks_exact(n_dim).map(project).collect()
     };
 
-    let order = if parallel {
-        // f64 bits mapped so unsigned order is `total_cmp` order, the index
-        // in the low bits: one flat sort, ties by index
-        let mut keys: Vec<u128> = proj
-            .par_iter()
-            .enumerate()
-            .map(|(i, &x)| ((total_order_bits(x) as u128) << 32) | i as u128)
-            .collect();
-        keys.par_sort_unstable();
-        keys.iter().map(|&k| k as u32).collect()
-    } else {
-        radix_order(&proj)
-    };
+    if parallel {
+        let ranks = binned_ranks(&proj);
+        let mut order = vec![0u32; n];
+        for (i, &r) in ranks.iter().enumerate() {
+            order[r as usize] = i as u32;
+        }
+        return (order, ranks);
+    }
+    let order = radix_order(&proj);
 
     let mut ranks = vec![0u32; order.len()];
     for (k, &i) in order.iter().enumerate() {
         ranks[i as usize] = k as u32;
     }
     (order, ranks)
+}
+
+/// Ranks of `values` under a counting sort into [`V06_ORDER_BINS`]
+/// equal-width bins, ties by index.
+///
+/// Approximate: values that share a bin keep index order. A bin is far
+/// narrower than a hard-negative window, so the windows barely move. The
+/// result does not depend on the thread count.
+///
+/// ### Params
+///
+/// * `values` - Values to rank
+///
+/// ### Returns
+///
+/// `ranks[i]`, the position of `i` in the binned order.
+fn binned_ranks(values: &[f64]) -> Vec<u32> {
+    let n = values.len();
+    let (lo, hi) = values
+        .par_iter()
+        .fold(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo, hi), &x| (lo.min(x), hi.max(x)),
+        )
+        .reduce(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        );
+    let scale = if hi > lo {
+        V06_ORDER_BINS as f64 / (hi - lo)
+    } else {
+        0.0
+    };
+    let bin = |x: f64| (((x - lo) * scale) as usize).min(V06_ORDER_BINS - 1);
+    let chunk = n.div_ceil(rayon::current_num_threads()).max(1);
+    // per-chunk histograms, then turned into each chunk's first slot per bin
+    let mut starts: Vec<Vec<u32>> = values
+        .par_chunks(chunk)
+        .map(|c| {
+            let mut h = vec![0u32; V06_ORDER_BINS];
+            c.iter().for_each(|&x| h[bin(x)] += 1);
+            h
+        })
+        .collect();
+    let mut total = 0;
+    for b in 0..V06_ORDER_BINS {
+        for h in &mut starts {
+            (h[b], total) = (total, total + h[b]);
+        }
+    }
+    let mut ranks = vec![0u32; n];
+    ranks
+        .par_chunks_mut(chunk)
+        .zip(values.par_chunks(chunk))
+        .zip(starts.par_iter_mut())
+        .for_each(|((r, c), h)| {
+            for (r, &x) in r.iter_mut().zip(c) {
+                let b = bin(x);
+                *r = h[b];
+                h[b] += 1;
+            }
+        });
+    ranks
 }
 
 /// Bits of an `f64` whose unsigned order is the `total_cmp` order.
