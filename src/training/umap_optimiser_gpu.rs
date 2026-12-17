@@ -247,6 +247,10 @@ where
     /// `umap_neg_window` launch.
     pub neg_window: u32,
 
+    /// Whether the device has one fixed plane size dividing `wg_size`, so
+    /// plain UMAP can walk the CSR one row per plane in `umap_grad_accum`.
+    pub plane_rows: bool,
+
     /// Number of nodes.
     pub n: usize,
     /// Embedding dimensionality.
@@ -364,6 +368,7 @@ where
 
             has_update: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
             neg_total: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
+            plane_rows: plane_partitions(wg_size, &limits).is_some(),
             neg_window: {
                 let n_windows = n.div_ceil(NEG_WINDOW_NODES as usize);
                 n.div_ceil(n_windows) as u32
@@ -572,6 +577,30 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
     h ^ (h >> 16u32)
 }
 
+/// Negatives an edge draws at this firing: `neg_rate`, one fewer at its
+/// first. Device twin of the CPU's `negatives_for_firing` with a whole
+/// `neg_rate`.
+///
+/// ### Params
+///
+/// * `epoch` - Current epoch
+/// * `rate` - Fixed-point firing rate of the edge
+/// * `lo` - `epoch * rate`, wrapping
+/// * `neg_rate` - Negatives per firing
+///
+/// ### Returns
+///
+/// The negative count.
+#[cube]
+fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
+    let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
+    let mut c = neg_rate;
+    if k == 1u32 && neg_rate > 0u32 {
+        c -= 1u32;
+    }
+    c
+}
+
 /////////////
 // Kernels //
 /////////////
@@ -626,6 +655,9 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
 /// * `dens_enabled` - Whether to add the densMAP term; comptime, so plain UMAP
 ///   compiles to a kernel with none of the density code and never touches the
 ///   four dummy density bindings
+/// * `plane_rows` - Walk the CSR one row per plane, lanes striding the row's
+///   entries, so the CSR reads coalesce; comptime. Needs a fixed plane size
+///   dividing `wg_size` and no density term
 ///
 /// ### Grid mapping
 ///
@@ -662,104 +694,181 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
     #[comptime] wg_size: u32,
     #[comptime] n_dim_ct: u32,
     #[comptime] dens_enabled: bool,
+    #[comptime] plane_rows: bool,
 ) {
     let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
-    if node >= n {
-        terminate!();
-    }
-
     let base_self = node * n_dim;
+    let zero = F::new(0.0_f32);
+    let two = F::new(2.0_f32);
 
     let mut grad = Array::<F>::new(n_dim_ct as usize);
     #[unroll]
     for d in 0..n_dim_ct {
-        grad[d as usize] = F::new(0.0_f32);
+        grad[d as usize] = zero;
     }
-
-    let start = node_edge_offsets[node as usize];
-    let end = node_edge_offsets[(node + 1u32) as usize];
-
-    let two = F::new(2.0_f32);
 
     let mut active = 0u32;
     let mut total = 0u32;
-    if epoch >= 1u32 {
-        let mut pos = start;
-        while pos < end {
-            let rate = rates[pos as usize];
-            let lo = epoch * rate;
-            if (lo & 0x7fff_ffffu32) < rate {
-                active = 1u32;
-                let other = csr_other_node[pos as usize];
-                let base_other = other * n_dim;
-
-                let mut dist_sq = F::new(0.0_f32);
+    if plane_rows {
+        // one row at a time per plane: the lanes stride the row's entries so
+        // the CSR reads are coalesced, and lane r keeps row r. Every lane
+        // takes part, so nodes past `n` stop only after the walk.
+        let mut own = Array::<F>::new(n_dim_ct as usize);
+        #[unroll]
+        for d in 0..n_dim_ct {
+            own[d as usize] = zero;
+        }
+        if node < n {
+            #[unroll]
+            for d in 0..n_dim_ct {
+                own[d as usize] = embd[(base_self + d) as usize];
+            }
+        }
+        if epoch >= 1u32 {
+            let lane = UNIT_POS_PLANE;
+            let row0 = node - lane;
+            let mut rs = Array::<F>::new(n_dim_ct as usize);
+            let mut acc = Array::<F>::new(n_dim_ct as usize);
+            let mut po = Array::<F>::new(n_dim_ct as usize);
+            for r in 0..PLANE_DIM {
+                let row = row0 + r;
+                if row >= n {
+                    break;
+                }
                 #[unroll]
                 for d in 0..n_dim_ct {
-                    let diff = embd[(base_self + d) as usize] - embd[(base_other + d) as usize];
-                    dist_sq += diff * diff;
+                    rs[d as usize] = plane_shuffle(own[d as usize], r);
+                    acc[d as usize] = zero;
                 }
+                let mut cnt = 0u32;
+                let mut act = 0u32;
+                let row_end = node_edge_offsets[(row + 1u32) as usize];
+                let mut pos = node_edge_offsets[row as usize] + lane;
+                while pos < row_end {
+                    let rate = rates[pos as usize];
+                    let lo = epoch * rate;
+                    if (lo & 0x7fff_ffffu32) < rate {
+                        act = 1u32;
+                        let other = csr_other_node[pos as usize];
+                        let base_other = other * n_dim;
+                        let mut dist_sq = zero;
+                        #[unroll]
+                        for d in 0..n_dim_ct {
+                            po[d as usize] = embd[(base_other + d) as usize];
+                            let diff = rs[d as usize] - po[d as usize];
+                            dist_sq += diff * diff;
+                        }
+                        if dist_sq >= dist_sq_threshold {
+                            let dist_sq_b = F::powf(dist_sq, b);
+                            let denom = F::new(1.0_f32) + a * dist_sq_b;
+                            let grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
+                            #[unroll]
+                            for d in 0..n_dim_ct {
+                                acc[d as usize] +=
+                                    two * grad_coeff * (po[d as usize] - rs[d as usize]);
+                            }
+                        }
+                        if other > row {
+                            cnt += negatives_at_firing(epoch, rate, lo, neg_rate);
+                        }
+                    }
+                    pos += PLANE_DIM;
+                }
+                let row_total = plane_sum(cnt);
+                let row_active = plane_max(act);
+                #[unroll]
+                for d in 0..n_dim_ct {
+                    let g = plane_sum(acc[d as usize]);
+                    if lane == r {
+                        grad[d as usize] = g;
+                    }
+                }
+                if lane == r {
+                    total = row_total;
+                    active = row_active;
+                }
+            }
+        }
+    } else if node < n {
+        let start = node_edge_offsets[node as usize];
+        let end = node_edge_offsets[(node + 1u32) as usize];
+        if epoch >= 1u32 {
+            let mut pos = start;
+            while pos < end {
+                let rate = rates[pos as usize];
+                let lo = epoch * rate;
+                if (lo & 0x7fff_ffffu32) < rate {
+                    active = 1u32;
+                    let other = csr_other_node[pos as usize];
+                    let base_other = other * n_dim;
 
-                if dist_sq >= dist_sq_threshold {
-                    let dist_sq_b = F::powf(dist_sq, b);
-                    let denom = F::new(1.0_f32) + a * dist_sq_b;
-                    let grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
-
+                    let mut dist_sq = F::new(0.0_f32);
                     #[unroll]
                     for d in 0..n_dim_ct {
-                        let delta =
-                            embd[(base_other + d) as usize] - embd[(base_self + d) as usize];
-                        grad[d as usize] += two * grad_coeff * delta;
+                        let diff = embd[(base_self + d) as usize] - embd[(base_other + d) as usize];
+                        dist_sq += diff * diff;
                     }
 
-                    // densMAP. The outer factor 2 mirrors the attractive term:
-                    // this CSR walk visits each undirected edge once per endpoint,
-                    // where the reference visits it from both COO directions.
-                    // Signed along (y_self - y_other), opposite to the attractive
-                    // delta, since this is ascent on the correlation.
-                    if dens_enabled {
-                        let edge_idx = csr_edge_idx[pos as usize];
-                        let phi = F::new(1.0_f32) / denom;
-                        let dphi_term = a * b * dist_sq_b / dist_sq * phi;
-                        let common = F::new(1.0_f32) - b * (F::new(1.0_f32) - phi);
-
-                        let dr_self = (phi / dens_phi_sum[node as usize])
-                            * (common / F::exp(dens_re[node as usize]) + dphi_term);
-                        let dr_other = (phi / dens_phi_sum[other as usize])
-                            * (common / F::exp(dens_re[other as usize]) + dphi_term);
-
-                        let cor = dens_coeff
-                            * (dens_weight[node as usize] * dr_self
-                                + dens_weight[other as usize] * dr_other)
-                            / mu[edge_idx as usize];
-                        let two_cor = two * cor;
+                    if dist_sq >= dist_sq_threshold {
+                        let dist_sq_b = F::powf(dist_sq, b);
+                        let denom = F::new(1.0_f32) + a * dist_sq_b;
+                        let grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
 
                         #[unroll]
                         for d in 0..n_dim_ct {
                             let delta =
-                                embd[(base_self + d) as usize] - embd[(base_other + d) as usize];
-                            let mut g = two_cor * delta;
-                            if g > clip_val {
-                                g = clip_val;
+                                embd[(base_other + d) as usize] - embd[(base_self + d) as usize];
+                            grad[d as usize] += two * grad_coeff * delta;
+                        }
+
+                        // densMAP. The outer factor 2 mirrors the attractive term:
+                        // this CSR walk visits each undirected edge once per endpoint,
+                        // where the reference visits it from both COO directions.
+                        // Signed along (y_self - y_other), opposite to the attractive
+                        // delta, since this is ascent on the correlation.
+                        if dens_enabled {
+                            let edge_idx = csr_edge_idx[pos as usize];
+                            let phi = F::new(1.0_f32) / denom;
+                            let dphi_term = a * b * dist_sq_b / dist_sq * phi;
+                            let common = F::new(1.0_f32) - b * (F::new(1.0_f32) - phi);
+
+                            let dr_self = (phi / dens_phi_sum[node as usize])
+                                * (common / F::exp(dens_re[node as usize]) + dphi_term);
+                            let dr_other = (phi / dens_phi_sum[other as usize])
+                                * (common / F::exp(dens_re[other as usize]) + dphi_term);
+
+                            let cor = dens_coeff
+                                * (dens_weight[node as usize] * dr_self
+                                    + dens_weight[other as usize] * dr_other)
+                                / mu[edge_idx as usize];
+                            let two_cor = two * cor;
+
+                            #[unroll]
+                            for d in 0..n_dim_ct {
+                                let delta = embd[(base_self + d) as usize]
+                                    - embd[(base_other + d) as usize];
+                                let mut g = two_cor * delta;
+                                if g > clip_val {
+                                    g = clip_val;
+                                }
+                                if g < -clip_val {
+                                    g = -clip_val;
+                                }
+                                grad[d as usize] += two * g;
                             }
-                            if g < -clip_val {
-                                g = -clip_val;
-                            }
-                            grad[d as usize] += two * g;
                         }
                     }
-                }
-                // negatives once per undirected edge, from its lower endpoint
-                if other > node {
-                    let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
-                    total += neg_rate;
-                    if k == 1u32 && neg_rate > 0u32 {
-                        total -= 1u32;
+                    // negatives once per undirected edge, from its lower endpoint
+                    if other > node {
+                        total += negatives_at_firing(epoch, rate, lo, neg_rate);
                     }
                 }
+                pos += 1u32;
             }
-            pos += 1u32;
         }
+    }
+    if node >= n {
+        terminate!();
     }
 
     repulse_window::<F>(
@@ -1160,6 +1269,7 @@ pub fn launch_grad_accum<T>(
             wg,
             state.n_dim as u32,
             dens_enabled,
+            state.plane_rows && !dens_enabled,
         );
     }
 
@@ -1885,6 +1995,54 @@ mod tests {
         assert_close(&got, &want, 1e-4, "with-negatives");
     }
 
+    // 100 nodes over several planes, uneven degrees and weights, so the
+    // plane walk hits rows longer than a plane, empty firings and the
+    // partial last plane.
+    #[test]
+    fn test_grad_multi_plane_matches_cpu() {
+        let Some(device) = try_device() else { return };
+        let (_, _, params) = triangle_setup();
+        let n = 100;
+        let embd: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let t = i as f32 * 0.37;
+                vec![t.cos() * (1.0 + i as f32 * 0.05), t.sin() * 2.0]
+            })
+            .collect();
+        let mut graph: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let deg = 1 + (i * 7) % 40;
+            for s in 1..=deg {
+                let j = (i + s * 3) % n;
+                if j == i || graph[i].iter().any(|&(k, _)| k == j) {
+                    continue;
+                }
+                let w = 0.1 + ((i * 31 + j * 17) % 10) as f32 / 10.0;
+                graph[i].push((j, w));
+                graph[j].push((i, w));
+            }
+        }
+        for row in &mut graph {
+            row.sort_by_key(|&(j, _)| j);
+        }
+
+        for epoch in [1, 3, 7] {
+            let (got, csr) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
+            let embd_flat: Vec<f32> = embd.iter().flatten().copied().collect();
+            let want = cpu_grad_accum(
+                &embd_flat,
+                &csr,
+                2,
+                epoch,
+                42,
+                params.neg_sample_rate,
+                &params,
+                None,
+            );
+            assert_close(&got, &want, 1e-3, "multi-plane");
+        }
+    }
+
     // One-node target windows, so every negative goes through its own
     // `umap_neg_window` launch.
     #[test]
@@ -2002,6 +2160,7 @@ mod tests {
             rates: placeholder_u32.clone(),
             neg_total: placeholder_u32,
             neg_window: NEG_WINDOW_NODES,
+            plane_rows: plane_partitions(wg_size, &limits).is_some(),
 
             grad_norm_partial: placeholder_f.clone(),
 
