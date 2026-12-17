@@ -597,7 +597,8 @@ fn dens_update(
 ///
 /// * `embd` - Initial embedding `[n][n_dim]`, overwritten with the result
 /// * `graph` - Adjacency list of the symmetrised UMAP graph. Self-loops are
-///   dropped; only `i < j` entries build the CSR
+///   dropped. Each entry is its own edge, so a weight that differs between
+///   `(i, j)` and `(j, i)` applies as given in each direction
 /// * `params` - Adam and UMAP hyperparameters
 /// * `dens` - densMAP state, or `None` for plain UMAP
 /// * `seed` - Seed for negative sampling, truncated to `u32`
@@ -628,18 +629,25 @@ where
 
     let params = params.cast::<f32>();
     let dens = dens.map(|d| d.cast::<f32>());
-    let graph_f32: Vec<Vec<(usize, f32)>> = graph
-        .iter()
-        .map(|edges| {
-            edges
-                .iter()
-                .map(|&(j, w)| (j, w.to_f32().unwrap()))
-                .collect()
-        })
-        .collect();
     // densMAP state is indexed in the input labels, so it keeps them
     let order = (dens.is_none() && n_dim >= 2 && n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
-    let csr = UmapCsrGraph::from_graph_ordered(&graph_f32, order.as_deref())?;
+    let rank = order.as_ref().map(|order| {
+        let mut rank = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        rank
+    });
+    // one entry per directed edge, built in parallel; the sampling reads
+    // nothing per undirected edge, as in `optimise_embedding_adam_parallel`
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        let old = order.as_ref().map_or(i, |o| o[i]);
+        let rank = rank.as_deref();
+        graph[old]
+            .iter()
+            .map(move |&(j, w)| (rank.map_or(j, |r| r[j]), w.to_f32().unwrap()))
+    })?;
+    drop(rank);
     let embd_flat: Vec<f32> = (0..n)
         .flat_map(|new| {
             let old = order.as_ref().map_or(new, |o| o[new]);
@@ -653,7 +661,7 @@ where
 
     let total = [(n * n_dim) as i32];
     let edges = [csr.n_edges as i32];
-    let csr_len = [2 * csr.n_edges as i32];
+    let csr_len = [csr.csr_other_node.len() as i32];
     let zeros = vec![0.0f32; n * n_dim];
     let g = GraphArrays {
         node_edge_offsets: Array::from_u32(&csr.node_edge_offsets, &[n as i32 + 1]),
