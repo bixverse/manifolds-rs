@@ -379,6 +379,29 @@ fn v06_adam_update<F: Float + CubeElement + LaunchArg>(
     }
 }
 
+/// Negatives an edge draws at its `k`th firing,
+/// `floor(k num / den) - floor((k - 1) num / den)`, one fewer at the first.
+///
+/// ### Params
+///
+/// * `epoch` - Current epoch
+/// * `rate` - Fixed-point firing rate of the edge
+/// * `lo` - `epoch * rate`, wrapping
+/// * `neg_num`, `neg_den` - Negatives per firing as a fraction
+///
+/// ### Returns
+///
+/// The negative count.
+#[cube]
+fn v06_negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_num: u32, neg_den: u32) -> u32 {
+    let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
+    let mut count = k * neg_num / neg_den - (k - 1u32) * neg_num / neg_den;
+    if k == 1u32 && count > 0u32 {
+        count -= 1u32;
+    }
+    count
+}
+
 /// One epoch of the 0.6 Adam on a large layout: gradient and Adam step fused,
 /// one thread per node. Same samples as the CPU's
 /// [`crate::training::umap_csr::SampleSource::resolve`]: an edge fires when
@@ -418,6 +441,9 @@ fn v06_adam_update<F: Float + CubeElement + LaunchArg>(
 /// * `n_dim_ct` - Embedding dimension; comptime, loops over it unroll
 /// * `windowed` - Whether negatives come from a window of the projection
 ///   order; comptime
+/// * `plane_rows` - Walk the CSR one row per plane, lanes striding the row's
+///   entries, so the CSR reads coalesce; comptime. Needs a fixed plane size
+///   dividing `wg_size`
 ///
 /// ### Grid mapping
 ///
@@ -455,11 +481,9 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
     #[comptime] wg_size: u32,
     #[comptime] n_dim_ct: u32,
     #[comptime] windowed: bool,
+    #[comptime] plane_rows: bool,
 ) {
     let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
-    if node >= n {
-        terminate!();
-    }
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
     let base_self = node * n_dim_ct;
@@ -468,42 +492,112 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
     let mut g = Array::<F>::new(n_dim_ct as usize);
     #[unroll]
     for d in 0..n_dim_ct {
-        cur[d as usize] = embd[(base_self + d) as usize];
+        cur[d as usize] = zero;
         g[d as usize] = zero;
+    }
+    if node < n {
+        #[unroll]
+        for d in 0..n_dim_ct {
+            cur[d as usize] = embd[(base_self + d) as usize];
+        }
     }
 
     let mut total = 0u32;
-    if epoch >= 1u32 {
-        let start = offsets[node as usize];
-        let end = offsets[(node + 1u32) as usize];
-        let mut p = start;
-        while p < end {
-            let rate = rates[p as usize];
-            let lo = epoch * rate;
-            if (lo & 0x7fff_ffffu32) < rate {
-                let base_j = other[p as usize] * n_dim_ct;
-                let mut dsq = zero;
+    if plane_rows {
+        // one row at a time per plane: the lanes stride the row's entries so
+        // the CSR reads are coalesced, and lane r keeps row r. Every lane
+        // takes part, so nodes past `n` stop only after the walk.
+        if epoch >= 1u32 {
+            let lane = UNIT_POS_PLANE;
+            let row0 = node - lane;
+            let mut rs = Array::<F>::new(n_dim_ct as usize);
+            let mut acc = Array::<F>::new(n_dim_ct as usize);
+            let mut po = Array::<F>::new(n_dim_ct as usize);
+            for r in 0..PLANE_DIM {
+                let row = row0 + r;
+                if row >= n {
+                    break;
+                }
                 #[unroll]
                 for d in 0..n_dim_ct {
-                    let diff = cur[d as usize] - embd[(base_j + d) as usize];
-                    dsq += diff * diff;
+                    rs[d as usize] = plane_shuffle(cur[d as usize], r);
+                    acc[d as usize] = zero;
                 }
-                if dsq > zero {
-                    let dsq_b = F::powf(dsq, b);
-                    let coeff = -two_a_b * dsq_b / (dsq * (a * dsq_b + one));
-                    #[unroll]
-                    for d in 0..n_dim_ct {
-                        g[d as usize] += coeff * (cur[d as usize] - embd[(base_j + d) as usize]);
+                let mut cnt = 0u32;
+                let row_end = offsets[(row + 1u32) as usize];
+                let mut p = offsets[row as usize] + lane;
+                while p < row_end {
+                    let rate = rates[p as usize];
+                    let lo = epoch * rate;
+                    if (lo & 0x7fff_ffffu32) < rate {
+                        let base_j = other[p as usize] * n_dim_ct;
+                        let mut dsq = zero;
+                        #[unroll]
+                        for d in 0..n_dim_ct {
+                            po[d as usize] = embd[(base_j + d) as usize];
+                            let diff = rs[d as usize] - po[d as usize];
+                            dsq += diff * diff;
+                        }
+                        if dsq > zero {
+                            let dsq_b = F::powf(dsq, b);
+                            let coeff = -two_a_b * dsq_b / (dsq * (a * dsq_b + one));
+                            #[unroll]
+                            for d in 0..n_dim_ct {
+                                acc[d as usize] += coeff * (rs[d as usize] - po[d as usize]);
+                            }
+                        }
+                        cnt += v06_negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
+                    }
+                    p += PLANE_DIM;
+                }
+                let row_total = plane_sum(cnt);
+                #[unroll]
+                for d in 0..n_dim_ct {
+                    let gd = plane_sum(acc[d as usize]);
+                    if lane == r {
+                        g[d as usize] = gd;
                     }
                 }
-                let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
-                let mut count = k * neg_num / neg_den - (k - 1u32) * neg_num / neg_den;
-                if k == 1u32 && count > 0u32 {
-                    count -= 1u32;
+                if lane == r {
+                    total = row_total;
                 }
-                total += count;
             }
-            p += 1u32;
+        }
+        if node >= n {
+            terminate!();
+        }
+    } else {
+        if node >= n {
+            terminate!();
+        }
+        if epoch >= 1u32 {
+            let start = offsets[node as usize];
+            let end = offsets[(node + 1u32) as usize];
+            let mut p = start;
+            while p < end {
+                let rate = rates[p as usize];
+                let lo = epoch * rate;
+                if (lo & 0x7fff_ffffu32) < rate {
+                    let base_j = other[p as usize] * n_dim_ct;
+                    let mut dsq = zero;
+                    #[unroll]
+                    for d in 0..n_dim_ct {
+                        let diff = cur[d as usize] - embd[(base_j + d) as usize];
+                        dsq += diff * diff;
+                    }
+                    if dsq > zero {
+                        let dsq_b = F::powf(dsq, b);
+                        let coeff = -two_a_b * dsq_b / (dsq * (a * dsq_b + one));
+                        #[unroll]
+                        for d in 0..n_dim_ct {
+                            g[d as usize] +=
+                                coeff * (cur[d as usize] - embd[(base_j + d) as usize]);
+                        }
+                    }
+                    total += v06_negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
+                }
+                p += 1u32;
+            }
         }
     }
 
@@ -820,6 +914,7 @@ fn optimise_layout_v06_gpu_large(
                 wg,
                 n_dim as u32,
                 windowed,
+                plane_partitions(wg, &limits).is_some(),
             );
         }
         std::mem::swap(&mut cur, &mut nxt);
