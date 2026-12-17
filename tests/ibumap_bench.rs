@@ -278,6 +278,40 @@ fn ibumap_pipeline() {
             0,
         )
         .unwrap(),
+        "adam_v06_gpu" => {
+            manifolds_rs::training::umap_optimiser_v06_gpu::optimise_embedding_adam_v06_gpu(
+                &mut embd,
+                &graph_adj,
+                &optim,
+                false,
+                device.clone().into(),
+                seed as u64,
+                0,
+            )
+            .unwrap()
+        }
+        #[cfg(mlx_available)]
+        "adam_mlx" => manifolds_rs::mlx::umap_optimiser_mlx::optimise_embedding_adam_mlx(
+            &mut embd,
+            &graph_adj,
+            &optim,
+            None,
+            seed as u64,
+            0,
+        )
+        .unwrap(),
+        #[cfg(mlx_available)]
+        "adam_v06_mlx" => {
+            manifolds_rs::mlx::umap_optimiser_v06_mlx::optimise_embedding_adam_v06_mlx(
+                &mut embd,
+                &graph_adj,
+                &optim,
+                false,
+                seed as u64,
+                0,
+            )
+            .unwrap()
+        }
         "ibumap" | "ibumap_moments" => {
             let field = if opt == "ibumap" {
                 IbumapField::Displacement
