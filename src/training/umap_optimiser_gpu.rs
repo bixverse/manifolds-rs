@@ -1,8 +1,8 @@
 //! GPU-accelerated UMAP Adam optimiser. Mirrors
 //! `optimise_embedding_adam_parallel` but device-resident throughout: state is
-//! uploaded once, two kernels run per epoch (gradient accumulation on
-//! stateless edge sampling, then the Adam step) and the embedding is
-//! read back once at the end.
+//! uploaded once, the gradient accumulation on stateless edge sampling runs
+//! per epoch (one launch per negative-target window), then the Adam step, and
+//! the embedding is read back once at the end.
 
 #![allow(missing_docs)] // cubecl weirdness
 
@@ -26,6 +26,13 @@ use crate::utils::math::hilbert_order;
 /// little, and small runs keep the input labels, so their results do not
 /// change at a given seed. Not tuned.
 pub(crate) const HILBERT_MIN_N: usize = 100_000;
+
+/// Nodes per negative-sample target window. Negatives are uniform over all
+/// nodes, so once the embedding outgrows the GPU's last-level cache every
+/// repulsive gather goes to DRAM. Drawing them in windows of this many target
+/// nodes, one launch per window, keeps each launch's gathers inside a
+/// cache-sized slice of the embedding. Runs at or below it use one window.
+pub(crate) const NEG_WINDOW_NODES: u32 = 1 << 21;
 
 ///////////
 // Enums //
@@ -228,6 +235,13 @@ where
     /// nodes with no active edges.
     pub has_update: GpuTensor<u32>,
 
+    /// Negatives each node draws this epoch `[n]`, written by
+    /// `umap_grad_accum` and read by the later `umap_neg_window` launches.
+    pub neg_total: GpuTensor<u32>,
+    /// Nodes per negative-sample target window, from [`NEG_WINDOW_NODES`].
+    /// One launch per window; a single window when `n` fits.
+    pub neg_window: u32,
+
     /// Number of nodes.
     pub n: usize,
     /// Embedding dimensionality.
@@ -338,6 +352,8 @@ where
             rates: GpuTensor::from_slice(&csr.firing_rates(), vec![2 * n_edges], client)?,
 
             has_update: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
+            neg_total: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
+            neg_window: NEG_WINDOW_NODES,
 
             grad_norm_partial: GpuTensor::from_slice(&vec![T::zero(); n], vec![n], client)?,
 
@@ -551,9 +567,11 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
 /// `optimise_embedding_adam_parallel`. An edge fires when the fractional part
 /// of `epoch * rate` drops below `rate`; its `k`th firing draws
 /// `neg_sample_rate` negatives (one fewer at the first), counted from the
-/// lower endpoint only, so each undirected edge draws once. Writes
-/// `node_grad[node]` in full and sets `has_update[node]` to `1` iff at least
-/// one edge fired. No atomics, no shared memory, no schedule state.
+/// lower endpoint only, so each undirected edge draws once. Only negatives in
+/// the first target window are gathered here (see `NEG_WINDOW_NODES`). Writes
+/// `node_grad[node]` in full, the negative count to `neg_total[node]`, and
+/// sets `has_update[node]` to `1` iff at least one edge fired. No atomics, no
+/// shared memory, no schedule state.
 ///
 /// ### Params
 ///
@@ -569,6 +587,9 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
 /// * `epoch` - Current epoch
 /// * `key` - Negative-sample hash key, from `negative_hash_key`
 /// * `neg_rate` - Negatives per firing
+/// * `neg_hi` - End of the first negative-target window `[0, neg_hi)`; later
+///   windows are drawn by `umap_neg_window`
+/// * `neg_total` - Negatives per node output `[n]`, for `umap_neg_window`
 /// * `a`, `b` - UMAP curve parameters
 /// * `two_a_b` - Precomputed `2 * a * b`
 /// * `two_gamma_b` - Precomputed `2 * gamma * b`
@@ -607,6 +628,8 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
     epoch: u32,
     key: u32,
     neg_rate: u32,
+    neg_hi: u32,
+    neg_total: &mut Tensor<u32>,
     a: F,
     b: F,
     two_a_b: F,
@@ -722,12 +745,87 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
         }
     }
 
+    repulse_window::<F>(
+        embd,
+        &mut grad,
+        node,
+        base_self,
+        total,
+        n,
+        n_dim,
+        epoch,
+        key,
+        0u32,
+        neg_hi,
+        a,
+        b,
+        two_gamma_b,
+        clip_val,
+        rep_eps,
+        n_dim_ct,
+    );
+
+    #[unroll]
+    for d in 0..n_dim_ct {
+        node_grad[(base_self + d) as usize] = grad[d as usize];
+    }
+    has_update[node as usize] = active;
+    neg_total[node as usize] = total;
+}
+
+/// Repulsion from the node's negatives that land in the window `[lo, hi)`.
+///
+/// Replays the node's whole Weyl sequence for the epoch, the same draws as the
+/// CPU's `optimise_embedding_adam_parallel`, but gathers only the targets in
+/// the window. Splitting the target range into windows over several launches
+/// keeps each launch's random gathers inside a slice of the embedding small
+/// enough to stay cache-resident; the draws themselves cost a hash and a
+/// multiply each.
+///
+/// ### Params
+///
+/// * `embd` - Current embedding `[n, n_dim]`
+/// * `grad` - The node's gradient, accumulated in place
+/// * `node` - Node index
+/// * `base_self` - `node * n_dim`
+/// * `total` - Negatives the node draws this epoch
+/// * `n` - Number of nodes
+/// * `n_dim` - Embedding dimensionality
+/// * `epoch` - Current epoch
+/// * `key` - Negative-sample hash key
+/// * `lo`, `hi` - Target window
+/// * `a`, `b` - UMAP curve parameters
+/// * `two_gamma_b` - Precomputed `2 * gamma * b`
+/// * `clip_val` - Upper clamp on the repulsive gradient coefficient
+/// * `rep_eps` - Additive epsilon on repulsive `dist_sq`
+/// * `n_dim_ct` - Embedding dimensionality; comptime
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn repulse_window<F: Float + CubeElement>(
+    embd: &Tensor<F>,
+    grad: &mut Array<F>,
+    node: u32,
+    base_self: u32,
+    total: u32,
+    n: u32,
+    n_dim: u32,
+    epoch: u32,
+    key: u32,
+    lo: u32,
+    hi: u32,
+    a: F,
+    b: F,
+    two_gamma_b: F,
+    clip_val: F,
+    rep_eps: F,
+    #[comptime] n_dim_ct: u32,
+) {
     let mut x = hash32_gpu(hash32_gpu(key ^ node) ^ epoch);
     let mut q = 0u32;
     while q < total {
         x += 0x9e37_79b9u32;
         let k = mul_hi(x, n);
-        if k != node {
+        if k != node && k >= lo && k < hi {
             let base_k = k * n_dim;
             let mut dist_sq_k = F::new(0.0_f32);
             #[unroll]
@@ -750,12 +848,89 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
         }
         q += 1u32;
     }
+}
 
+/// Repulsion for one later target window, added onto `node_grad`. One thread
+/// per node; runs after `umap_grad_accum`, which handled the first window and
+/// wrote each node's negative count to `neg_total`.
+///
+/// ### Params
+///
+/// * `embd` - Current embedding `[n, n_dim]`
+/// * `neg_total` - Negatives per node this epoch `[n]`
+/// * `node_grad` - Per-node gradient `[n, n_dim]`, accumulated in place
+/// * `n` - Number of nodes
+/// * `n_dim` - Embedding dimensionality
+/// * `epoch` - Current epoch
+/// * `key` - Negative-sample hash key
+/// * `lo`, `hi` - Target window
+/// * `a`, `b` - UMAP curve parameters
+/// * `two_gamma_b` - Precomputed `2 * gamma * b`
+/// * `clip_val` - Upper clamp on the repulsive gradient coefficient
+/// * `rep_eps` - Additive epsilon on repulsive `dist_sq`
+/// * `wg_size` - Workgroup size; comptime
+/// * `n_dim_ct` - Embedding dimensionality; comptime, matches `n_dim`
+///
+/// ### Grid mapping
+///
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> node
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub fn umap_neg_window<F: Float + CubeElement + LaunchArg>(
+    embd: &Tensor<F>,
+    neg_total: &Tensor<u32>,
+    node_grad: &mut Tensor<F>,
+    n: u32,
+    n_dim: u32,
+    epoch: u32,
+    key: u32,
+    lo: u32,
+    hi: u32,
+    a: F,
+    b: F,
+    two_gamma_b: F,
+    clip_val: F,
+    rep_eps: F,
+    #[comptime] wg_size: u32,
+    #[comptime] n_dim_ct: u32,
+) {
+    let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
+    if node >= n {
+        terminate!();
+    }
+    let total = neg_total[node as usize];
+    if total == 0u32 {
+        terminate!();
+    }
+    let base_self = node * n_dim;
+    let mut grad = Array::<F>::new(n_dim_ct as usize);
+    #[unroll]
+    for d in 0..n_dim_ct {
+        grad[d as usize] = node_grad[(base_self + d) as usize];
+    }
+    repulse_window::<F>(
+        embd,
+        &mut grad,
+        node,
+        base_self,
+        total,
+        n,
+        n_dim,
+        epoch,
+        key,
+        lo,
+        hi,
+        a,
+        b,
+        two_gamma_b,
+        clip_val,
+        rep_eps,
+        n_dim_ct,
+    );
     #[unroll]
     for d in 0..n_dim_ct {
         node_grad[(base_self + d) as usize] = grad[d as usize];
     }
-    has_update[node as usize] = active;
 }
 
 /// Adam moment update and embedding step. One thread per `(node, dim)` pair.
@@ -899,7 +1074,8 @@ pub fn umap_grad_norm_sq<F: Float + CubeElement>(
 // Launcher //
 //////////////
 
-/// Dispatch `umap_grad_accum` for one epoch.
+/// Dispatch `umap_grad_accum` for one epoch, then `umap_neg_window` for every
+/// negative-target window past the first.
 ///
 /// ### Params
 ///
@@ -927,6 +1103,10 @@ pub fn launch_grad_accum<T>(
 
     let dens_enabled = dens_coeff.is_some();
     let dens_coeff = dens_coeff.unwrap_or_else(T::zero);
+    let n = state.n as u32;
+    let window = state.neg_window;
+    let clip = T::from(GRAD_CLIP_VAL).unwrap();
+    let rep_eps = T::from(GRAD_REP_EPS).unwrap();
 
     unsafe {
         umap_grad_accum::launch_unchecked::<T>(
@@ -945,12 +1125,14 @@ pub fn launch_grad_accum<T>(
             epoch as u32,
             key,
             params.neg_sample_rate as u32,
+            window.min(n),
+            state.neg_total.into_tensor_arg(),
             params.a,
             params.b,
             two * params.a * params.b,
             two * params.gamma * params.b,
-            T::from(GRAD_CLIP_VAL).unwrap(),
-            T::from(GRAD_REP_EPS).unwrap(),
+            clip,
+            rep_eps,
             T::from(GRAD_DIST_SQ_THRESHOLD).unwrap(),
             state.mu.into_tensor_arg(),
             state.dens_re.into_tensor_arg(),
@@ -961,6 +1143,35 @@ pub fn launch_grad_accum<T>(
             state.n_dim as u32,
             dens_enabled,
         );
+    }
+
+    let mut lo = window;
+    while lo < n {
+        let hi = lo.saturating_add(window).min(n);
+        unsafe {
+            umap_neg_window::launch_unchecked::<T>(
+                client,
+                state.cubes_node.clone(),
+                CubeDim::new_1d(wg),
+                state.embd.into_tensor_arg(),
+                state.neg_total.into_tensor_arg(),
+                state.node_grad.into_tensor_arg(),
+                n,
+                state.n_dim as u32,
+                epoch as u32,
+                key,
+                lo,
+                hi,
+                params.a,
+                params.b,
+                two * params.gamma * params.b,
+                clip,
+                rep_eps,
+                wg,
+                state.n_dim as u32,
+            );
+        }
+        lo = hi;
     }
 }
 
@@ -1129,8 +1340,8 @@ where
 
 /// Run the full UMAP Adam optimisation on the GPU. Mirrors
 /// `optimise_embedding_adam_parallel` but device-resident throughout: state
-/// is uploaded once, two kernels run per epoch (gradient accumulation, Adam
-/// step) and the embedding is read back once at the end.
+/// is uploaded once, the gradient (one launch per negative window) and Adam
+/// steps run per epoch, and the embedding is read back once at the end.
 ///
 /// Without densMAP and from `HILBERT_MIN_N` nodes, the nodes are relabelled
 /// along a Hilbert curve over the initial layout before upload and mapped back
@@ -1643,6 +1854,36 @@ mod tests {
         assert_close(&got, &want, 1e-4, "with-negatives");
     }
 
+    // One-node target windows, so every negative goes through a
+    // `umap_neg_window` launch bar those landing on node 0.
+    #[test]
+    fn test_grad_negative_windows_match_cpu() {
+        let Some(device) = try_device() else { return };
+        let (embd, graph, params) = triangle_setup();
+        let client = <WgpuRuntime>::client(&device);
+        let csr = UmapCsrGraph::from_graph(&graph).unwrap();
+        let mut state = UmapGpuState::<f32>::upload(&embd, &csr, &params, None, &client).unwrap();
+        state.neg_window = 1;
+
+        let epoch = 5;
+        launch_grad_accum(&client, &state, &params, epoch, 42, None);
+        let got = state.node_grad.clone().read(&client).unwrap();
+
+        let embd_flat: Vec<f32> = embd.iter().flatten().copied().collect();
+        let want = cpu_grad_accum(
+            &embd_flat,
+            &csr,
+            embd[0].len(),
+            epoch,
+            42,
+            params.neg_sample_rate,
+            &params,
+            None,
+        );
+
+        assert_close(&got, &want, 1e-4, "negative-windows");
+    }
+
     // Single hand-computed active edge. Pair of points at (0,0) and (3,0),
     // one edge, no negatives. Verifies sign and magnitude of the attractive
     // force without depending on the CPU reference.
@@ -1727,7 +1968,9 @@ mod tests {
             node_edge_offsets: placeholder_u32.clone(),
             csr_edge_idx: placeholder_u32.clone(),
             csr_other_node: placeholder_u32.clone(),
-            rates: placeholder_u32,
+            rates: placeholder_u32.clone(),
+            neg_total: placeholder_u32,
+            neg_window: NEG_WINDOW_NODES,
 
             grad_norm_partial: placeholder_f.clone(),
 
