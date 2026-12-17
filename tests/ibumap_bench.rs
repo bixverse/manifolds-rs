@@ -321,6 +321,48 @@ fn ibumap_pipeline() {
     write_npy_f32(&format!("{out}.rows.npy"), &idx, n, 1);
 }
 
+/// Full UMAP through the public entry points, one optimiser per run, from a
+/// cached kNN graph: `umap_gpu` for the wgpu optimisers, `umap` for the rest.
+/// Defaults throughout, bar `IB_INIT_METHOD` (default `spectral`). Prints the
+/// time from graph to embedding and writes the embedding.
+#[test]
+#[ignore]
+fn umap_end_to_end() {
+    let path = env_or("IB_DATA", "");
+    let (raw, rows, cols) = read_npy_f32(&shellexpand(&path));
+    let seed: usize = env_or("IB_SEED", "42").parse().unwrap();
+    let opt = env_or("IB_OPT", "adam_parallel");
+    let init = env_or("IB_INIT_METHOD", "spectral");
+    let data = Mat::<f32>::from_fn(rows, cols, |i, j| raw[i * cols + j]);
+    drop(raw);
+
+    let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
+    let knn_idx = knn.0.clone();
+    let t = Instant::now();
+    let embd = if opt.ends_with("_gpu") {
+        let params = UmapParamsGpu::<f32> {
+            optimiser: opt.clone(),
+            initialisation: init.clone(),
+            ..UmapParamsGpu::default()
+        };
+        umap_gpu(data.as_ref(), Some(knn), &params, WgpuDevice::default().into(), seed, 1).unwrap()
+    } else {
+        let params = UmapParams::<f32> {
+            optimiser: opt.clone(),
+            initialisation: init.clone(),
+            ..UmapParams::default()
+        };
+        umap(data.as_ref(), Some(knn), &params, seed, 1).unwrap()
+    };
+    let secs = t.elapsed().as_secs_f64();
+    let pres = knn_preservation(&embd, &knn_idx);
+    println!("RESULT opt={opt} init={init} n={rows} secs={secs:.2} knn_pres={pres:.4}");
+
+    let out = env_or("IB_OUT", "/tmp/umap_embd.npy");
+    let flat: Vec<f32> = embd.iter().flatten().copied().collect();
+    write_npy_f32(&out, &flat, rows, 2);
+}
+
 /// Repulsive field of a fixed embedding, both forms, for the check against
 /// the ibUMAP Python code.
 #[test]
