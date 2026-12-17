@@ -505,8 +505,7 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
     let mut total = 0u32;
     if plane_rows {
         // one row at a time per plane: the lanes stride the row's entries so
-        // the CSR reads are coalesced, and lane r keeps row r. Every lane
-        // takes part, so nodes past `n` stop only after the walk.
+        // the CSR reads are coalesced, and lane r keeps row r
         if epoch >= 1u32 {
             let lane = UNIT_POS_PLANE;
             let row0 = node - lane;
@@ -563,14 +562,8 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
                 }
             }
         }
-        if node >= n {
-            terminate!();
-        }
-    } else {
-        if node >= n {
-            terminate!();
-        }
-        if epoch >= 1u32 {
+    } else if epoch >= 1u32 && node < n {
+        {
             let start = offsets[node as usize];
             let end = offsets[(node + 1u32) as usize];
             let mut p = start;
@@ -599,6 +592,12 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
                 p += 1u32;
             }
         }
+    }
+
+    // nodes past `n` leave here, after the plane walk that needs them. A
+    // `terminate!` inside a comptime branch did not stop the thread
+    if node >= n {
+        terminate!();
     }
 
     let mut win_start = 0u32;
