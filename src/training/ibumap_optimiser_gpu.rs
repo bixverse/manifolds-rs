@@ -24,6 +24,7 @@
 use cubecl::prelude::*;
 use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
+use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::training::ibumap_optimiser::*;
@@ -254,9 +255,8 @@ pub fn ibumap_hadamard<F: Float + CubeElement + LaunchArg>(
 /// * `field_im` - Convolved grid, `F_y` `[n_fft^2]`
 /// * `box_id` - Box per point `[n]`
 /// * `node_edge_offsets` - CSR row pointers `[n + 1]`
-/// * `csr_edge_idx` - Edge index per CSR entry `[2 * n_edges]`
-/// * `csr_other_node` - Other endpoint per CSR entry `[2 * n_edges]`
-/// * `epoch_of_next_sample` - Edge sampling cursors `[n_edges]`
+/// * `csr_other_node` - Other endpoint per CSR entry `[n_entries]`
+/// * `epoch_of_next_sample` - Sampling cursor per CSR entry `[n_entries]`
 /// * `rep_weight` - Repulsion weight `e_i` per point `[n]`
 /// * `damp` - Attraction damping per point `[n]`
 /// * `ext_partial` - Output per-cube `[min, max]` over both coordinates of
@@ -282,7 +282,6 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
     field_im: &Tensor<F>,
     box_id: &Tensor<u32>,
     node_edge_offsets: &Tensor<u32>,
-    csr_edge_idx: &Tensor<u32>,
     csr_other_node: &Tensor<u32>,
     epoch_of_next_sample: &Tensor<F>,
     rep_weight: &Tensor<F>,
@@ -322,7 +321,7 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
         let end = node_edge_offsets[(i + 1u32) as usize];
         let mut p = node_edge_offsets[i as usize];
         while p < end {
-            if epoch_of_next_sample[csr_edge_idx[p as usize] as usize] <= epoch_f {
+            if epoch_of_next_sample[p as usize] <= epoch_f {
                 let j = csr_other_node[p as usize];
                 let dx = xi - pos_in[(2u32 * j) as usize];
                 let dy = yi - pos_in[(2u32 * j + 1u32) as usize];
@@ -630,13 +629,11 @@ struct IbState<T: ManifoldsFloatGpu> {
     box_id: GpuTensor<u32>,
     /// CSR row pointers `[n + 1]`
     offsets: GpuTensor<u32>,
-    /// Edge index per CSR entry `[2 * n_edges]`
-    edge_idx: GpuTensor<u32>,
-    /// Other endpoint per CSR entry `[2 * n_edges]`
+    /// Other endpoint per CSR entry `[n_edges]`
     other: GpuTensor<u32>,
-    /// Sampling period per edge `[n_edges]`
+    /// Sampling period per CSR entry `[n_edges]`
     epochs_per_sample: GpuTensor<T>,
-    /// Sampling cursor per edge `[n_edges]`
+    /// Sampling cursor per CSR entry `[n_edges]`
     next_sample: GpuTensor<T>,
     /// Repulsion weight per point `[n]`
     rep_weight: GpuTensor<T>,
@@ -646,7 +643,7 @@ struct IbState<T: ManifoldsFloatGpu> {
     ext_partial: GpuTensor<T>,
     /// Number of points
     n: usize,
-    /// Number of undirected edges
+    /// Number of CSR entries, each its own edge
     n_edges: usize,
     /// Workgroup width, a power of two
     wg: u32,
@@ -710,16 +707,32 @@ where
     let verbosity = parse_verbosity_level(verbose);
 
     let order = (n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
-    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
+    let rank = order.as_ref().map(|order| {
+        let mut rank = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        rank
+    });
+    // one entry per directed edge, built in parallel: with symmetric weights
+    // the two cursors of an edge tick together, so the samples match the
+    // CPU's undirected edges, and the cursor index is the entry index
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        let old = order.as_ref().map_or(i, |o| o[i]);
+        let rank = rank.as_deref();
+        graph[old]
+            .iter()
+            .map(move |&(j, w)| (rank.map_or(j, |r| r[j]), w))
+    })?;
+    drop(rank);
     let degrees: Vec<T> = (0..n)
+        .into_par_iter()
         .map(|i| {
             let (s, e) = (
                 csr.node_edge_offsets[i] as usize,
                 csr.node_edge_offsets[i + 1] as usize,
             );
-            csr.csr_edge_idx[s..e]
-                .iter()
-                .fold(T::zero(), |acc, &k| acc + csr.mu[k as usize])
+            csr.mu[s..e].iter().fold(T::zero(), |acc, &w| acc + w)
         })
         .collect();
     let (rep_weight, damp) = ibfft_point_weights(&degrees, params.neg_sample_rate);
@@ -749,8 +762,7 @@ where
         pos_b: GpuTensor::empty(vec![2 * n], &client)?,
         box_id: GpuTensor::empty(vec![n], &client)?,
         offsets: GpuTensor::from_slice(&csr.node_edge_offsets, vec![n + 1], &client)?,
-        edge_idx: GpuTensor::from_slice(&csr.csr_edge_idx, vec![2 * csr.n_edges], &client)?,
-        other: GpuTensor::from_slice(&csr.csr_other_node, vec![2 * csr.n_edges], &client)?,
+        other: GpuTensor::from_slice(&csr.csr_other_node, vec![csr.n_edges], &client)?,
         epochs_per_sample: GpuTensor::from_slice(
             &csr.epochs_per_sample,
             vec![csr.n_edges],
@@ -811,7 +823,6 @@ where
                 g.g_im.into_tensor_arg(),
                 st.box_id.into_tensor_arg(),
                 st.offsets.into_tensor_arg(),
-                st.edge_idx.into_tensor_arg(),
                 st.other.into_tensor_arg(),
                 st.next_sample.into_tensor_arg(),
                 st.rep_weight.into_tensor_arg(),
