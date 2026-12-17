@@ -338,6 +338,7 @@ fn umap_end_to_end() {
 
     let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
     let knn_idx = knn.0.clone();
+    let knn = (env_or("IB_PRECOMP", "1") == "1").then_some(knn);
     let t = Instant::now();
     let embd = if opt.ends_with("_gpu") {
         let params = UmapParamsGpu::<f32> {
@@ -345,16 +346,18 @@ fn umap_end_to_end() {
             initialisation: init.clone(),
             ..UmapParamsGpu::default()
         };
-        umap_gpu(data.as_ref(), Some(knn), &params, WgpuDevice::default().into(), seed, 1).unwrap()
+        umap_gpu(data.as_ref(), knn, &params, WgpuDevice::default().into(), seed, 1).unwrap()
     } else {
         let params = UmapParams::<f32> {
             optimiser: opt.clone(),
             initialisation: init.clone(),
             ..UmapParams::default()
         };
-        umap(data.as_ref(), Some(knn), &params, seed, 1).unwrap()
+        umap(data.as_ref(), knn, &params, seed, 1).unwrap()
     };
     let secs = t.elapsed().as_secs_f64();
+    // the entry points return [n_dim][n]
+    let embd: Vec<Vec<f32>> = (0..rows).map(|i| vec![embd[0][i], embd[1][i]]).collect();
     let pres = knn_preservation(&embd, &knn_idx);
     println!("RESULT opt={opt} init={init} n={rows} secs={secs:.2} knn_pres={pres:.4}");
 
