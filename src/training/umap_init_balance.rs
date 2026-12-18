@@ -142,7 +142,8 @@ fn quantile(values: &mut [f64], q: f64) -> f64 {
 ///
 /// ### Returns
 ///
-/// The span; `0` if any axis has none.
+/// The span. An axis without any counts as `1e-300`, so the result stays
+/// positive.
 fn robust_span<T: ManifoldsFloat>(embd: &[T], n_dim: usize, rng: &mut SmallRng) -> f64 {
     let n = embd.len() / n_dim;
     let rows: Vec<usize> = if n > BALANCE_SPAN_SAMPLES {

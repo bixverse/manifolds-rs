@@ -308,8 +308,8 @@ fn find_connected_components<T>(graph: &SpectralGraph<T>) -> Components {
 /// size of the components before `c`. Every component is then one contiguous
 /// block, and within it the BFS order puts neighbours close together, which
 /// keeps the gathers of the sparse products in cache. The local index of a
-/// vertex is its BFS position, so the solves see the same operator, row for
-/// row, as on the unordered graph.
+/// vertex is its BFS position, on a connected graph too, so the random start
+/// of the solver falls on other vertices than in input order.
 ///
 /// Kept are the off-diagonal, within-component edges, in their original order
 /// within each row, and degrees sum exactly those. Cross-component edges only

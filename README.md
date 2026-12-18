@@ -63,7 +63,7 @@ with the crate for testing.
 
 ```toml
 [dependencies]
-manifolds-rs = { version = "0.12", features = ["gpu"] }
+manifolds-rs = { version = "0.13", features = ["gpu"] }
 ```
 
 Optional features:
@@ -107,7 +107,7 @@ its shape.
 
 Running several embeddings on the same data? Build the kNN graph once with
 `run_ann_search` and hand it to each of them as `Some((indices, distances))`. UMAP,
-densMAP and ForceAtlas2 cut a wider graph to their `k`, with a warning.
+densMAP, ForceAtlas2 and NCVis cut a wider graph to their `k`, with a warning.
 
 Worked examples for every method, including GPU and parametric UMAP, are in
 [docs/examples.md](https://github.com/bixverse/manifolds-rs/blob/main/docs/examples.md).
@@ -117,8 +117,8 @@ Worked examples for every method, including GPU and parametric UMAP, are in
 The `gpu` feature runs on CubeCL with the wgpu backend by default, so the same
 kernels run on Metal, Vulkan and DX12; pass a `cubecl::Device::Cuda` for CUDA. The
 `*_gpu` entry points move the kNN search to the device, and UMAP's
-`"adam_gpu"` (default) and `"ibumap_gpu"`, and t-SNE's `"fft_3k_gpu"`, move
-the optimiser too.
+`"adam_gpu"` (default), `"adam_v06_gpu"` and `"ibumap_gpu"`, and t-SNE's
+`"fft_3k_gpu"`, move the optimiser too.
 `phate_gpu` also moves the randomised SVD and the k-means of spectral landmark
 selection; the diffusion time, the powering and the MDS stay on the CPU. Device
 limits are queried at runtime, never assumed.
@@ -132,7 +132,7 @@ the kNN search there runs in `f32` too, on every backend bar `"exhaustive"`.
 
 Apple Silicon only. The `mlx` feature drives Metal through
 [mlx-c](https://github.com/ml-explore/mlx-c) instead of wgpu: MLX ops plus
-hand-written Metal kernels for the UMAP/densMAP Adam update and the
+hand-written Metal kernels for the UMAP/densMAP Adam update, ibUMAP and the
 three-kernel FFT t-SNE, and the MLX kNN indices from ann-search-rs.
 
 On an M1 Max the MLX kNN search is 1.3x to 3.2x faster than wgpu at equal
@@ -147,7 +147,7 @@ brew install mlx-c
 ```
 
 ```toml
-manifolds-rs = { version = "0.12", features = ["mlx"] }
+manifolds-rs = { version = "0.13", features = ["mlx"] }
 ```
 
 MLX is not a separate set of entry points. The CPU ones take the MLX names:

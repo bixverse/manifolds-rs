@@ -5,7 +5,7 @@ Dimensionality reduction for single-cell and computational biology. The
 scikit-learn shaped layer over it.
 
 Eleven algorithms on the CPU, five of them with GPU variants where the neighbour
-search and the Adam update move to the device. No CUDA runtime to install: the
+search and the optimiser move to the device. No CUDA runtime to install: the
 GPU backend is wgpu, so it runs on Metal, Vulkan or DX12 and ships in the
 ordinary wheel.
 

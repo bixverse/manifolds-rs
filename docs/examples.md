@@ -41,7 +41,8 @@ let embedding = umap(
 ```
 
 `UmapParams::default()` uses the `"adam_parallel"` optimiser, `k = 15` and
-spectral initialisation. For full control over every field (optimiser, ANN
+spectral initialisation. `n_epochs` is an `Option`: `None`, the default, runs
+500 epochs up to 10,000 samples and 200 above. For full control over every field (optimiser, ANN
 backend, graph parameters, epochs) use `UmapParams::new`.
 
 ### ibUMAP
@@ -687,7 +688,8 @@ less device memory, set `params.nn_params.nnd_n_clusters = Some(4)` (on
 `NearestNeighbourParamsGpu` it is `n_clusters`, for `"nndescent_gpu"` and
 `"nndescent_mlx"` alike).
 
-`umap` also takes `"adam_v06_mlx"`, the umap-learn 0.6 Adam on MLX.
+`umap` also takes `"adam_v06_mlx"`, the umap-learn 0.6 Adam on MLX, and
+`"ibumap_mlx"`.
 `densmap` takes `"adam_mlx"` too, `dreams` takes `"fft_3k_mlx"`. den-SNE has
 no MLX path and returns `ManifoldsError::DensityNotSupported`.
 

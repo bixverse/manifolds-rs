@@ -1,7 +1,7 @@
 # Choosing an algorithm
 
-Ten of them, and the honest summary is that three cover most work. Here is how
-to pick without running all ten.
+Eleven of them, and the honest summary is that three cover most work. Here is how
+to pick without running all eleven.
 
 ## Start here
 

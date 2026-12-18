@@ -339,8 +339,8 @@ class UmapOptim:
         neg_sample_rate: Negative samples drawn per positive edge. The ibUMAP
             optimisers sample none and scale their dense repulsion by it.
         beta1: Adam first-moment decay. The crate uses 0.5 for UMAP rather than
-            the usual 0.9. Ignored by ``"adam_v06"`` / ``"adam_v06_gpu"``, which
-            keep umap-learn's constants, and by the ibUMAP optimisers, which
+            the usual 0.9. Ignored by the ``"adam_v06"`` optimisers, which keep
+            umap-learn's constants, and by the ibUMAP optimisers, which
             take plain gradient steps.
         beta2: Adam second-moment decay. Ignored as `beta1`.
         eps: Adam denominator epsilon. Ignored as `beta1`.

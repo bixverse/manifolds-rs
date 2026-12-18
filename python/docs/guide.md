@@ -162,7 +162,8 @@ background thread does not block the interpreter.
 ## Reproducibility
 
 **On the CPU**, same seed, same data, same parameters gives a bit-identical
-embedding. The seed fixes the initialisation, the negative sampling and
+embedding. Two exceptions, both hogwild: `optimiser="sgd_parallel"`, and `NCVis`
+on more than one thread. The seed fixes the initialisation, the negative sampling and
 anything randomised in the neighbour build.
 
 **On the GPU, the coordinates can differ between runs at the same seed.** The
@@ -202,7 +203,11 @@ search to float32, so float64 runs differ too. 0.6.1 fixed the automatic `t` of
 `PHATE` and `DiffusionMaps` from 5000 points up, and moved it to float64, so
 those runs differ from 0.6.0 unless `t` is pinned. 0.7.0 changed the fuzzy
 graph bandwidth, the IVF and NN-Descent graphs and the k-means behind the
-spectral landmarks, so every estimator differs from 0.6.x at the same seed.
+spectral landmarks, so every estimator differs from 0.6.x at the same seed. 0.9.0 made the
+spectral initialisation converge on large data, which moves everything that
+uses it. 0.10.0 rewrote the edge and negative sampling of the UMAP Adam
+optimisers and drops them to 200 epochs above 10,000 samples, so UMAP and
+densMAP differ from 0.9.x.
 
 ## Errors
 
