@@ -180,17 +180,17 @@ clusters, two runs at the same seed:
 
 - k-means on either embedding recovers the *same* partition. Adjusted Rand
   index between the two clusterings: 1.0000.
-- Cluster separation matches: silhouette 0.849 versus 0.858.
+- Cluster separation matches: silhouette 0.895 versus 0.897.
 - Individual points can swap places within a dense cluster, so
   point-for-point neighbour lists are not identical.
 
-On a swiss roll, both runs came back bit-identical and preserved the manifold
-equally (0.623 versus 0.628). So it is data-dependent rather than guaranteed
-either way.
+On a swiss roll of 5000 points, both runs came back bit-identical. So it is
+data-dependent rather than guaranteed either way.
 
 If you need the coordinates themselves to be reproducible, use the CPU
-estimators, or build the graph once with `knn_graph` and hand it in. Do not turn a plot into a figure and expect the pixels back; do rely on the
-clusters, the branches and the separations being there.
+estimators, or build the graph once with `knn_graph` and hand it in. Do not turn
+a plot into a figure and expect the pixels back; do rely on the clusters,
+the branches and the separations being there.
 
 Across dtypes reproducibility does not hold either way: float32 and float64
 runs of the same configuration will differ, as they should.

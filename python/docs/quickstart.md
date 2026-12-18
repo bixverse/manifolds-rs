@@ -44,19 +44,20 @@ seeds:
 | | neighbourhood preservation |
 | --- | --- |
 | `TSNE` | 0.83 |
+| `UMAP` | 0.82 |
 | `PaCMAP` | 0.76 |
-| `NCVis` | 0.72 |
-| `UMAP` | 0.68 |
-| `ForceAtlas2` | 0.58 |
+| `NCVis` | 0.71 |
+| `ForceAtlas2` | 0.67 |
 | `PHATE` | 0.53 |
 
-t-SNE wins on local structure because that is the only thing it optimises.
+t-SNE wins on local structure because that is the only thing it optimises, and
+UMAP is right behind it.
 PHATE comes last for the opposite reason: it is built for the smooth global
 picture, not for keeping each point's 15 nearest neighbours.
 
 Now run the same metric over 12 Gaussian clusters in 50D and it collapses for
 everyone: 0.02 for UMAP, 0.13 for t-SNE, 0.02 for PaCMAP. Meanwhile silhouette
-against the known labels is 0.91, 0.81 and 0.95.
+against the known labels is 0.90, 0.81 and 0.95.
 
 That is not three algorithms failing. Inside an isotropic Gaussian blob in 50
 dimensions there is no local ordering to preserve: which 15 of your thousand-odd

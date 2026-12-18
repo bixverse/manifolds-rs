@@ -97,17 +97,15 @@ means the clusters sit further apart than they are wide.
 
 | Call | Time (s) | Cluster separation |
 | --- | --- | --- |
-| `sc.tl.umap` | 10.64 ± 0.02 | 19.83 ± 0.90 |
-| `mf.umap` | 1.48 ± 0.07 | 26.04 ± 0.27 |
-| `mf.umap(device="gpu")` | 0.43 ± 0.01 | 19.06 ± 0.29 |
-| `sc.tl.tsne(n_jobs=10)` | 47.21 ± 1.07 | 11.14 ± 0.00 |
-| `mf.tsne` | 9.73 ± 0.27 | 8.71 ± 0.23 |
-| `mf.tsne(device="gpu")` | 12.18 ± 0.32 | 8.72 ± 0.24 |
-| `mf.tsne(device="gpu", approx="fft_3k_gpu")` | 4.89 ± 0.06 | 8.34 ± 0.14 |
+| `sc.tl.umap` | 10.31 ± 0.02 | 19.37 ± 0.32 |
+| `mf.umap` | 0.26 ± 0.01 | 22.57 ± 0.08 |
+| `mf.umap(device="gpu")` | 0.19 ± 0.01 | 22.59 ± 0.14 |
+| `sc.tl.tsne(n_jobs=10)` | 54.25 ± 0.30 | 11.74 ± 0.46 |
+| `mf.tsne` | 8.82 ± 0.07 | 8.88 ± 0.11 |
+| `mf.tsne(device="gpu")` | 8.87 ± 0.09 | 8.94 ± 0.09 |
+| `mf.tsne(device="gpu", approx="fft_3k_gpu")` | 0.99 ± 0.01 | 8.51 ± 0.12 |
 
 Mean ± sd over the three repeats. Run on an Apple M1 Max (10 cores), scanpy
-1.11.5. Defaults on both sides, with two things worth knowing: the `mf.umap` rows
-ran 500 epochs, the default before 0.10.0 (now 200 above 10,000 cells, as in
-scanpy), and `sc.tl.tsne` was given `n_jobs=10` since its default is
-single-threaded. One synthetic
-dataset on one machine; measure on your own data before relying on it.
+1.11.5 with umap-learn 0.5.12. Defaults on both sides, so 200 epochs for every
+UMAP row, except that `sc.tl.tsne` was given `n_jobs=10` since its default is
+single-threaded. One synthetic dataset on one machine; measure on your own data before relying on it.

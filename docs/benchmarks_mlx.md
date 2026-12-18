@@ -117,12 +117,13 @@ not a difference either way.
 
 | n | CPU | wgpu | MLX | MLX vs wgpu |
 |---|---|---|---|---|
-| 100k | 3.13 s | 0.40 s | 0.39 s | 1.0x |
-| 500k | 16.84 s | 1.72 s | 1.66 s | 1.0x |
-| 1m | 41.26 s | 3.45 s | 3.40 s | 1.0x |
+| 100k | 1.01 s | 0.21 s | 0.21 s | 1.0x |
+| 500k | 4.59 s | 0.87 s | 0.88 s | 1.0x |
+| 1m | 8.59 s | 1.83 s | 1.75 s | 1.0x |
 
-A dead heat. Both GPU paths are 8x to 12x faster than parallel Adam on the CPU,
-and the MLX one is never more than 4% ahead of wgpu.
+A dead heat. Both GPU paths are about 5x faster than parallel Adam on the CPU,
+and within 5% of each other. These are the 0.13.0 optimisers, measured on macOS
+27.0.1; the other tables are older.
 
 ## t-SNE optimiser
 
