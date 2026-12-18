@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://bixverse.github.io/manifolds-rs/anndata/">
       
       
-        <link rel="prev" href="../vignettes/gpu/">
+        <link rel="prev" href="../vignettes/mnist/">
       
       
         <link rel="next" href="../guide/">
@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/profile/assets/bixverse-icon-light.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -51,7 +51,7 @@
     
       <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css">
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -655,6 +655,34 @@
     
   
     GPU acceleration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vignettes/mnist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Every method on MNIST
   
 
     
@@ -1313,47 +1341,45 @@ means the clusters sit further apart than they are wide.</p>
 <tbody>
 <tr>
 <td><code>sc.tl.umap</code></td>
-<td>10.64 ± 0.02</td>
-<td>19.83 ± 0.90</td>
+<td>10.31 ± 0.02</td>
+<td>19.37 ± 0.32</td>
 </tr>
 <tr>
 <td><code>mf.umap</code></td>
-<td>1.48 ± 0.07</td>
-<td>26.04 ± 0.27</td>
+<td>0.26 ± 0.01</td>
+<td>22.57 ± 0.08</td>
 </tr>
 <tr>
 <td><code>mf.umap(device="gpu")</code></td>
-<td>0.43 ± 0.01</td>
-<td>19.06 ± 0.29</td>
+<td>0.19 ± 0.01</td>
+<td>22.59 ± 0.14</td>
 </tr>
 <tr>
 <td><code>sc.tl.tsne(n_jobs=10)</code></td>
-<td>47.21 ± 1.07</td>
-<td>11.14 ± 0.00</td>
+<td>54.25 ± 0.30</td>
+<td>11.74 ± 0.46</td>
 </tr>
 <tr>
 <td><code>mf.tsne</code></td>
-<td>9.73 ± 0.27</td>
-<td>8.71 ± 0.23</td>
+<td>8.82 ± 0.07</td>
+<td>8.88 ± 0.11</td>
 </tr>
 <tr>
 <td><code>mf.tsne(device="gpu")</code></td>
-<td>12.18 ± 0.32</td>
-<td>8.72 ± 0.24</td>
+<td>8.87 ± 0.09</td>
+<td>8.94 ± 0.09</td>
 </tr>
 <tr>
 <td><code>mf.tsne(device="gpu", approx="fft_3k_gpu")</code></td>
-<td>4.89 ± 0.06</td>
-<td>8.34 ± 0.14</td>
+<td>0.99 ± 0.01</td>
+<td>8.51 ± 0.12</td>
 </tr>
 </tbody>
 </table>
 <p>Mean ± sd over the three repeats. Run on an Apple M1 Max (10 cores), scanpy
-1.11.5. Defaults on both sides, with two things worth knowing: scanpy runs UMAP
-for 200 epochs above 10,000 cells where <code>mf.umap</code> runs 500 with its default Adam
-optimiser (the SGD optimisers drop to 200 there too), and <code>sc.tl.tsne</code>
-was given <code>n_jobs=10</code> since its default is single-threaded. One synthetic
-dataset on one machine; measure on your own data before relying on it.</p>
+1.11.5 with umap-learn 0.5.12. Defaults on both sides, so 200 epochs for every
+UMAP row, except that <code>sc.tl.tsne</code> was given <code>n_jobs=10</code> since its default is
+single-threaded. One synthetic dataset on one machine; measure on your own data before relying on it.</p>
 
 
 

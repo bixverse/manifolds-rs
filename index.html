@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/profile/assets/bixverse-icon-light.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -49,7 +49,7 @@
     
       <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css">
     
-    <script>__md_scope=new URL(".",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL(".",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -757,6 +757,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="vignettes/mnist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1171,7 +1199,7 @@
 <a href="https://github.com/bixverse/manifolds-rs">Rust crate</a> does the work. This is a
 scikit-learn shaped layer over it.</p>
 <p>Eleven algorithms on the CPU, five of them with GPU variants where the neighbour
-search and the Adam update move to the device. No CUDA runtime to install: the
+search and the optimiser move to the device. No CUDA runtime to install: the
 GPU backend is wgpu, so it runs on Metal, Vulkan or DX12 and ships in the
 ordinary wheel.</p>
 <h2 id="install">Install<a class="headerlink" href="#install" title="Permanent link">&para;</a></h2>
@@ -1213,7 +1241,8 @@ in the group, so there is never a question of which wins.</p>
   <a href="vignettes/tsne/">t-SNE, den-SNE and DREAMS</a>,
   <a href="vignettes/umap_pacmap/">UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis</a>,
   <a href="vignettes/phate_diffusion/">PHATE and diffusion maps</a> and
-  <a href="vignettes/gpu/">GPU acceleration</a>.</li>
+  <a href="vignettes/gpu/">GPU acceleration</a>. Want pictures?
+  <a href="vignettes/mnist/">All eleven methods on MNIST</a>, side by side.</li>
 <li><a href="guide/">Guide</a> for metrics, precision, threads, reusing the neighbour graph
   and the sharp edges.</li>
 <li><a href="api/embeddings/">API reference</a> for every parameter of every estimator,

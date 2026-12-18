@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/profile/assets/bixverse-icon-light.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -51,7 +51,7 @@
     
       <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css">
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -792,6 +792,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vignettes/mnist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1279,20 +1307,20 @@ seeds:</p>
 <td>0.83</td>
 </tr>
 <tr>
+<td><code>UMAP</code></td>
+<td>0.82</td>
+</tr>
+<tr>
 <td><code>PaCMAP</code></td>
 <td>0.76</td>
 </tr>
 <tr>
 <td><code>NCVis</code></td>
-<td>0.72</td>
-</tr>
-<tr>
-<td><code>UMAP</code></td>
-<td>0.68</td>
+<td>0.71</td>
 </tr>
 <tr>
 <td><code>ForceAtlas2</code></td>
-<td>0.58</td>
+<td>0.67</td>
 </tr>
 <tr>
 <td><code>PHATE</code></td>
@@ -1300,12 +1328,13 @@ seeds:</p>
 </tr>
 </tbody>
 </table>
-<p>t-SNE wins on local structure because that is the only thing it optimises.
+<p>t-SNE wins on local structure because that is the only thing it optimises, and
+UMAP is right behind it.
 PHATE comes last for the opposite reason: it is built for the smooth global
 picture, not for keeping each point's 15 nearest neighbours.</p>
 <p>Now run the same metric over 12 Gaussian clusters in 50D and it collapses for
 everyone: 0.02 for UMAP, 0.13 for t-SNE, 0.02 for PaCMAP. Meanwhile silhouette
-against the known labels is 0.91, 0.81 and 0.95.</p>
+against the known labels is 0.90, 0.81 and 0.95.</p>
 <p>That is not three algorithms failing. Inside an isotropic Gaussian blob in 50
 dimensions there is no local ordering to preserve: which 15 of your thousand-odd
 cluster-mates happen to be nearest is close to arbitrary, so no embedding can
