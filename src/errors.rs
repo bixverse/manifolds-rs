@@ -114,6 +114,17 @@ pub enum ManifoldsError {
         metric: String,
     },
 
+    /// Error if the data cannot carry the principal components asked for
+    #[error("PCA: {n_comp} components need at least 2 samples and {n_comp} samples and features, got {n_samples} samples x {n_features} features")]
+    PcaTooManyComponents {
+        /// Number of components asked for
+        n_comp: usize,
+        /// Number of samples in the data
+        n_samples: usize,
+        /// Number of features in the data
+        n_features: usize,
+    },
+
     /// Error if the data is empty
     #[error("Empty data was parsed through - upstream error?")]
     NoData,

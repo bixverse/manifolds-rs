@@ -3613,7 +3613,8 @@ where
     let mut scores = if exact {
         pca_scores(data, n_dim, false, seed)?
     } else {
-        pca_scores(data, PACMAP_NORMALISE_MAX_DIM, true, seed)?
+        let rank = PACMAP_NORMALISE_MAX_DIM.min(data.nrows());
+        pca_scores(data, rank, true, seed)?
     };
     scores.iter_mut().for_each(|row| row.truncate(n_dim));
 
