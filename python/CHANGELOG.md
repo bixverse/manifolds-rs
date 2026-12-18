@@ -12,13 +12,21 @@ Requires `manifolds-rs` 0.13.0.
   same seed above 10,000 samples.
 - `optimiser="adam_parallel"` (the default), `"adam_gpu"` and, in an mlx build,
   `"adam_mlx"` give different results at the same seed: the core samples edges
-  and negatives without per-edge or per-node state.
+  and negatives without per-edge or per-node state, and both endpoints of an
+  edge draw negatives.
+- The `"adam_v06"` optimisers use hard negatives from 2,000 samples up. Results
+  differ at the same seed.
+- `init="spectral"` gives different results at the same seed.
 - The `"adam_v06"` optimisers start from the force-balance scale of the
   initialisation and order the hard negatives approximately above 262,144
   samples. Results differ at the same seed.
 - The `"adam_v06"` optimisers and `"adam_parallel"` give each direction of an
   edge its own weight. Results differ at the same seed only with `mix_weight`
   below 1.
+- PCA with more components than samples or features raises `ValueError`.
+  `PaCMAP` and `LocalMAP` no longer crash on data with more than 100 features
+  and fewer than 100 samples.
+- The `"adam_v06"` optimisers no longer collapse the embedding at `gamma=0`.
 
 ## 0.9.0
 

@@ -7,22 +7,39 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 **Breaking changes**
 
-- `UmapOptimParams::n_epochs` (and its argument in `UmapOptimParams::new`) is
+- `UmapOptimParams::n_epochs` (and its argument in `UmapOptimParams::from_min_dist_spread`) is
   now `Option<usize>`. `None`, the default, runs 500 epochs up to 10,000 nodes
   and 200 above, as umap-learn and uwot; `UmapOptimParams::epochs` resolves it.
   Results differ at the same seed above 10,000 nodes for every UMAP and densMAP
   optimiser left on the default.
+- `ManifoldsError` gains `PcaTooManyComponents`, so an exhaustive `match` needs
+  a new arm.
 
 **Changes**
 
 - `"adam_parallel"`, `"adam_gpu"` and `"adam_mlx"` draw edges and negatives
-  without per-edge or per-node sampling state. Results differ at the same seed.
+  without per-edge or per-node sampling state. Both endpoints of an edge draw
+  negatives, each at half the rate, instead of only the lower-numbered one.
+  Results differ at the same seed.
+- The `"adam_v06"` optimisers size the hard-negative window from the data, so
+  hard negatives are on from 2,000 nodes. Results differ at the same seed.
+- The `"spectral"` initialisation reorders the graph before solving. Results
+  differ at the same seed.
 - The `"adam_v06"` optimisers start from the force-balance scale of the
   initialisation, as umap-learn's `init_rescale="balance"`, and order the hard
   negatives approximately above 262,144 nodes. Results differ at the same seed.
 - The `"adam_v06"` optimisers and `"adam_parallel"` give each direction of an
   edge its own weight. Results differ at the same seed only with `mix_weight`
   below 1.
+
+**Fixes**
+
+- PCA with more components than samples or features returns an error instead of
+  panicking. PaCMAP and LocalMAP no longer panic on data with more than 100
+  features and fewer than 100 samples.
+- The `"adam_v06"` optimisers no longer collapse the embedding at `gamma = 0`.
+- Every parallel and device UMAP optimiser returns `GraphSizeMismatch` when the
+  graph and the embedding differ in length.
 
 ## 0.12.0
 
