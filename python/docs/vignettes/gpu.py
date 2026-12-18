@@ -151,8 +151,8 @@ pl.DataFrame(
 
 # %% [markdown]
 # Both sides get float32 input, so the CPU side is not paying for float64. On
-# the M1 Max these notebooks were executed on, the GPU is two and a half to
-# three times faster for UMAP and t-SNE and about 1.5 times for PHATE, whose
+# the M1 Max these notebooks were executed on, the GPU is about three
+# times faster for t-SNE, 1.7 times for UMAP and 1.5 times for PHATE, whose
 # diffusion and MDS stay on the CPU. `"ibumap_gpu"` runs level with
 # `"adam_gpu"` at this size. Measure on your own data and hardware before
 # switching.

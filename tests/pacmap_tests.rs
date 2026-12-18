@@ -473,3 +473,13 @@ fn pacmap_integration_13_pca_init_range() {
         );
     }
 }
+
+/// Above 100 features the PCA initialisation asks for 100 components, which
+/// fewer samples cannot give.
+#[test]
+fn pacmap_pca_init_wide_data_few_samples() {
+    let data = faer::Mat::<f64>::from_fn(60, 150, |i, j| ((i * 31 + j * 17 + i * j) % 23) as f64);
+    let embd = pacmap(data.as_ref(), None, &PacmapParams::default(), 42, 0).unwrap();
+    assert_eq!((embd.len(), embd[0].len()), (2, 60));
+    assert!(embd.iter().flatten().all(|x| x.is_finite()));
+}

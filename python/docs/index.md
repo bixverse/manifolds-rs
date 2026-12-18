@@ -5,7 +5,7 @@ Dimensionality reduction for single-cell and computational biology. The
 scikit-learn shaped layer over it.
 
 Eleven algorithms on the CPU, five of them with GPU variants where the neighbour
-search and the Adam update move to the device. No CUDA runtime to install: the
+search and the optimiser move to the device. No CUDA runtime to install: the
 GPU backend is wgpu, so it runs on Metal, Vulkan or DX12 and ships in the
 ordinary wheel.
 
@@ -61,7 +61,8 @@ in the group, so there is never a question of which wins.
   [t-SNE, den-SNE and DREAMS](vignettes/tsne.ipynb),
   [UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis](vignettes/umap_pacmap.ipynb),
   [PHATE and diffusion maps](vignettes/phate_diffusion.ipynb) and
-  [GPU acceleration](vignettes/gpu.ipynb).
+  [GPU acceleration](vignettes/gpu.ipynb). Want pictures?
+  [All eleven methods on MNIST](vignettes/mnist.ipynb), side by side.
 - [Guide](guide.md) for metrics, precision, threads, reusing the neighbour graph
   and the sharp edges.
 - [API reference](api/embeddings.md) for every parameter of every estimator,

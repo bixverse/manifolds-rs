@@ -4,7 +4,8 @@
 //! Differs from the uwot-style Adam in [`crate::training::umap_optimisers`]:
 //! textbook Adam constants, a warm-up learning-rate schedule, a tanh soft clip
 //! on repulsion, negatives drawn from both endpoints by a deterministic hash
-//! into a per-epoch node order, and "hard negatives" on large layouts, i.e.
+//! (into a per-epoch node order up to `V06_SMALL_LAYOUT_MAX` nodes, as a
+//! stateless Weyl sequence above), and "hard negatives" on large layouts, i.e.
 //! negatives drawn from a window around each node in a random 1-D projection
 //! of the embedding. Every epoch is a Jacobi step: gradients are accumulated
 //! against the frozen embedding, then all nodes take their Adam step. A full
@@ -17,8 +18,8 @@ use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::training::umap_csr::{
-    negative_hash_key, RadialTable, SampleScratch, SampleSource, UmapCsrGraph, ATTR_TABLE_EXP,
-    NODE_CHUNK, REP_TABLE_EXP,
+    check_graph_size, negative_hash_key, RadialTable, SampleScratch, SampleSource, UmapCsrGraph,
+    ATTR_TABLE_EXP, NODE_CHUNK, REP_TABLE_EXP,
 };
 use crate::training::umap_init_balance::{balance_multiplier, BalanceSettings};
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
@@ -190,9 +191,9 @@ struct EdgeClock<T> {
 }
 
 /// Hard-negative window for a layout of `n` nodes, as umap-learn's
-/// `negative_selection_range="auto"`: [`V06_AUTO_RANGE_FRACTION`] of the
-/// nodes, clamped to [`V06_AUTO_RANGE_FLOOR`] and [`V06_AUTO_RANGE_CEILING`].
-/// A window above [`V06_AUTO_RANGE_MAX_FRACTION`] of the nodes means no hard
+/// `negative_selection_range="auto"`: `V06_AUTO_RANGE_FRACTION` of the
+/// nodes, clamped to `V06_AUTO_RANGE_FLOOR` and `V06_AUTO_RANGE_CEILING`.
+/// A window above `V06_AUTO_RANGE_MAX_FRACTION` of the nodes means no hard
 /// negatives (below 2000 nodes).
 ///
 /// ### Params
@@ -224,6 +225,25 @@ pub fn auto_neg_selection_range(n: usize) -> usize {
 /// `(numerator, denominator)`.
 pub(crate) fn neg_per_firing(neg_sample_rate: usize) -> (u32, u32) {
     (neg_sample_rate as u32 * V06_NEG_PERIOD.1, V06_NEG_PERIOD.0)
+}
+
+/// Negative-sampling period of the stateful small-layout samplers, as a
+/// multiple of the edge's sampling period.
+///
+/// ### Params
+///
+/// * `neg_sample_rate` - Nominal negatives per positive
+///
+/// ### Returns
+///
+/// `V06_NEG_PERIOD_SCALE / neg_sample_rate`. A rate of `0` gives a period no
+/// run reaches, finite so the clock arithmetic stays free of `NaN`.
+pub(crate) fn neg_period_scale(neg_sample_rate: usize) -> f64 {
+    if neg_sample_rate == 0 {
+        1e20
+    } else {
+        V06_NEG_PERIOD_SCALE / neg_sample_rate as f64
+    }
 }
 
 /// Attractive gradient coefficient `-2ab t^(b-1) / (1 + a t^b)` at squared
@@ -395,8 +415,9 @@ where
 /// equal-width bins, ties by index.
 ///
 /// Approximate: values that share a bin keep index order. A bin is far
-/// narrower than a hard-negative window, so the windows barely move. The
-/// result does not depend on the thread count.
+/// narrower than a hard-negative window, so the windows barely move unless a
+/// distant outlier stretches the range and squeezes the rest into a few bins.
+/// The result does not depend on the thread count.
 ///
 /// ### Params
 ///
@@ -830,7 +851,8 @@ where
 /// Centre an initialisation and put it at its force-balance scale, as
 /// umap-learn's `init_rescale="balance"`.
 ///
-/// Falls back to [`rescale_isotropic`] when no balance scale exists.
+/// Falls back to [`rescale_isotropic`] when no balance scale exists. Without
+/// repulsion that target is zero, so `gamma <= 0` only centres.
 ///
 /// ### Params
 ///
@@ -866,7 +888,12 @@ pub(crate) fn rescale_balance<T>(
         rep_eps: V06_REP_EPS,
         neg_period_scale: V06_NEG_PERIOD_SCALE,
     };
-    match balance_multiplier(embd, n_dim, csr, &settings) {
+    let mult = if settings.gamma > 0.0 {
+        balance_multiplier(embd, n_dim, csr, &settings)
+    } else {
+        Some(1.0)
+    };
+    match mult {
         Some(mult) => {
             let mut mean = vec![0.0f64; n_dim];
             for p in embd.chunks_exact(n_dim) {
@@ -877,7 +904,7 @@ pub(crate) fn rescale_balance<T>(
             mean.iter_mut().for_each(|m| *m /= n as f64);
             centre_and_scale(embd, n_dim, &mean, mult);
         }
-        None => rescale_isotropic(embd, n_dim, cfg.gamma.to_f64().unwrap()),
+        None => rescale_isotropic(embd, n_dim, settings.gamma),
     }
 }
 
@@ -1046,7 +1073,6 @@ fn optimise_layout_v06_large<T>(
             targets: &csr.csr_other_node,
             rates: &rates,
             neg_per_firing,
-            all_draw: true,
             key,
             pts,
             neg_pts: if hard { &window } else { &cur },
@@ -1215,8 +1241,7 @@ fn optimise_layout_v06_small<T>(
     let beta2 = T::from_f64(V06_BETA2).unwrap();
     let adam_eps = T::from_f64(V06_ADAM_EPS).unwrap();
 
-    let neg_period_scale =
-        T::from_f64(V06_NEG_PERIOD_SCALE).unwrap() / T::from(cfg.neg_sample_rate.max(1)).unwrap();
+    let neg_period_scale = T::from_f64(neg_period_scale(cfg.neg_sample_rate)).unwrap();
     let epochs_per_neg: Vec<T> = csr
         .epochs_per_sample
         .iter()
@@ -1384,6 +1409,7 @@ where
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
+    check_graph_size(graph.len(), n)?;
     let n_dim = embd[0].len();
     let mut flat: Vec<T> = embd.iter().flatten().copied().collect();
 
@@ -1560,6 +1586,53 @@ mod tests {
             seen[i as usize] = true;
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    fn test_v06_gamma_zero_does_not_collapse() {
+        let graph = two_rings(150, 5);
+        let flat = random_flat(300, 2, 3);
+        let start: Vec<Vec<f64>> = (0..300).map(|i| flat[2 * i..2 * i + 2].to_vec()).collect();
+        let mut p = UmapOptimParams::<f64>::default_2d();
+        p.gamma = 0.0;
+        p.n_epochs = Some(5);
+        let mut e = start.clone();
+        optimise_embedding_adam_v06(&mut e, &graph, &p, false, 11, 0).unwrap();
+        assert!(e.iter().flatten().any(|x| x.abs() > 1e-3));
+    }
+
+    #[test]
+    fn test_v06_driver_rejects_graph_of_other_length() {
+        let graph = two_rings(150, 5);
+        let p = UmapOptimParams::<f64>::default_2d();
+        for n in [299, 301] {
+            let mut e = vec![vec![0.0, 1.0]; n];
+            assert!(matches!(
+                optimise_embedding_adam_v06(&mut e, &graph, &p, false, 11, 0),
+                Err(ManifoldsError::GraphSizeMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn test_v06_zero_negatives_means_no_repulsion() {
+        // either side of `V06_SMALL_LAYOUT_MAX`: attraction alone contracts
+        for n_per in [200, 600] {
+            let graph = two_rings(n_per, 5);
+            let csr = UmapCsrGraph::from_graph(&graph).unwrap();
+            let run = |neg_sample_rate: usize| {
+                let cfg = V06Config {
+                    neg_sample_rate,
+                    ..config(100, 2 * n_per)
+                };
+                let mut e = random_flat(2 * n_per, 2, 3);
+                optimise_layout_v06(&mut e, 2, &csr, &cfg, 11, 0).unwrap();
+                assert!(e.iter().all(|x| x.is_finite()));
+                e.iter().fold(0.0f64, |s, x| s.max(x.abs()))
+            };
+            let (none, one) = (run(0), run(1));
+            assert!(none < 0.7 * one, "n = {}: {none} vs {one}", 2 * n_per);
+        }
     }
 
     #[test]

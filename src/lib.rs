@@ -140,8 +140,9 @@ pub struct UmapParams<T> {
     pub k: usize,
     /// Which optimiser to use: `"adam_parallel"` (default), `"adam"`,
     /// `"adam_v06"` (umap-learn 0.6 Adam, no densMAP), `"sgd"`,
-    /// `"sgd_parallel"`, or `"adam_mlx"` and `"adam_v06_mlx"` with the `mlx`
-    /// feature.
+    /// `"sgd_parallel"`, `"ibumap"` and `"ibumap_moments"` with the `fft_tsne`
+    /// feature (2D only, no densMAP), or `"adam_mlx"`, `"adam_v06_mlx"` and
+    /// `"ibumap_mlx"` with the `mlx` feature.
     /// `"sgd_parallel"` is lock-free (hogwild) and so not reproducible run to
     /// run with more than one thread.
     pub optimiser: String,
@@ -154,7 +155,8 @@ pub struct UmapParams<T> {
     /// Which embedding initialisation to use: `"spectral"` (default), `"pca"`,
     /// `"random"` or `"recursive"` (umap-learn 0.6).
     pub initialisation: String,
-    /// Optional initialisation range to use
+    /// Optional initialisation range to use. The `"adam_v06"` optimisers
+    /// rescale the initialisation themselves, so it has no effect there.
     pub init_range: Option<T>,
     /// Nearest neighbour parameters.
     pub nn_params: NearestNeighbourParams<T>,
@@ -289,6 +291,7 @@ where
 /// * `umap_params` - UMAP-specific parameters (bandwidth, local_connectivity,
 ///   mix_weight)
 /// * `nn_params` - Nearest neighbour parameters for nearest neighbour search.
+/// * `n_epochs` - Number of optimisation epochs (used for edge filtering).
 /// * `seed` - Random seed
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -3610,7 +3613,8 @@ where
     let mut scores = if exact {
         pca_scores(data, n_dim, false, seed)?
     } else {
-        pca_scores(data, PACMAP_NORMALISE_MAX_DIM, true, seed)?
+        let rank = PACMAP_NORMALISE_MAX_DIM.min(data.nrows());
+        pca_scores(data, rank, true, seed)?
     };
     scores.iter_mut().for_each(|row| row.truncate(n_dim));
 
@@ -5365,9 +5369,10 @@ pub struct UmapParamsGpu<T> {
     pub k: usize,
     /// Which optimiser to use: `"adam_gpu"` (default), `"adam"`, `"sgd"`,
     /// `"sgd_parallel"`, `"adam_parallel"`, `"adam_v06"` (umap-learn 0.6 Adam,
-    /// CPU), `"adam_v06_gpu"` (the same on the device), or `"adam_mlx"` and
-    /// `"adam_v06_mlx"` with the `mlx` feature. The 0.6 optimisers are
-    /// rejected for densMAP.
+    /// CPU), `"adam_v06_gpu"` (the same on the device), `"ibumap_gpu"` (2D
+    /// only), `"ibumap"` and `"ibumap_moments"` with the `fft_tsne` feature, or
+    /// `"adam_mlx"`, `"adam_v06_mlx"` and `"ibumap_mlx"` with the `mlx`
+    /// feature. The 0.6 and ibUMAP optimisers are rejected for densMAP.
     pub optimiser: String,
     /// Which GPU nearest neighbour search to use. One of `"exhaustive_gpu"`,
     /// `"ivf_gpu"`, `"nndescent_gpu"` or `"pipnn_gpu"`. Defaults to `"nndescent_gpu"`.
@@ -5600,8 +5605,8 @@ where
 ///
 /// Identical to `umap` except the kNN graph is constructed on the GPU and, with
 /// the default `"adam_gpu"` optimiser, the Adam update runs there too, as does
-/// the umap-learn 0.6 Adam with `"adam_v06_gpu"`. Graph construction and the
-/// initialisation stay on the CPU.
+/// the umap-learn 0.6 Adam with `"adam_v06_gpu"` and ibUMAP with
+/// `"ibumap_gpu"`. Graph construction and the initialisation stay on the CPU.
 ///
 /// ### Params
 ///

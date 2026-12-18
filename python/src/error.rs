@@ -60,6 +60,7 @@ impl From<ManErr> for PyErr {
             | ManifoldsError::IncorrectDim { .. }
             | ManifoldsError::PowerMustBePositive { .. }
             | ManifoldsError::NoData
+            | ManifoldsError::PcaTooManyComponents { .. }
             | ManifoldsError::NoGraphEdges
             | ManifoldsError::TooManyVertices { .. }
             | ManifoldsError::NotEnoughNeighbours { .. }

@@ -28,7 +28,7 @@ use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::training::ibumap_optimiser::*;
-use crate::training::umap_csr::{UmapCsrGraph, GRAD_CLIP_VAL, GRAD_REP_EPS};
+use crate::training::umap_csr::{check_graph_size, UmapCsrGraph, GRAD_CLIP_VAL, GRAD_REP_EPS};
 use crate::training::umap_optimiser_gpu::{umap_edge_schedule_update, HILBERT_MIN_N};
 use crate::training::umap_optimisers::UmapOptimParams;
 use crate::utils::fft2d_gpu::{Fft2dPlan, FFT2D_MAX_N, FFT2D_MIN_N};
@@ -746,6 +746,7 @@ where
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
+    check_graph_size(graph.len(), n)?;
     if embd[0].len() != 2 {
         return Err(ManifoldsError::IncorrectDim {
             n_dim: embd[0].len(),

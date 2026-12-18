@@ -132,8 +132,8 @@ panels(
 # %% [markdown]
 # Clusters: UMAP pulls apart what PCA leaves overlapping. Swiss roll: PCA shows
 # you the roll, UMAP unrolls it into one sheet. Trajectory: PCA shows you the
-# continuum, UMAP breaks it into pieces with some bleeding in between. Pick the
-# algorithm for the structure you expect.
+# continuum, UMAP bunches it into blobs, with a thin bridge left between the
+# two halves. Pick the algorithm for the structure you expect.
 
 # %% [markdown]
 # ### Pre-computed kNN graphs
@@ -249,9 +249,9 @@ panels(
 
 # %% [markdown]
 # Same layout on the clusters, since all three start from the same spectral
-# init, but ibUMAP packs each cluster tighter. On the trajectory the two halves
-# sit further apart and the branches come out thinner. The two field forms
-# agree on the picture and differ in the detail.
+# init. On the trajectory ibUMAP all but cuts the bridge between the two halves,
+# which the parallel Adam keeps. The two field forms agree on the picture and
+# differ in the detail.
 
 # %% [markdown]
 # ## densMAP
@@ -637,8 +637,7 @@ pl.DataFrame(
 # Global structure lands about where UMAP's does: the supergroups stay
 # together, the arrangement is a bit less faithful than PaCMAP's. Local
 # structure is the odd one out. NCVis keeps roughly twice the exact neighbours
-# of UMAP and PaCMAP, and the clusters come out visibly tighter. Drop the PCA
-# start and the global score collapses to nothing, with a ring of stray points
+# of UMAP and PaCMAP. Drop the PCA start and the global score collapses to nothing, with a ring of stray points
 # that 50 epochs never pull back in.
 #
 # The original NCVis start lands in between: global near 0, local unchanged. On
@@ -724,9 +723,9 @@ bench(mf.datasets.clustered(50_000)[0])
 
 # %% [markdown]
 # UMAP: against umap-learn's 0.6 default (recursive init plus Adam), our port
-# of the same thing is several times faster, and our default parallel Adam a
-# little faster still. On the legacy SGD the gap is smaller, but still there.
-# ibUMAP on the CPU runs a touch behind the parallel Adam at this size.
+# of the same thing is about 30 times faster, and our default parallel Adam runs
+# level with it. On the legacy SGD the gap is smaller, but still there.
+# ibUMAP on the CPU takes about twice as long as the parallel Adam at this size.
 # PaCMAP and LocalMAP: a fraction of the reference package's time.
 # NCVis is the slowest of ours here. The kNN search and the PCA start are a
 # rounding error; the 50 epochs of hogwild SGD are the bill.

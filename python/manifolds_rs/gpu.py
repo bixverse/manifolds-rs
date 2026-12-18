@@ -104,7 +104,8 @@ class UMAPGpu(BaseEmbedding):
             ``"adam_mlx"``, ``"adam_v06_mlx"`` and ``"ibumap_mlx"`` (search on
             wgpu, optimiser on MLX).
         randomised: Use randomised SVD for the PCA initialisation.
-        init_range: Scale of the initial coordinates.
+        init_range: Scale of the initial coordinates. No effect with the
+            ``"adam_v06"`` optimisers, which rescale the start themselves.
         seed: Fixes the initialisation and the negative sampling.
         verbose: ``0`` quiet, ``1`` normal, ``2`` detailed.
         nn_params: See `NeighbourParamsGpu`.

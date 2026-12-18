@@ -308,8 +308,8 @@ fn find_connected_components<T>(graph: &SpectralGraph<T>) -> Components {
 /// size of the components before `c`. Every component is then one contiguous
 /// block, and within it the BFS order puts neighbours close together, which
 /// keeps the gathers of the sparse products in cache. The local index of a
-/// vertex is its BFS position, so the solves see the same operator, row for
-/// row, as on the unordered graph.
+/// vertex is its BFS position, on a connected graph too, so the random start
+/// of the solver falls on other vertices than in input order.
 ///
 /// Kept are the off-diagonal, within-component edges, in their original order
 /// within each row, and degrees sum exactly those. Cross-component edges only
@@ -1199,7 +1199,8 @@ where
 ///
 /// ### Returns
 ///
-/// PC scores as `[n_samples][n_comp]`, centred.
+/// PC scores as `[n_samples][n_comp]`, centred. `PcaTooManyComponents` with
+/// fewer than two samples, or fewer samples or features than components.
 pub fn pca_scores<T>(
     data: MatRef<T>,
     n_comp: usize,
@@ -1210,6 +1211,13 @@ where
     T: ManifoldsFloat,
 {
     let (n_samples, n_features) = (data.nrows(), data.ncols());
+    if n_samples < 2 || n_comp > n_samples.min(n_features) {
+        return Err(ManifoldsError::PcaTooManyComponents {
+            n_comp,
+            n_samples,
+            n_features,
+        });
+    }
 
     // Centre the data
     let mut centred =
@@ -1892,6 +1900,19 @@ mod test_init {
         let mean1: f64 = c1.iter().sum::<f64>() / 5.0;
         let mean2: f64 = c2.iter().sum::<f64>() / 5.0;
         assert!((mean1 - mean2).abs() > 1e-3);
+    }
+
+    #[test]
+    fn test_pca_scores_rejects_too_many_components() {
+        for (n, p) in [(1, 5), (50, 1)] {
+            let data = Mat::<f64>::from_fn(n, p, |i, j| ((i * 7 + j * 3) % 11) as f64);
+            for randomised in [false, true] {
+                assert!(matches!(
+                    pca_scores(data.as_ref(), 2, randomised, 42),
+                    Err(ManifoldsError::PcaTooManyComponents { n_comp: 2, .. })
+                ));
+            }
+        }
     }
 
     #[test]

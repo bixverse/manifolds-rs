@@ -66,8 +66,8 @@ class UMAP(BaseEmbedding):
             fine structure, large ones preserve more of the global picture. A wider
             precomputed graph is cut to this, with a warning on stderr.
         metric: ``"euclidean"``/``"l2"``, ``"cosine"`` or ``"manhattan"``/``"l1"``.
-            The last needs ``ann`` to be ``"nndescent"``, ``"hnsw"`` or
-            ``"exhaustive"``.
+            The last needs ``ann`` to be ``"nndescent"``, ``"rinnd"``,
+            ``"hnsw"`` or ``"exhaustive"``.
         min_dist: How tightly points may pack in the embedding. Together with
             `spread` it fits the repulsion curve; neither is used for anything
             else.
@@ -90,7 +90,8 @@ class UMAP(BaseEmbedding):
         randomised: Use randomised SVD for the PCA initialisation. No effect
             under spectral or random init.
         init_range: Scale of the initial coordinates. ``None`` lets the core
-            pick per initialisation.
+            pick per initialisation. No effect with the ``"adam_v06"``
+            optimisers, which rescale the start themselves.
         seed: Fixes the initialisation and the negative sampling.
         verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Progress goes to
             the process stdout, not ``sys.stdout``. In Jupyter that lands in the

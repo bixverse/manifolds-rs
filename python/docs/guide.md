@@ -162,7 +162,8 @@ background thread does not block the interpreter.
 ## Reproducibility
 
 **On the CPU**, same seed, same data, same parameters gives a bit-identical
-embedding. The seed fixes the initialisation, the negative sampling and
+embedding. Two exceptions, both hogwild: `optimiser="sgd_parallel"`, and `NCVis`
+on more than one thread. The seed fixes the initialisation, the negative sampling and
 anything randomised in the neighbour build.
 
 **On the GPU, the coordinates can differ between runs at the same seed.** The
@@ -170,26 +171,28 @@ structure does not.
 
 The source is the neighbour search, not the optimiser: the GPU Adam update is
 bit-stable given a fixed graph, and the device searches are not always stable
-at scale. Two runs agree on about 99.4% of neighbour slots; where they
-disagree, the two candidates sit a median 0.4% apart in distance, and recall
-against exhaustive ground truth matches to the fourth decimal.
+at scale. On clustered data in 50 dimensions, two `"nndescent_gpu"` runs agree on
+97% of neighbour slots at 20k points and 81% at 100k. Where they disagree, the
+two candidates sit a median 0.2% apart in distance, and recall against
+exhaustive ground truth matches to within 0.001. `"ivf_gpu"` came back identical
+on the same data.
 
 What that means in practice, measured on 20k points in 50 dimensions across 12
 clusters, two runs at the same seed:
 
 - k-means on either embedding recovers the *same* partition. Adjusted Rand
   index between the two clusterings: 1.0000.
-- Cluster separation matches: silhouette 0.849 versus 0.858.
+- Cluster separation matches: silhouette 0.895 versus 0.897.
 - Individual points can swap places within a dense cluster, so
   point-for-point neighbour lists are not identical.
 
-On a swiss roll, both runs came back bit-identical and preserved the manifold
-equally (0.623 versus 0.628). So it is data-dependent rather than guaranteed
-either way.
+On a swiss roll of 5000 points, both runs came back bit-identical. So it is
+data-dependent rather than guaranteed either way.
 
 If you need the coordinates themselves to be reproducible, use the CPU
-estimators, or build the graph once with `knn_graph` and hand it in. Do not turn a plot into a figure and expect the pixels back; do rely on the
-clusters, the branches and the separations being there.
+estimators, or build the graph once with `knn_graph` and hand it in. Do not turn
+a plot into a figure and expect the pixels back; do rely on the clusters,
+the branches and the separations being there.
 
 Across dtypes reproducibility does not hold either way: float32 and float64
 runs of the same configuration will differ, as they should.
@@ -202,7 +205,11 @@ search to float32, so float64 runs differ too. 0.6.1 fixed the automatic `t` of
 `PHATE` and `DiffusionMaps` from 5000 points up, and moved it to float64, so
 those runs differ from 0.6.0 unless `t` is pinned. 0.7.0 changed the fuzzy
 graph bandwidth, the IVF and NN-Descent graphs and the k-means behind the
-spectral landmarks, so every estimator differs from 0.6.x at the same seed.
+spectral landmarks, so every estimator differs from 0.6.x at the same seed. 0.9.0 made the
+spectral initialisation converge on large data, which moves everything that
+uses it. 0.10.0 rewrote the edge and negative sampling of the UMAP Adam
+optimisers and drops them to 200 epochs above 10,000 samples, so UMAP and
+densMAP differ from 0.9.x.
 
 ## Errors
 
