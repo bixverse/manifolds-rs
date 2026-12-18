@@ -48,6 +48,7 @@ nav:
       - UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis: vignettes/umap_pacmap.ipynb
       - PHATE and diffusion maps: vignettes/phate_diffusion.ipynb
       - GPU acceleration: vignettes/gpu.ipynb
+      - Every method on MNIST: vignettes/mnist.ipynb
   - AnnData / scanpy: anndata.md
   - Guide: guide.md
   - API reference:
