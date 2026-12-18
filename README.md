@@ -135,8 +135,8 @@ Apple Silicon only. The `mlx` feature drives Metal through
 hand-written Metal kernels for the UMAP/densMAP Adam update, ibUMAP and the
 three-kernel FFT t-SNE, and the MLX kNN indices from ann-search-rs.
 
-On an M1 Max the MLX kNN search is 1.3x to 3.2x faster than wgpu at equal
-recall, more at higher input dimension, and `"ivf_mlx"` is very fast indeed.
+On an M1 Max the MLX kNN search beats wgpu at equal recall: 1.2x to 3.4x for
+exhaustive and IVF, up to 1.5x for NN-Descent, which is level at 32 dimensions.
 The optimisers tie: UMAP's Adam and the three-kernel FFT t-SNE run level with
 wgpu from 100k to 1m points. The
 [benchmarks](https://github.com/bixverse/manifolds-rs/blob/main/docs/benchmarks_mlx.md)

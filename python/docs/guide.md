@@ -171,9 +171,11 @@ structure does not.
 
 The source is the neighbour search, not the optimiser: the GPU Adam update is
 bit-stable given a fixed graph, and the device searches are not always stable
-at scale. Two runs agree on about 99.4% of neighbour slots; where they
-disagree, the two candidates sit a median 0.4% apart in distance, and recall
-against exhaustive ground truth matches to the fourth decimal.
+at scale. On clustered data in 50 dimensions, two `"nndescent_gpu"` runs agree on
+97% of neighbour slots at 20k points and 81% at 100k. Where they disagree, the
+two candidates sit a median 0.2% apart in distance, and recall against
+exhaustive ground truth matches to within 0.001. `"ivf_gpu"` came back identical
+on the same data.
 
 What that means in practice, measured on 20k points in 50 dimensions across 12
 clusters, two runs at the same seed:

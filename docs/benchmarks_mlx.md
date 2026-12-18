@@ -4,16 +4,17 @@ Both backends drive the same Metal GPU. wgpu goes through CubeCL and WGSL, MLX
 through mlx-c with MLX ops plus hand-written Metal kernels. The question here is
 simple: on a Mac, which one should you pick for which stage?
 
-Short answer: MLX for the kNN search, either for the UMAP and t-SNE optimisers.
-And if you have MLX, have a look at `"ivf_mlx"`: it is very fast.
+Short answer: MLX for the kNN search, unless you run NN-Descent in few
+dimensions, where the two are level. Either for the UMAP and t-SNE optimisers.
 
 ## Setup
 
 - Apple M1 Max (8 performance + 2 efficiency cores, 32-core GPU), 64 GB,
-  macOS 26.6.2, mlx-c 0.7.0 (MLX 0.32.3), 10 rayon threads for the CPU column.
+  macOS 27.0.1, mlx-c 0.7.0 (MLX 0.32.3), 10 rayon threads for the CPU column.
+- manifolds-rs 0.13.0 with ann-search-rs 0.15.0.
 - Only the stage itself is timed: no graph construction, no host conversion.
   The first run of each backend pays shader compilation, hence best-of.
-- Quiet machine: every other session on it held builds for the duration.
+- Quiet machine for the reported runs.
 
 The kNN search and the optimisers run on different data, because they ask
 different questions:
@@ -25,9 +26,7 @@ different questions:
 - **Optimisers:** five clusters in 32 dimensions (`create_diagnostic_data`),
   one shared kNN graph and one shared random initialisation per size. UMAP:
   Adam, 500 epochs. t-SNE: three-kernel FFT, 1000 epochs, perplexity 30, CPU
-  column is `fft_tsne` plus rayon, measured while that still ran on FFTW; the
-  rustfft build is within 2% in `f32` on 100-epoch runs. Three runs per
-  backend, best reported.
+  column is `fft_tsne` plus rayon. Three runs per backend, best reported.
 
 Separation (smallest centroid distance over mean within-cluster spread) is
 printed for every optimiser run as a check that the backends converge to
@@ -40,41 +39,44 @@ Times are wgpu / MLX, speed-up of MLX in brackets.
 
 | n | d | exhaustive | IVF | NN-Descent |
 |---|---|---|---|---|
-| 100k | 32 | 0.74 / 0.41 s (1.8x) | 0.22 / 0.17 s (1.3x) | 0.45 / 0.31 s (1.5x) |
-| 100k | 128 | 1.99 / 0.67 s (3.0x) | 0.66 / 0.33 s (2.0x) | 1.27 / 0.86 s (1.5x) |
-| 100k | 256 | 3.66 / 1.14 s (3.2x) | 1.30 / 0.56 s (2.3x) | 2.08 / 1.41 s (1.5x) |
-| 500k | 32 | 14.88 / 8.72 s (1.7x) | 2.26 / 1.26 s (1.8x) | 2.51 / 1.88 s (1.3x) |
-| 500k | 128 | 45.10 / 15.57 s (2.9x) | 5.35 / 3.03 s (1.8x) | 7.80 / 5.35 s (1.5x) |
-| 500k | 256 | 85.40 / 26.72 s (3.2x) | 9.50 / 5.80 s (1.6x) | 13.23 / 8.49 s (1.6x) |
-| 1m | 32 | 56.88 / 44.01 s (1.3x) | 7.21 / 3.42 s (2.1x) | 5.54 / 4.27 s (1.3x) |
-| 1m | 128 | 180.75 / 78.10 s (2.3x) | 14.88 / 8.89 s (1.7x) | 16.80 / 11.51 s (1.5x) |
-| 1m | 256 | 337.03 / 128.41 s (2.6x) | 25.76 / 17.16 s (1.5x) | 27.62 / 17.82 s (1.5x) |
+| 100k | 32 | 0.74 / 0.45 s (1.7x) | 0.18 / 0.15 s (1.2x) | 0.21 / 0.19 s (1.1x) |
+| 100k | 128 | 1.98 / 0.72 s (2.8x) | 0.38 / 0.28 s (1.4x) | 0.64 / 0.49 s (1.3x) |
+| 100k | 256 | 3.62 / 1.07 s (3.4x) | 0.71 / 0.50 s (1.4x) | 1.13 / 0.76 s (1.5x) |
+| 500k | 32 | 14.88 / 9.29 s (1.6x) | 1.95 / 1.14 s (1.7x) | 1.07 / 1.10 s (1.0x) |
+| 500k | 128 | 45.09 / 16.79 s (2.7x) | 3.68 / 2.85 s (1.3x) | 4.03 / 2.93 s (1.4x) |
+| 500k | 256 | 85.13 / 27.36 s (3.1x) | 6.33 / 5.45 s (1.2x) | 6.78 / 4.58 s (1.5x) |
+| 1m | 32 | 56.97 / 49.37 s (1.2x) | 6.51 / 3.12 s (2.1x) | 2.28 / 2.42 s (0.9x) |
+| 1m | 128 | 176.86 / 84.37 s (2.1x) | 11.71 / 8.43 s (1.4x) | 8.63 / 6.25 s (1.4x) |
+| 1m | 256 | 336.57 / 135.48 s (2.5x) | 19.79 / 16.89 s (1.2x) | 13.93 / 9.53 s (1.5x) |
 
-Recall against exact, identical on both backends to within 0.014:
+Recall against exact, MLX column; wgpu is within 0.015 of it everywhere:
 
 | n | d | IVF | NN-Descent |
 |---|---|---|---|
-| 100k | 32 / 128 / 256 | 0.9999 / 0.9994 / 0.9995 | 0.998 / 0.978 / 0.953 |
-| 500k | 32 / 128 / 256 | 0.996 / 0.968 / 0.961 | 0.995 / 0.878 / 0.76 |
-| 1m | 32 / 128 / 256 | 0.993 / 0.934 / 0.914 | 0.991 / 0.789 / 0.62 to 0.63 |
+| 100k | 32 / 128 / 256 | 1.000 / 1.000 / 0.999 | 0.976 / 0.833 / 0.738 |
+| 500k | 32 / 128 / 256 | 0.996 / 0.975 / 0.971 | 0.925 / 0.568 / 0.429 |
+| 1m | 32 / 128 / 256 | 0.993 / 0.934 / 0.915 | 0.894 / 0.447 / 0.316 |
 
-MLX wins every cell. Exhaustive search is a GEMM, MLX's GEMM is very good, and
-the lead grows with the dimension: 1.3x to 1.8x at 32 dimensions, 2.6x to 3.2x
-at 256. The wgpu exhaustive at 1m and 256 dimensions takes well over five
-minutes per run, so don't.
+MLX wins exhaustive search and IVF in every cell. Exhaustive search is a GEMM,
+MLX's GEMM is very good, and the lead grows with the dimension: 1.2x to 1.7x at
+32 dimensions, 2.5x to 3.4x at 256. The wgpu exhaustive at 1m and 256 dimensions
+takes well over five minutes per run, so don't. NN-Descent is level at 32
+dimensions, and MLX pulls ahead by up to 1.5x from there.
 
-**IVF on MLX is the standout.** It is the fastest search on MLX in every cell
-here, and on real data it is fast as well: on a 2.9m-cell single-cell
+**Look at `"ivf_mlx"`.** NN-Descent is the faster search on MLX at 1m, but IVF
+keeps its recall: 0.99 at 1m and 32 dimensions, 0.92 at 256, where NN-Descent
+drops to 0.32. On real data it is fast as well: on a 2.9m-cell single-cell
 PCA (Tahoe-100M, 32 PCs) ann-search-rs reaches 0.95 recall with `ivf_mlx` in
 4.7 s, against 9.3 to 9.5 s for NN-Descent on either GPU backend (see
 `benchmarks_single_cell.md` in ann-search-rs). If you have the MLX build, pass
-`"ivf_mlx"` as the ANN type and see. Its recall at the default
-`n_probes = sqrt(n_list)` drops with dimension and n (0.91 at 1m and 256
-dimensions); raise `n_probes` to buy it back.
+`"ivf_mlx"` as the ANN type and see. Raise `n_probes`, by default
+`sqrt(n_list)`, to buy back recall.
 
-NN-Descent stays the default on both GPU backends and IVF is the opt-in. On
-wgpu the two are close on the real data. The section below is why NN-Descent's
-low recall on the 256-dimensional blobs is not a problem for the embedding.
+NN-Descent stays the default on both GPU backends and IVF is the opt-in. The
+blobs are close to a worst case for it: on 500k real cells (32 PCs), recall at
+the same defaults is 0.989 for `"nndescent_mlx"`, 0.996 for the CPU
+`"nndescent"` and 1.000 for `"ivf_mlx"`. The section below is why the low recall
+on the 256-dimensional blobs is not a problem for the embedding.
 
 ### Low recall, close neighbours
 
@@ -96,22 +98,22 @@ initialisation and seed, is the noise floor.
 
 | n | graph | recall | distance ratio, mean / median | purity | separation |
 |---|---|---|---|---|---|
-| 100k | exhaustive | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 13.67 |
-| 100k | exhaustive, seed 2 | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 13.74 |
-| 100k | IVF | 0.9995 | 1.0000 / 1.0000 | 1.0000 | 13.87 |
-| 100k | NN-Descent | 0.9522 | 1.0005 / 1.0000 | 1.0000 | 13.65 |
-| 500k | exhaustive | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 14.67 |
-| 500k | exhaustive, seed 2 | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 14.23 |
-| 500k | IVF | 0.9609 | 1.0004 / 1.0000 | 1.0000 | 14.65 |
-| 500k | NN-Descent | 0.7647 | 1.0028 / 1.0023 | 1.0000 | 15.10 |
+| 100k | exhaustive | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 62.22 |
+| 100k | exhaustive, seed 2 | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 65.28 |
+| 100k | IVF | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 62.50 |
+| 100k | NN-Descent | 0.7379 | 1.0037 / 1.0030 | 1.0000 | 60.61 |
+| 500k | exhaustive | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 66.79 |
+| 500k | exhaustive, seed 2 | 1.0000 | 1.0000 / 1.0000 | 1.0000 | 66.49 |
+| 500k | IVF | 0.9694 | 1.0003 / 1.0000 | 1.0000 | 67.45 |
+| 500k | NN-Descent | 0.4294 | 1.0105 / 1.0101 | 1.0000 | 66.25 |
 
-At 0.76 recall NN-Descent's neighbours are on average 0.3% further away than
+At 0.43 recall NN-Descent's neighbours are on average 1% further away than
 the exact ones, and the layout keeps every point with its cluster. Two caveats,
 so nobody reads more into this than is there: the blobs are synthetic and well
 separated, so purity sits at 1.0 for every graph and cannot tell them apart
 beyond cluster membership. And a noise floor of two seeds is thin: NN-Descent's
-separation of 15.10 sits just outside the exhaustive 14.23 to 14.67, which is
-not a difference either way.
+separation sits just below the two exhaustive runs at both sizes, by less than
+those two differ at 100k, which is too close to call.
 
 ## UMAP optimiser
 
@@ -122,30 +124,31 @@ not a difference either way.
 | 1m | 8.59 s | 1.83 s | 1.75 s | 1.0x |
 
 A dead heat. Both GPU paths are about 5x faster than parallel Adam on the CPU,
-and within 5% of each other. These are the 0.13.0 optimisers, measured on macOS
-27.0.1; the other tables are older.
+and within 5% of each other.
 
 ## t-SNE optimiser
 
 | n | CPU | wgpu | MLX | MLX vs wgpu |
 |---|---|---|---|---|
-| 100k | 6.37 s | 1.84 s | 1.79 s | 1.0x |
-| 500k | 24.10 s | 6.67 s | 6.89 s | 1.0x |
-| 1m | 48.96 s | 13.71 s | 13.64 s | 1.0x |
+| 100k | 6.86 s | 1.86 s | 1.82 s | 1.0x |
+| 500k | 25.92 s | 6.68 s | 6.61 s | 1.0x |
+| 1m | 48.19 s | 13.67 s | 13.56 s | 1.0x |
 
-Level again.
+Level again, on best-of-three. At 1m single MLX runs sometimes took 20 to 25 s,
+where wgpu never went above 15.5 s.
 
 ## Verdict
 
 | Stage | Pick |
 |---|---|
-| kNN | MLX, 1.3x to 3.2x over wgpu, more at higher dimension; try `"ivf_mlx"` |
+| kNN, exhaustive and IVF | MLX, 1.2x to 3.4x over wgpu; try `"ivf_mlx"` |
+| kNN, NN-Descent | either at 32 dimensions, MLX above (up to 1.5x) |
 | UMAP / densMAP optimiser | either |
 | t-SNE / DREAMS optimiser | either |
 
 The two mix freely: `tsne_gpu` and `dreams_gpu` take `"fft_3k_mlx"`, and any
 entry point takes a precomputed kNN graph, so an MLX search can feed the wgpu
-optimiser. Skipping MLX costs nothing on the optimisers and 1.3x to 3.2x on the
+optimiser. Skipping MLX costs nothing on the optimisers and up to 3.4x on the
 search.
 
 ## Rerunning
