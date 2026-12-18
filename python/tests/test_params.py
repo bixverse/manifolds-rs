@@ -167,19 +167,12 @@ def _umap_epochs(est: mf.UMAP, n_samples: int) -> int | None:
     return (est._params(n_samples)["optim_params"] or {}).get("n_epochs")
 
 
-@pytest.mark.parametrize("cls", [mf.UMAP, mf.DensMAP])
-@pytest.mark.parametrize("optimiser", ["sgd", "sgd_parallel"])
-def test_sgd_drops_to_200_epochs_above_10k(cls: type[mf.UMAP], optimiser: str) -> None:
-    est = cls(optimiser=optimiser)
-    assert _umap_epochs(est, 10_000) is None
-    assert _umap_epochs(est, 10_001) == 200
+@pytest.mark.parametrize("optimiser", ["sgd", "adam_parallel", "adam_v06"])
+def test_unset_epochs_leave_the_crate_size_rule(optimiser: str) -> None:
+    assert _umap_epochs(mf.UMAP(optimiser=optimiser), 1_000_000) is None
 
 
-def test_adam_keeps_the_crate_default_at_any_size() -> None:
-    assert _umap_epochs(mf.UMAP(), 1_000_000) is None
-
-
-def test_explicit_epochs_beat_the_size_rule() -> None:
+def test_explicit_epochs_are_passed_through() -> None:
     assert _umap_epochs(mf.UMAP(optimiser="sgd", n_epochs=500), 1_000_000) == 500
 
 

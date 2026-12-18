@@ -168,7 +168,7 @@ fn densmap_integration_01_original_radii_are_informative() {
         "kmknn".to_string(),
         &params.graph_params,
         &nn_params,
-        params.optim_params.n_epochs,
+        params.optim_params.epochs(data.nrows()),
         42,
         0,
     )

@@ -28,7 +28,8 @@ use std::time::Instant;
 
 use cubecl::wgpu::WgpuDevice;
 use faer::Mat;
-use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use rayon::prelude::*;
 
 use manifolds_rs::prelude::*;
 use manifolds_rs::training::ibumap_optimiser::{ibfft_field, IbumapField, IBFFT_MAX_BOXES_CPU};
@@ -147,6 +148,55 @@ fn knn_cached(data: &Mat<f32>, tag: &str) -> (Vec<Vec<usize>>, Vec<Vec<f32>>) {
 // Tests //
 ///////////
 
+/// Nodes sampled for the kNN preservation score.
+const N_QUALITY: usize = 5_000;
+
+/// Fraction of the input kNN of `N_QUALITY` sampled nodes that are among
+/// their `K` nearest neighbours in the embedding (exhaustive 2D search).
+///
+/// ### Params
+///
+/// * `embd` - Embedding `[n][2]`
+/// * `knn` - Input kNN indices
+///
+/// ### Returns
+///
+/// Preservation in `[0, 1]`.
+fn knn_preservation(embd: &[Vec<f32>], knn: &[Vec<usize>]) -> f64 {
+    let n = embd.len();
+    let mut rng = StdRng::seed_from_u64(0);
+    let sample: Vec<usize> = (0..N_QUALITY.min(n))
+        .map(|_| rng.random_range(0..n))
+        .collect();
+    let (hits, total) = sample
+        .par_iter()
+        .map(|&i| {
+            // running top K, sorted ascending by distance
+            let mut top: Vec<(f32, usize)> = Vec::with_capacity(K + 1);
+            for (j, p) in embd.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let (a, b) = (p[0] - embd[i][0], p[1] - embd[i][1]);
+                let d = a * a + b * b;
+                if top.len() == K && d >= top[K - 1].0 {
+                    continue;
+                }
+                let at = top.partition_point(|x| x.0 <= d);
+                top.insert(at, (d, j));
+                top.truncate(K);
+            }
+            let truth: Vec<usize> = knn[i].iter().copied().filter(|&j| j != i).collect();
+            let hits = truth
+                .iter()
+                .filter(|j| top.iter().any(|x| x.1 == **j))
+                .count();
+            (hits, truth.len())
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    hits as f64 / total as f64
+}
+
 /// End-to-end UMAP on a row sample with one optimiser; prints the stage
 /// times and writes the embedding.
 #[test]
@@ -170,8 +220,9 @@ fn ibumap_pipeline() {
     drop(raw);
 
     let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
+    let knn_idx = knn.0.clone();
     let optim = UmapOptimParams::<f32> {
-        n_epochs: epochs,
+        n_epochs: Some(epochs),
         ..UmapOptimParams::default_2d()
     };
     let defaults = UmapParamsGpu::<f32>::default();
@@ -227,6 +278,40 @@ fn ibumap_pipeline() {
             0,
         )
         .unwrap(),
+        "adam_v06_gpu" => {
+            manifolds_rs::training::umap_optimiser_v06_gpu::optimise_embedding_adam_v06_gpu(
+                &mut embd,
+                &graph_adj,
+                &optim,
+                false,
+                device.clone().into(),
+                seed as u64,
+                0,
+            )
+            .unwrap()
+        }
+        #[cfg(mlx_available)]
+        "adam_mlx" => manifolds_rs::mlx::umap_optimiser_mlx::optimise_embedding_adam_mlx(
+            &mut embd,
+            &graph_adj,
+            &optim,
+            None,
+            seed as u64,
+            0,
+        )
+        .unwrap(),
+        #[cfg(mlx_available)]
+        "adam_v06_mlx" => {
+            manifolds_rs::mlx::umap_optimiser_v06_mlx::optimise_embedding_adam_v06_mlx(
+                &mut embd,
+                &graph_adj,
+                &optim,
+                false,
+                seed as u64,
+                0,
+            )
+            .unwrap()
+        }
         "ibumap" | "ibumap_moments" => {
             let field = if opt == "ibumap" {
                 IbumapField::Displacement
@@ -256,6 +341,7 @@ fn ibumap_pipeline() {
         other => panic!("unknown IB_OPT {other}"),
     }
     println!("optimiser {opt}: {:.2?}", t.elapsed());
+    println!("kNN preservation: {:.4}", knn_preservation(&embd, &knn_idx));
     println!(
         "{opt}: graph+init+optimiser {:.2?} (n = {n}, seed {seed})",
         start.elapsed()
@@ -267,6 +353,51 @@ fn ibumap_pipeline() {
     // row sample, so the caller can line the embedding up with the data
     let idx: Vec<f32> = rows_idx.iter().map(|&i| i as f32).collect();
     write_npy_f32(&format!("{out}.rows.npy"), &idx, n, 1);
+}
+
+/// Full UMAP through the public entry points, one optimiser per run, from a
+/// cached kNN graph: `umap_gpu` for the wgpu optimisers, `umap` for the rest.
+/// Defaults throughout, bar `IB_INIT_METHOD` (default `spectral`). Prints the
+/// time from graph to embedding and writes the embedding.
+#[test]
+#[ignore]
+fn umap_end_to_end() {
+    let path = env_or("IB_DATA", "");
+    let (raw, rows, cols) = read_npy_f32(&shellexpand(&path));
+    let seed: usize = env_or("IB_SEED", "42").parse().unwrap();
+    let opt = env_or("IB_OPT", "adam_parallel");
+    let init = env_or("IB_INIT_METHOD", "spectral");
+    let data = Mat::<f32>::from_fn(rows, cols, |i, j| raw[i * cols + j]);
+    drop(raw);
+
+    let knn = knn_cached(&data, &env_or("IB_ANN", "ivf_mlx"));
+    let knn_idx = knn.0.clone();
+    let knn = (env_or("IB_PRECOMP", "1") == "1").then_some(knn);
+    let t = Instant::now();
+    let embd = if opt.ends_with("_gpu") {
+        let params = UmapParamsGpu::<f32> {
+            optimiser: opt.clone(),
+            initialisation: init.clone(),
+            ..UmapParamsGpu::default()
+        };
+        umap_gpu(data.as_ref(), knn, &params, WgpuDevice::default().into(), seed, 1).unwrap()
+    } else {
+        let params = UmapParams::<f32> {
+            optimiser: opt.clone(),
+            initialisation: init.clone(),
+            ..UmapParams::default()
+        };
+        umap(data.as_ref(), knn, &params, seed, 1).unwrap()
+    };
+    let secs = t.elapsed().as_secs_f64();
+    // the entry points return [n_dim][n]
+    let embd: Vec<Vec<f32>> = (0..rows).map(|i| vec![embd[0][i], embd[1][i]]).collect();
+    let pres = knn_preservation(&embd, &knn_idx);
+    println!("RESULT opt={opt} init={init} n={rows} secs={secs:.2} knn_pres={pres:.4}");
+
+    let out = env_or("IB_OUT", "/tmp/umap_embd.npy");
+    let flat: Vec<f32> = embd.iter().flatten().copied().collect();
+    write_npy_f32(&out, &flat, rows, 2);
 }
 
 /// Repulsive field of a fixed embedding, both forms, for the check against

@@ -24,6 +24,7 @@
 use cubecl::prelude::*;
 use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
+use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::training::ibumap_optimiser::*;
@@ -254,9 +255,8 @@ pub fn ibumap_hadamard<F: Float + CubeElement + LaunchArg>(
 /// * `field_im` - Convolved grid, `F_y` `[n_fft^2]`
 /// * `box_id` - Box per point `[n]`
 /// * `node_edge_offsets` - CSR row pointers `[n + 1]`
-/// * `csr_edge_idx` - Edge index per CSR entry `[2 * n_edges]`
-/// * `csr_other_node` - Other endpoint per CSR entry `[2 * n_edges]`
-/// * `epoch_of_next_sample` - Edge sampling cursors `[n_edges]`
+/// * `csr_other_node` - Other endpoint per CSR entry `[n_entries]`
+/// * `epoch_of_next_sample` - Sampling cursor per CSR entry `[n_entries]`
 /// * `rep_weight` - Repulsion weight `e_i` per point `[n]`
 /// * `damp` - Attraction damping per point `[n]`
 /// * `ext_partial` - Output per-cube `[min, max]` over both coordinates of
@@ -273,6 +273,9 @@ pub fn ibumap_hadamard<F: Float + CubeElement + LaunchArg>(
 /// * `norm_eps` - Guard on the norm in the clip
 /// * `wg` - Workgroup width; comptime
 /// * `log2_wg` - `log2(wg)`; comptime
+/// * `plane_rows` - Walk the CSR one row per plane, lanes striding the row's
+///   entries, so the CSR reads coalesce; comptime. Needs a fixed plane size
+///   dividing `wg`
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
@@ -282,7 +285,6 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
     field_im: &Tensor<F>,
     box_id: &Tensor<u32>,
     node_edge_offsets: &Tensor<u32>,
-    csr_edge_idx: &Tensor<u32>,
     csr_other_node: &Tensor<u32>,
     epoch_of_next_sample: &Tensor<F>,
     rep_weight: &Tensor<F>,
@@ -301,6 +303,7 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
     norm_eps: F,
     #[comptime] wg: u32,
     #[comptime] log2_wg: u32,
+    #[comptime] plane_rows: bool,
 ) {
     let mut sh_lo = Shared::<[F]>::new_slice(wg as usize);
     let mut sh_hi = Shared::<[F]>::new_slice(wg as usize);
@@ -313,16 +316,57 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
     // neutral elements; f32 range covers any embedding
     let mut lo = F::new(3.0e38_f32);
     let mut hi = F::new(-3.0e38_f32);
+    let mut xi = zero;
+    let mut yi = zero;
     if i < n {
-        let xi = pos_in[(2u32 * i) as usize];
-        let yi = pos_in[(2u32 * i + 1u32) as usize];
-
-        let mut ax = zero;
-        let mut ay = zero;
+        xi = pos_in[(2u32 * i) as usize];
+        yi = pos_in[(2u32 * i + 1u32) as usize];
+    }
+    let mut ax = zero;
+    let mut ay = zero;
+    if plane_rows {
+        // one row at a time per plane: the lanes stride the row's entries so
+        // the CSR reads are coalesced, and lane r keeps row r
+        let lane = UNIT_POS_PLANE;
+        let row0 = i - lane;
+        for r in 0..PLANE_DIM {
+            let row = row0 + r;
+            if row >= n {
+                break;
+            }
+            let rx = plane_shuffle(xi, r);
+            let ry = plane_shuffle(yi, r);
+            let mut sx = zero;
+            let mut sy = zero;
+            let end = node_edge_offsets[(row + 1u32) as usize];
+            let mut p = node_edge_offsets[row as usize] + lane;
+            while p < end {
+                if epoch_of_next_sample[p as usize] <= epoch_f {
+                    let j = csr_other_node[p as usize];
+                    let dx = rx - pos_in[(2u32 * j) as usize];
+                    let dy = ry - pos_in[(2u32 * j + 1u32) as usize];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > zero {
+                        let pb = F::powf(d2, b);
+                        let g = -two_ab * (pb / d2) / (a * pb + one);
+                        sx += alpha * F::max(F::min(g * dx, clip), -clip);
+                        sy += alpha * F::max(F::min(g * dy, clip), -clip);
+                    }
+                }
+                p += PLANE_DIM;
+            }
+            let tx = plane_sum(sx);
+            let ty = plane_sum(sy);
+            if lane == r {
+                ax = tx;
+                ay = ty;
+            }
+        }
+    } else if i < n {
         let end = node_edge_offsets[(i + 1u32) as usize];
         let mut p = node_edge_offsets[i as usize];
         while p < end {
-            if epoch_of_next_sample[csr_edge_idx[p as usize] as usize] <= epoch_f {
+            if epoch_of_next_sample[p as usize] <= epoch_f {
                 let j = csr_other_node[p as usize];
                 let dx = xi - pos_in[(2u32 * j) as usize];
                 let dy = yi - pos_in[(2u32 * j + 1u32) as usize];
@@ -336,7 +380,9 @@ pub fn ibumap_update<F: Float + CubeElement + LaunchArg>(
             }
             p += 1u32;
         }
+    }
 
+    if i < n {
         let bx = box_id[i as usize];
         let o = (nb + bx / nb) * n_fft + nb + bx % nb;
         let s = alpha * rep_weight[i as usize];
@@ -630,13 +676,11 @@ struct IbState<T: ManifoldsFloatGpu> {
     box_id: GpuTensor<u32>,
     /// CSR row pointers `[n + 1]`
     offsets: GpuTensor<u32>,
-    /// Edge index per CSR entry `[2 * n_edges]`
-    edge_idx: GpuTensor<u32>,
-    /// Other endpoint per CSR entry `[2 * n_edges]`
+    /// Other endpoint per CSR entry `[n_edges]`
     other: GpuTensor<u32>,
-    /// Sampling period per edge `[n_edges]`
+    /// Sampling period per CSR entry `[n_edges]`
     epochs_per_sample: GpuTensor<T>,
-    /// Sampling cursor per edge `[n_edges]`
+    /// Sampling cursor per CSR entry `[n_edges]`
     next_sample: GpuTensor<T>,
     /// Repulsion weight per point `[n]`
     rep_weight: GpuTensor<T>,
@@ -646,7 +690,7 @@ struct IbState<T: ManifoldsFloatGpu> {
     ext_partial: GpuTensor<T>,
     /// Number of points
     n: usize,
-    /// Number of undirected edges
+    /// Number of CSR entries, each its own edge
     n_edges: usize,
     /// Workgroup width, a power of two
     wg: u32,
@@ -698,6 +742,7 @@ where
     T: ManifoldsFloatGpu,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -709,16 +754,32 @@ where
     let verbosity = parse_verbosity_level(verbose);
 
     let order = (n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
-    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
+    let rank = order.as_ref().map(|order| {
+        let mut rank = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        rank
+    });
+    // one entry per directed edge, built in parallel: with symmetric weights
+    // the two cursors of an edge tick together, so the samples match the
+    // CPU's undirected edges, and the cursor index is the entry index
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        let old = order.as_ref().map_or(i, |o| o[i]);
+        let rank = rank.as_deref();
+        graph[old]
+            .iter()
+            .map(move |&(j, w)| (rank.map_or(j, |r| r[j]), w))
+    })?;
+    drop(rank);
     let degrees: Vec<T> = (0..n)
+        .into_par_iter()
         .map(|i| {
             let (s, e) = (
                 csr.node_edge_offsets[i] as usize,
                 csr.node_edge_offsets[i + 1] as usize,
             );
-            csr.csr_edge_idx[s..e]
-                .iter()
-                .fold(T::zero(), |acc, &k| acc + csr.mu[k as usize])
+            csr.mu[s..e].iter().fold(T::zero(), |acc, &w| acc + w)
         })
         .collect();
     let (rep_weight, damp) = ibfft_point_weights(&degrees, params.neg_sample_rate);
@@ -748,8 +809,7 @@ where
         pos_b: GpuTensor::empty(vec![2 * n], &client)?,
         box_id: GpuTensor::empty(vec![n], &client)?,
         offsets: GpuTensor::from_slice(&csr.node_edge_offsets, vec![n + 1], &client)?,
-        edge_idx: GpuTensor::from_slice(&csr.csr_edge_idx, vec![2 * csr.n_edges], &client)?,
-        other: GpuTensor::from_slice(&csr.csr_other_node, vec![2 * csr.n_edges], &client)?,
+        other: GpuTensor::from_slice(&csr.csr_other_node, vec![csr.n_edges], &client)?,
         epochs_per_sample: GpuTensor::from_slice(
             &csr.epochs_per_sample,
             vec![csr.n_edges],
@@ -769,10 +829,10 @@ where
 
     let f = |v: f64| T::from_f64(v).unwrap();
     let two_ab = f(2.0) * params.a * params.b;
-    let n_epochs_t = f(params.n_epochs as f64);
+    let n_epochs_t = f(n_epochs as f64);
     let mut grid: Option<IbGrid<T>> = None;
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         if epoch > 0 {
             let ext = st.ext_partial.clone().read(&client)?;
             (lo, hi) = ext
@@ -810,7 +870,6 @@ where
                 g.g_im.into_tensor_arg(),
                 st.box_id.into_tensor_arg(),
                 st.offsets.into_tensor_arg(),
-                st.edge_idx.into_tensor_arg(),
                 st.other.into_tensor_arg(),
                 st.next_sample.into_tensor_arg(),
                 st.rep_weight.into_tensor_arg(),
@@ -829,6 +888,7 @@ where
                 f(IBFFT_NORM_EPS),
                 wg,
                 wg.trailing_zeros(),
+                plane_partitions(wg, &limits).is_some(),
             );
             umap_edge_schedule_update::launch_unchecked::<T>(
                 &client,
@@ -843,13 +903,12 @@ where
         }
         std::mem::swap(&mut st.pos_a, &mut st.pos_b);
 
-        if verbosity.normal_verbosity()
-            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == n_epochs)
         {
             println!(
                 "  Epoch {}/{} | span = {:.1} | n_boxes = {}",
                 epoch + 1,
-                params.n_epochs,
+                n_epochs,
                 hi - lo,
                 g.n_boxes
             );
@@ -909,7 +968,7 @@ mod tests {
         let (start, graph) = two_clusters(2_000);
         for epochs in [1usize, 5] {
             let params = UmapOptimParams::<f32> {
-                n_epochs: epochs,
+                n_epochs: Some(epochs),
                 ..UmapOptimParams::default_2d()
             };
             let mut cpu = start.clone();

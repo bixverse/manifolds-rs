@@ -1,8 +1,8 @@
 //! GPU-accelerated UMAP Adam optimiser. Mirrors
 //! `optimise_embedding_adam_parallel` but device-resident throughout: state is
-//! uploaded once, three kernels run per epoch (gradient accumulation, Adam
-//! moment update and step, edge-schedule advancement) and the embedding is
-//! read back once at the end.
+//! uploaded once, the gradient accumulation on stateless edge sampling runs
+//! per epoch (one launch per negative-target window), then the Adam step, and
+//! the embedding is read back once at the end.
 
 #![allow(missing_docs)] // cubecl weirdness
 
@@ -170,21 +170,19 @@ pub(crate) fn sync_client(client: &Client) -> Result<(), ManifoldsError> {
 ///
 /// * `n` - Number of nodes
 /// * `n_dim` - Embedding dimensionality
-/// * `n_edges` - Number of unique undirected edges
 /// * `wg` - Resolved workgroup size
 /// * `limits` - Device limits for the target device
 ///
 /// ### Returns
 ///
-/// `(node grid, element grid, edge grid)` on success, or the limit breach that
+/// `(node grid, element grid)` on success, or the limit breach that
 /// would otherwise have made a kernel silently do nothing.
 fn plan_grids(
     n: usize,
     n_dim: usize,
-    n_edges: usize,
     wg: u32,
     limits: &GpuLimits,
-) -> Result<(CubeCount, CubeCount, CubeCount), ManifoldsError> {
+) -> Result<(CubeCount, CubeCount), ManifoldsError> {
     let plan = |kernel: &'static str, total: usize| -> Result<CubeCount, ManifoldsError> {
         let (gx, gy) = grid_2d((total as u32).div_ceil(wg), limits)?;
         Ok(checked_cube_count(kernel, gx, gy, 1, limits)?)
@@ -193,7 +191,6 @@ fn plan_grids(
     Ok((
         plan("umap_grad_accum", n)?,
         plan("umap_adam_update", n * n_dim)?,
-        plan("umap_edge_schedule_update", n_edges)?,
     ))
 }
 
@@ -218,27 +215,39 @@ where
 
     /// CSR row pointers `[n + 1]`, uploaded once.
     pub node_edge_offsets: GpuTensor<u32>,
-    /// CSR edge indices `[2 * n_edges]`, uploaded once.
+    /// CSR edge indices, one per CSR entry, uploaded once. densMAP only, a
+    /// `[1]` dummy otherwise.
     pub csr_edge_idx: GpuTensor<u32>,
-    /// CSR other endpoints `[2 * n_edges]`, uploaded once.
+    /// CSR other endpoints, one per CSR entry, uploaded once.
     pub csr_other_node: GpuTensor<u32>,
 
-    /// Sampling period per edge `[n_edges]`, uploaded once.
-    pub epochs_per_sample: GpuTensor<T>,
-    /// Edge sampling cursor `[n_edges]`, advanced every epoch for edges that
-    /// tick.
-    pub epoch_of_next_sample: GpuTensor<T>,
+    /// Fixed-point firing rate per CSR entry, uploaded once.
+    pub rates: GpuTensor<u32>,
 
     /// Per-node flag `[n]`, `1` if any edge fired this epoch, else `0`.
     /// Overwritten by `umap_grad_accum`; read by `umap_adam_update` to skip
     /// nodes with no active edges.
     pub has_update: GpuTensor<u32>,
 
+    /// Negatives each node draws this epoch `[n]`, written by
+    /// `umap_grad_accum` and read by the later `umap_neg_window` launches.
+    pub neg_total: GpuTensor<u32>,
+    /// Nodes per negative-sample target window, `n` split evenly into windows
+    /// of at most [`NEG_WINDOW_NODES`]. A single window (`>= n`) keeps the
+    /// negatives in `umap_grad_accum`; otherwise each window is its own
+    /// `umap_neg_window` launch.
+    pub neg_window: u32,
+
+    /// Whether the device has one fixed plane size dividing `wg_size`, so
+    /// plain UMAP can walk the CSR one row per plane in `umap_grad_accum`.
+    pub plane_rows: bool,
+
     /// Number of nodes.
     pub n: usize,
     /// Embedding dimensionality.
     pub n_dim: usize,
-    /// Number of unique undirected edges.
+    /// Number of edges `mu` holds: undirected edges for a CSR from
+    /// `UmapCsrGraph::from_graph`, CSR entries for one from `from_entry_rows`.
     pub n_edges: usize,
     /// Total number of optimisation epochs.
     pub n_epochs: usize,
@@ -250,8 +259,6 @@ where
     pub cubes_node: CubeCount,
     /// One cube per `wg_size` embedding elements, for the Adam step.
     pub cubes_elem: CubeCount,
-    /// One cube per `wg_size` edges, for the edge-schedule advance.
-    pub cubes_edge: CubeCount,
     /// Per-node partial `sum_d grad[node, d]^2` `[n]`, written by
     /// `umap_grad_norm_sq` and reduced on the host for progress logging.
     pub grad_norm_partial: GpuTensor<T>,
@@ -270,7 +277,8 @@ where
     /// Per-node correlation sensitivity `[n]`, rewritten by
     /// `umap_dens_weights` once the host has the epoch statistics.
     pub dens_weight: GpuTensor<T>,
-    /// Graph weight per edge `[n_edges]`, uploaded once.
+    /// Graph weight per edge `[n_edges]`, uploaded once. densMAP only, a `[1]`
+    /// dummy otherwise.
     pub mu: GpuTensor<T>,
 }
 
@@ -310,7 +318,8 @@ where
         }
         let n_dim = embd[0].len();
         let n_edges = csr.n_edges;
-        let n_epochs = params.n_epochs;
+        let n_entries = csr.csr_other_node.len();
+        let n_epochs = params.epochs(n);
 
         let mut embd_flat: Vec<T> = Vec::with_capacity(n * n_dim);
         for point in embd {
@@ -331,7 +340,7 @@ where
 
         let limits = GpuLimits::from_client(client);
         let wg_size = umap_workgroup_size(&limits);
-        let (cubes_node, cubes_elem, cubes_edge) = plan_grids(n, n_dim, n_edges, wg_size, &limits)?;
+        let (cubes_node, cubes_elem) = plan_grids(n, n_dim, wg_size, &limits)?;
 
         Ok(Self {
             embd: GpuTensor::from_slice(&embd_flat, vec![n, n_dim], client)?,
@@ -340,22 +349,21 @@ where
             node_grad: GpuTensor::from_slice(&zeros, vec![n, n_dim], client)?,
 
             node_edge_offsets: GpuTensor::from_slice(&csr.node_edge_offsets, vec![n + 1], client)?,
-            csr_edge_idx: GpuTensor::from_slice(&csr.csr_edge_idx, vec![2 * n_edges], client)?,
-            csr_other_node: GpuTensor::from_slice(&csr.csr_other_node, vec![2 * n_edges], client)?,
+            csr_edge_idx: match dens_enabled {
+                true => GpuTensor::from_slice(&csr.csr_edge_idx, vec![n_entries], client)?,
+                false => GpuTensor::from_slice(&[0u32], vec![1], client)?,
+            },
+            csr_other_node: GpuTensor::from_slice(&csr.csr_other_node, vec![n_entries], client)?,
 
-            epochs_per_sample: GpuTensor::from_slice(
-                &csr.epochs_per_sample,
-                vec![n_edges],
-                client,
-            )?,
-            // Cursors initialise to one period from time 0 (first sample event).
-            epoch_of_next_sample: GpuTensor::from_slice(
-                &csr.epochs_per_sample,
-                vec![n_edges],
-                client,
-            )?,
+            rates: GpuTensor::from_slice(&csr.firing_rates(), vec![n_entries], client)?,
 
             has_update: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
+            neg_total: GpuTensor::from_slice(&vec![0u32; n], vec![n], client)?,
+            plane_rows: plane_partitions(wg_size, &limits).is_some(),
+            neg_window: {
+                let n_windows = n.div_ceil(NEG_WINDOW_NODES as usize);
+                n.div_ceil(n_windows) as u32
+            },
 
             grad_norm_partial: GpuTensor::from_slice(&vec![T::zero(); n], vec![n], client)?,
 
@@ -364,7 +372,10 @@ where
             dens_re: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
             dens_phi_sum: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
             dens_weight: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
-            mu: GpuTensor::from_slice(&csr.mu, vec![n_edges], client)?,
+            mu: match dens_enabled {
+                true => GpuTensor::from_slice(&csr.mu, vec![n_edges], client)?,
+                false => GpuTensor::from_slice(&[T::zero()], vec![1], client)?,
+            },
 
             n,
             n_dim,
@@ -373,7 +384,6 @@ where
             wg_size,
             cubes_node,
             cubes_elem,
-            cubes_edge,
         })
     }
 }
@@ -515,38 +525,71 @@ pub fn umap_dens_weights<F: Float + CubeElement + LaunchArg>(
 // Hash //
 //////////
 
-/// Splitmix-style device-side hash.
-///
-/// Maps `(seed, node, epoch, edge_local, neg)` to a node index in `[0, n)`.
-/// Called in the inner negative-sampling loop of `umap_grad_accum`.
+/// High 32 bits of the 64-bit product `a * b`, from 16-bit limbs (WGSL has
+/// no `u64`).
 ///
 /// ### Params
 ///
-/// * `seed` - Random seed for negative sampling, constant across the run
-/// * `node` - Source node index
-/// * `epoch` - Current epoch index
-/// * `edge_local` - Per-node edge counter, incremented for every edge in the
-///   node's CSR slice regardless of whether it ticks this epoch
-/// * `neg` - Negative-sample index within the current edge, `0..neg_sample_rate`
-/// * `n` - Number of nodes; the returned index is reduced modulo `n`
+/// * `a`, `b` - Factors
 ///
 /// ### Returns
 ///
-/// A node index in `[0, n)`. The caller is responsible for rejecting the
-/// self-hit case `k == node`.
+/// `(a * b) >> 32`.
 #[cube]
-fn gpu_hash_neg(seed: u32, node: u32, epoch: u32, edge_local: u32, neg: u32, n: u32) -> u32 {
-    let mut h = seed
-        ^ (node * 0x9E3779B1u32)
-        ^ (epoch * 0x85EBCA77u32)
-        ^ (edge_local * 0xC2B2AE3Du32)
-        ^ (neg * 0x27D4EB2Fu32);
+pub(crate) fn mul_hi(a: u32, b: u32) -> u32 {
+    let mask = 0xffffu32;
+    let a_lo = a & mask;
+    let a_hi = a >> 16u32;
+    let b_lo = b & mask;
+    let b_hi = b >> 16u32;
+    let lo_lo = a_lo * b_lo;
+    let hi_lo = a_hi * b_lo;
+    let lo_hi = a_lo * b_hi;
+    let cross = (lo_lo >> 16u32) + (hi_lo & mask) + (lo_hi & mask);
+    a_hi * b_hi + (hi_lo >> 16u32) + (lo_hi >> 16u32) + (cross >> 16u32)
+}
+
+/// Device twin of [`crate::training::umap_csr::hash32`]: Wellons' lowbias32 on wrapping `u32`.
+///
+/// ### Params
+///
+/// * `x` - Input
+///
+/// ### Returns
+///
+/// The hash.
+#[cube]
+pub(crate) fn hash32_gpu(x: u32) -> u32 {
+    let mut h = x;
     h ^= h >> 16u32;
-    h *= 0x7FEB352Du32;
+    h *= 0x7feb_352du32;
     h ^= h >> 15u32;
-    h *= 0x846CA68Bu32;
-    h ^= h >> 16u32;
-    h % n
+    h *= 0x846c_a68bu32;
+    h ^ (h >> 16u32)
+}
+
+/// Negatives an edge draws at this firing: `neg_rate`, one fewer at its
+/// first. Device twin of the CPU's `negatives_for_firing` with a whole
+/// `neg_rate`.
+///
+/// ### Params
+///
+/// * `epoch` - Current epoch
+/// * `rate` - Fixed-point firing rate of the edge
+/// * `lo` - `epoch * rate`, wrapping
+/// * `neg_rate` - Negatives per firing
+///
+/// ### Returns
+///
+/// The negative count.
+#[cube]
+fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
+    let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
+    let mut c = neg_rate;
+    if k == 1u32 && neg_rate > 0u32 {
+        c -= 1u32;
+    }
+    c
 }
 
 /////////////
@@ -555,29 +598,35 @@ fn gpu_hash_neg(seed: u32, node: u32, epoch: u32, edge_local: u32, neg: u32, n: 
 
 /// Per-node gradient accumulation. One thread per node.
 ///
-/// Each thread walks its CSR slice of edges, accumulates the attractive force
-/// into a thread-local gradient buffer, then for each active edge draws
-/// `neg_sample_rate` negatives via `gpu_hash_neg` and accumulates repulsive
-/// contributions. Writes `node_grad[node]` in full (overwrite, not
-/// accumulate) and sets `has_update[node]` to `1` iff at least one edge fired
-/// this epoch. No atomics, no shared memory. Reads `epoch_of_next_sample` but
-/// never writes it; the schedule update is a separate kernel.
+/// Each thread walks its CSR slice, pulls the node towards every neighbour
+/// whose edge fires this epoch, then draws its negatives as one Weyl
+/// sequence: the same stateless samples as the CPU's
+/// `optimise_embedding_adam_parallel`. An edge fires when the fractional part
+/// of `epoch * rate` drops below `rate`; its `k`th firing draws
+/// `neg_sample_rate` negatives (one fewer at the first), counted from the
+/// lower endpoint only, so each undirected edge draws once. Only negatives
+/// below `neg_hi` are gathered here (see `NEG_WINDOW_NODES`). Writes
+/// `node_grad[node]` in full, the negative count to `neg_total[node]`, and
+/// sets `has_update[node]` to `1` iff at least one edge fired. No atomics, no
+/// shared memory, no schedule state.
 ///
 /// ### Params
 ///
 /// * `embd` - Current embedding `[n, n_dim]`
 /// * `node_edge_offsets` - CSR row pointers `[n + 1]`
-/// * `csr_edge_idx` - CSR edge indices `[2 * n_edges]`
+/// * `csr_edge_idx` - CSR edge index per entry; densMAP only
 /// * `csr_other_node` - CSR other-endpoint indices `[2 * n_edges]`
-/// * `epoch_of_next_sample` - Edge sampling cursors `[n_edges]`
+/// * `rates` - Fixed-point firing rate per CSR entry `[2 * n_edges]`
 /// * `node_grad` - Per-node gradient output `[n, n_dim]`
 /// * `has_update` - Per-node active flag output `[n]`
 /// * `n` - Number of nodes
 /// * `n_dim` - Embedding dimensionality
-/// * `epoch` - Current epoch as `u32`
-/// * `epoch_f` - Current epoch as `F`, used to compare against
-///   `epoch_of_next_sample`
-/// * `seed` - Random seed for negative sampling
+/// * `epoch` - Current epoch
+/// * `key` - Negative-sample hash key, from `negative_hash_key`
+/// * `neg_rate` - Negatives per firing
+/// * `neg_hi` - Negatives below it are gathered here: `n` with a single
+///   target window, `0` when `umap_neg_window` draws them all
+/// * `neg_total` - Negatives per node output `[n]`, for `umap_neg_window`
 /// * `a`, `b` - UMAP curve parameters
 /// * `two_a_b` - Precomputed `2 * a * b`
 /// * `two_gamma_b` - Precomputed `2 * gamma * b`
@@ -597,10 +646,9 @@ fn gpu_hash_neg(seed: u32, node: u32, epoch: u32, edge_local: u32, neg: u32, n: 
 /// * `dens_enabled` - Whether to add the densMAP term; comptime, so plain UMAP
 ///   compiles to a kernel with none of the density code and never touches the
 ///   four dummy density bindings
-/// * `neg_rate_ct` - Negatives drawn per active edge; comptime, so the
-///   negative loop unrolls and every gather can be issued before the first
-///   is consumed. The kernel recompiles per distinct value, which is fine:
-///   it is fixed for a run
+/// * `plane_rows` - Walk the CSR one row per plane, lanes striding the row's
+///   entries, so the CSR reads coalesce; comptime. Needs a fixed plane size
+///   dividing `wg_size` and no density term
 ///
 /// ### Grid mapping
 ///
@@ -612,14 +660,16 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
     node_edge_offsets: &Tensor<u32>,
     csr_edge_idx: &Tensor<u32>,
     csr_other_node: &Tensor<u32>,
-    epoch_of_next_sample: &Tensor<F>,
+    rates: &Tensor<u32>,
     node_grad: &mut Tensor<F>,
     has_update: &mut Tensor<u32>,
     n: u32,
     n_dim: u32,
     epoch: u32,
-    epoch_f: F,
-    seed: u32,
+    key: u32,
+    neg_rate: u32,
+    neg_hi: u32,
+    neg_total: &mut Tensor<u32>,
     a: F,
     b: F,
     two_a_b: F,
@@ -635,154 +685,369 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
     #[comptime] wg_size: u32,
     #[comptime] n_dim_ct: u32,
     #[comptime] dens_enabled: bool,
-    #[comptime] neg_rate_ct: u32,
+    #[comptime] plane_rows: bool,
 ) {
     let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
-    if node >= n {
-        terminate!();
-    }
-
     let base_self = node * n_dim;
+    let zero = F::new(0.0_f32);
+    let two = F::new(2.0_f32);
 
     let mut grad = Array::<F>::new(n_dim_ct as usize);
     #[unroll]
     for d in 0..n_dim_ct {
-        grad[d as usize] = F::new(0.0_f32);
+        grad[d as usize] = zero;
     }
 
-    // Staging for the negative-sample gather, see the loop below.
-    let mut neg_node = Array::<u32>::new(neg_rate_ct as usize);
-    let mut neg_pos = Array::<F>::new((neg_rate_ct * n_dim_ct) as usize);
-
-    let start = node_edge_offsets[node as usize];
-    let end = node_edge_offsets[(node + 1u32) as usize];
-
-    let two = F::new(2.0_f32);
-
-    let mut edge_local = 0u32;
     let mut active = 0u32;
-    let mut pos = start;
-    while pos < end {
-        let edge_idx = csr_edge_idx[pos as usize];
-        if epoch_of_next_sample[edge_idx as usize] <= epoch_f {
-            active = 1u32;
-            let other = csr_other_node[pos as usize];
-            let base_other = other * n_dim;
-
-            let mut dist_sq = F::new(0.0_f32);
+    let mut total = 0u32;
+    if plane_rows {
+        // one row at a time per plane: the lanes stride the row's entries so
+        // the CSR reads are coalesced, and lane r keeps row r. Every lane
+        // takes part, so nodes past `n` stop only after the walk.
+        let mut own = Array::<F>::new(n_dim_ct as usize);
+        #[unroll]
+        for d in 0..n_dim_ct {
+            own[d as usize] = zero;
+        }
+        if node < n {
             #[unroll]
             for d in 0..n_dim_ct {
-                let diff = embd[(base_self + d) as usize] - embd[(base_other + d) as usize];
-                dist_sq += diff * diff;
+                own[d as usize] = embd[(base_self + d) as usize];
             }
-
-            if dist_sq >= dist_sq_threshold {
-                let dist_sq_b = F::powf(dist_sq, b);
-                let denom = F::new(1.0_f32) + a * dist_sq_b;
-                let grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
-
+        }
+        if epoch >= 1u32 {
+            let lane = UNIT_POS_PLANE;
+            let row0 = node - lane;
+            let mut rs = Array::<F>::new(n_dim_ct as usize);
+            let mut acc = Array::<F>::new(n_dim_ct as usize);
+            let mut po = Array::<F>::new(n_dim_ct as usize);
+            for r in 0..PLANE_DIM {
+                let row = row0 + r;
+                if row >= n {
+                    break;
+                }
                 #[unroll]
                 for d in 0..n_dim_ct {
-                    let delta = embd[(base_other + d) as usize] - embd[(base_self + d) as usize];
-                    grad[d as usize] += two * grad_coeff * delta;
+                    rs[d as usize] = plane_shuffle(own[d as usize], r);
+                    acc[d as usize] = zero;
                 }
-
-                // densMAP. The outer factor 2 mirrors the attractive term:
-                // this CSR walk visits each undirected edge once per endpoint,
-                // where the reference visits it from both COO directions.
-                // Signed along (y_self - y_other), opposite to the attractive
-                // delta, since this is ascent on the correlation.
-                if dens_enabled {
-                    let phi = F::new(1.0_f32) / denom;
-                    let dphi_term = a * b * dist_sq_b / dist_sq * phi;
-                    let common = F::new(1.0_f32) - b * (F::new(1.0_f32) - phi);
-
-                    let dr_self = (phi / dens_phi_sum[node as usize])
-                        * (common / F::exp(dens_re[node as usize]) + dphi_term);
-                    let dr_other = (phi / dens_phi_sum[other as usize])
-                        * (common / F::exp(dens_re[other as usize]) + dphi_term);
-
-                    let cor = dens_coeff
-                        * (dens_weight[node as usize] * dr_self
-                            + dens_weight[other as usize] * dr_other)
-                        / mu[edge_idx as usize];
-                    let two_cor = two * cor;
-
-                    #[unroll]
-                    for d in 0..n_dim_ct {
-                        let delta =
-                            embd[(base_self + d) as usize] - embd[(base_other + d) as usize];
-                        let mut g = two_cor * delta;
-                        if g > clip_val {
-                            g = clip_val;
+                let mut cnt = 0u32;
+                let mut act = 0u32;
+                let row_end = node_edge_offsets[(row + 1u32) as usize];
+                let mut pos = node_edge_offsets[row as usize] + lane;
+                while pos < row_end {
+                    let rate = rates[pos as usize];
+                    let lo = epoch * rate;
+                    if (lo & 0x7fff_ffffu32) < rate {
+                        act = 1u32;
+                        let other = csr_other_node[pos as usize];
+                        let base_other = other * n_dim;
+                        let mut dist_sq = zero;
+                        #[unroll]
+                        for d in 0..n_dim_ct {
+                            po[d as usize] = embd[(base_other + d) as usize];
+                            let diff = rs[d as usize] - po[d as usize];
+                            dist_sq += diff * diff;
                         }
-                        if g < -clip_val {
-                            g = -clip_val;
+                        if dist_sq >= dist_sq_threshold {
+                            let dist_sq_b = F::powf(dist_sq, b);
+                            let denom = F::new(1.0_f32) + a * dist_sq_b;
+                            let grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
+                            #[unroll]
+                            for d in 0..n_dim_ct {
+                                acc[d as usize] +=
+                                    two * grad_coeff * (po[d as usize] - rs[d as usize]);
+                            }
                         }
-                        grad[d as usize] += two * g;
+                        if other > row {
+                            cnt += negatives_at_firing(epoch, rate, lo, neg_rate);
+                        }
                     }
+                    pos += PLANE_DIM;
                 }
-            }
-
-            // Gather every negative before consuming any of them, so the
-            // random row loads are all in flight at once. Fused, the loop is
-            // hash -> gather -> consume with one load outstanding at a time.
-            // Self-hits are gathered rather than branched around: that row is
-            // the thread's own and already hot.
-            #[unroll]
-            for neg in 0..neg_rate_ct {
-                let k = gpu_hash_neg(seed, node, epoch, edge_local, neg, n);
-                neg_node[neg as usize] = k;
-                let base_k = k * n_dim;
+                let row_total = plane_sum(cnt);
+                let row_active = plane_max(act);
                 #[unroll]
                 for d in 0..n_dim_ct {
-                    neg_pos[(neg * n_dim_ct + d) as usize] = embd[(base_k + d) as usize];
+                    let g = plane_sum(acc[d as usize]);
+                    if lane == r {
+                        grad[d as usize] = g;
+                    }
                 }
-            }
-
-            #[unroll]
-            for neg in 0..neg_rate_ct {
-                let k = neg_node[neg as usize];
-                if k != node {
-                    let base_neg = neg * n_dim_ct;
-
-                    let mut dist_sq_k = F::new(0.0_f32);
-                    #[unroll]
-                    for d in 0..n_dim_ct {
-                        let diff =
-                            embd[(base_self + d) as usize] - neg_pos[(base_neg + d) as usize];
-                        dist_sq_k += diff * diff;
-                    }
-
-                    let dist_sq_safe = dist_sq_k + rep_eps;
-                    let dist_sq_b = F::powf(dist_sq_safe, b);
-                    let denom = dist_sq_safe * (F::new(1.0_f32) + a * dist_sq_b);
-                    let mut grad_coeff = two_gamma_b / denom;
-                    if grad_coeff > clip_val {
-                        grad_coeff = clip_val;
-                    }
-                    if grad_coeff < -clip_val {
-                        grad_coeff = -clip_val;
-                    }
-
-                    #[unroll]
-                    for d in 0..n_dim_ct {
-                        let delta =
-                            embd[(base_self + d) as usize] - neg_pos[(base_neg + d) as usize];
-                        grad[d as usize] += grad_coeff * delta;
-                    }
+                if lane == r {
+                    total = row_total;
+                    active = row_active;
                 }
             }
         }
-        edge_local += 1u32;
-        pos += 1u32;
+    } else if node < n {
+        let start = node_edge_offsets[node as usize];
+        let end = node_edge_offsets[(node + 1u32) as usize];
+        if epoch >= 1u32 {
+            let mut pos = start;
+            while pos < end {
+                let rate = rates[pos as usize];
+                let lo = epoch * rate;
+                if (lo & 0x7fff_ffffu32) < rate {
+                    active = 1u32;
+                    let other = csr_other_node[pos as usize];
+                    let base_other = other * n_dim;
+
+                    let mut dist_sq = F::new(0.0_f32);
+                    #[unroll]
+                    for d in 0..n_dim_ct {
+                        let diff = embd[(base_self + d) as usize] - embd[(base_other + d) as usize];
+                        dist_sq += diff * diff;
+                    }
+
+                    if dist_sq >= dist_sq_threshold {
+                        let dist_sq_b = F::powf(dist_sq, b);
+                        let denom = F::new(1.0_f32) + a * dist_sq_b;
+                        let grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
+
+                        #[unroll]
+                        for d in 0..n_dim_ct {
+                            let delta =
+                                embd[(base_other + d) as usize] - embd[(base_self + d) as usize];
+                            grad[d as usize] += two * grad_coeff * delta;
+                        }
+
+                        // densMAP. The outer factor 2 mirrors the attractive term:
+                        // this CSR walk visits each undirected edge once per endpoint,
+                        // where the reference visits it from both COO directions.
+                        // Signed along (y_self - y_other), opposite to the attractive
+                        // delta, since this is ascent on the correlation.
+                        if dens_enabled {
+                            let edge_idx = csr_edge_idx[pos as usize];
+                            let phi = F::new(1.0_f32) / denom;
+                            let dphi_term = a * b * dist_sq_b / dist_sq * phi;
+                            let common = F::new(1.0_f32) - b * (F::new(1.0_f32) - phi);
+
+                            let dr_self = (phi / dens_phi_sum[node as usize])
+                                * (common / F::exp(dens_re[node as usize]) + dphi_term);
+                            let dr_other = (phi / dens_phi_sum[other as usize])
+                                * (common / F::exp(dens_re[other as usize]) + dphi_term);
+
+                            let cor = dens_coeff
+                                * (dens_weight[node as usize] * dr_self
+                                    + dens_weight[other as usize] * dr_other)
+                                / mu[edge_idx as usize];
+                            let two_cor = two * cor;
+
+                            #[unroll]
+                            for d in 0..n_dim_ct {
+                                let delta = embd[(base_self + d) as usize]
+                                    - embd[(base_other + d) as usize];
+                                let mut g = two_cor * delta;
+                                if g > clip_val {
+                                    g = clip_val;
+                                }
+                                if g < -clip_val {
+                                    g = -clip_val;
+                                }
+                                grad[d as usize] += two * g;
+                            }
+                        }
+                    }
+                    // negatives once per undirected edge, from its lower endpoint
+                    if other > node {
+                        total += negatives_at_firing(epoch, rate, lo, neg_rate);
+                    }
+                }
+                pos += 1u32;
+            }
+        }
     }
+    if node >= n {
+        terminate!();
+    }
+
+    repulse_window::<F>(
+        embd,
+        &mut grad,
+        node,
+        base_self,
+        total,
+        n,
+        n_dim,
+        epoch,
+        key,
+        0u32,
+        neg_hi,
+        a,
+        b,
+        two_gamma_b,
+        clip_val,
+        rep_eps,
+        n_dim_ct,
+    );
 
     #[unroll]
     for d in 0..n_dim_ct {
         node_grad[(base_self + d) as usize] = grad[d as usize];
     }
     has_update[node as usize] = active;
+    neg_total[node as usize] = total;
+}
+
+/// Repulsion from the node's negatives that land in the window `[lo, hi)`.
+///
+/// Replays the node's whole Weyl sequence for the epoch, the same draws as the
+/// CPU's `optimise_embedding_adam_parallel`, but gathers only the targets in
+/// the window. Splitting the target range into windows over several launches
+/// keeps each launch's random gathers inside a slice of the embedding small
+/// enough to stay cache-resident; the draws themselves cost a hash and a
+/// multiply each.
+///
+/// ### Params
+///
+/// * `embd` - Current embedding `[n, n_dim]`
+/// * `grad` - The node's gradient, accumulated in place
+/// * `node` - Node index
+/// * `base_self` - `node * n_dim`
+/// * `total` - Negatives the node draws this epoch
+/// * `n` - Number of nodes
+/// * `n_dim` - Embedding dimensionality
+/// * `epoch` - Current epoch
+/// * `key` - Negative-sample hash key
+/// * `lo`, `hi` - Target window
+/// * `a`, `b` - UMAP curve parameters
+/// * `two_gamma_b` - Precomputed `2 * gamma * b`
+/// * `clip_val` - Upper clamp on the repulsive gradient coefficient
+/// * `rep_eps` - Additive epsilon on repulsive `dist_sq`
+/// * `n_dim_ct` - Embedding dimensionality; comptime
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn repulse_window<F: Float + CubeElement>(
+    embd: &Tensor<F>,
+    grad: &mut Array<F>,
+    node: u32,
+    base_self: u32,
+    total: u32,
+    n: u32,
+    n_dim: u32,
+    epoch: u32,
+    key: u32,
+    lo: u32,
+    hi: u32,
+    a: F,
+    b: F,
+    two_gamma_b: F,
+    clip_val: F,
+    rep_eps: F,
+    #[comptime] n_dim_ct: u32,
+) {
+    let mut x = hash32_gpu(hash32_gpu(key ^ node) ^ epoch);
+    let mut q = 0u32;
+    while q < total {
+        x += 0x9e37_79b9u32;
+        let k = mul_hi(x, n);
+        if k != node && k >= lo && k < hi {
+            let base_k = k * n_dim;
+            let mut dist_sq_k = F::new(0.0_f32);
+            #[unroll]
+            for d in 0..n_dim_ct {
+                let diff = embd[(base_self + d) as usize] - embd[(base_k + d) as usize];
+                dist_sq_k += diff * diff;
+            }
+            let dist_sq_safe = dist_sq_k + rep_eps;
+            let dist_sq_b = F::powf(dist_sq_safe, b);
+            let denom = dist_sq_safe * (F::new(1.0_f32) + a * dist_sq_b);
+            let mut grad_coeff = two_gamma_b / denom;
+            if grad_coeff > clip_val {
+                grad_coeff = clip_val;
+            }
+            #[unroll]
+            for d in 0..n_dim_ct {
+                let delta = embd[(base_self + d) as usize] - embd[(base_k + d) as usize];
+                grad[d as usize] += grad_coeff * delta;
+            }
+        }
+        q += 1u32;
+    }
+}
+
+/// Repulsion for one negative-target window, added onto `node_grad`. One
+/// thread per node; runs after `umap_grad_accum`, which wrote each node's
+/// negative count to `neg_total`.
+///
+/// ### Params
+///
+/// * `embd` - Current embedding `[n, n_dim]`
+/// * `neg_total` - Negatives per node this epoch `[n]`
+/// * `node_grad` - Per-node gradient `[n, n_dim]`, accumulated in place
+/// * `n` - Number of nodes
+/// * `n_dim` - Embedding dimensionality
+/// * `epoch` - Current epoch
+/// * `key` - Negative-sample hash key
+/// * `lo`, `hi` - Target window
+/// * `a`, `b` - UMAP curve parameters
+/// * `two_gamma_b` - Precomputed `2 * gamma * b`
+/// * `clip_val` - Upper clamp on the repulsive gradient coefficient
+/// * `rep_eps` - Additive epsilon on repulsive `dist_sq`
+/// * `wg_size` - Workgroup size; comptime
+/// * `n_dim_ct` - Embedding dimensionality; comptime, matches `n_dim`
+///
+/// ### Grid mapping
+///
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> node
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub fn umap_neg_window<F: Float + CubeElement + LaunchArg>(
+    embd: &Tensor<F>,
+    neg_total: &Tensor<u32>,
+    node_grad: &mut Tensor<F>,
+    n: u32,
+    n_dim: u32,
+    epoch: u32,
+    key: u32,
+    lo: u32,
+    hi: u32,
+    a: F,
+    b: F,
+    two_gamma_b: F,
+    clip_val: F,
+    rep_eps: F,
+    #[comptime] wg_size: u32,
+    #[comptime] n_dim_ct: u32,
+) {
+    let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
+    if node >= n {
+        terminate!();
+    }
+    let total = neg_total[node as usize];
+    if total == 0u32 {
+        terminate!();
+    }
+    let base_self = node * n_dim;
+    let mut grad = Array::<F>::new(n_dim_ct as usize);
+    #[unroll]
+    for d in 0..n_dim_ct {
+        grad[d as usize] = node_grad[(base_self + d) as usize];
+    }
+    repulse_window::<F>(
+        embd,
+        &mut grad,
+        node,
+        base_self,
+        total,
+        n,
+        n_dim,
+        epoch,
+        key,
+        lo,
+        hi,
+        a,
+        b,
+        two_gamma_b,
+        clip_val,
+        rep_eps,
+        n_dim_ct,
+    );
+    #[unroll]
+    for d in 0..n_dim_ct {
+        node_grad[(base_self + d) as usize] = grad[d as usize];
+    }
 }
 
 /// Adam moment update and embedding step. One thread per `(node, dim)` pair.
@@ -926,7 +1191,8 @@ pub fn umap_grad_norm_sq<F: Float + CubeElement>(
 // Launcher //
 //////////////
 
-/// Dispatch `umap_grad_accum` for one epoch.
+/// Dispatch `umap_grad_accum` for one epoch, then, with more than one
+/// negative-target window, `umap_neg_window` once per window.
 ///
 /// ### Params
 ///
@@ -934,7 +1200,7 @@ pub fn umap_grad_norm_sq<F: Float + CubeElement>(
 /// * `state` - Device-resident optimiser state
 /// * `params` - Adam and UMAP hyperparameters
 /// * `epoch` - Current epoch index (0-based)
-/// * `seed` - Random seed for negative sampling
+/// * `key` - Negative-sample hash key, from `negative_hash_key`
 /// * `dens_coeff` - `lambda * mu_tot / (re_std * (n - 1))` when the density
 ///   term is live this epoch, `None` otherwise. Passing `None` selects the
 ///   comptime arm with no density code, which is also the only valid choice
@@ -944,7 +1210,7 @@ pub fn launch_grad_accum<T>(
     state: &UmapGpuState<T>,
     params: &UmapOptimParams<T>,
     epoch: usize,
-    seed: u32,
+    key: u32,
     dens_coeff: Option<T>,
 ) where
     T: ManifoldsFloatGpu,
@@ -954,6 +1220,11 @@ pub fn launch_grad_accum<T>(
 
     let dens_enabled = dens_coeff.is_some();
     let dens_coeff = dens_coeff.unwrap_or_else(T::zero);
+    let n = state.n as u32;
+    let window = state.neg_window;
+    let fused = window >= n;
+    let clip = T::from(GRAD_CLIP_VAL).unwrap();
+    let rep_eps = T::from(GRAD_REP_EPS).unwrap();
 
     unsafe {
         umap_grad_accum::launch_unchecked::<T>(
@@ -964,20 +1235,22 @@ pub fn launch_grad_accum<T>(
             state.node_edge_offsets.into_tensor_arg(),
             state.csr_edge_idx.into_tensor_arg(),
             state.csr_other_node.into_tensor_arg(),
-            state.epoch_of_next_sample.into_tensor_arg(),
+            state.rates.into_tensor_arg(),
             state.node_grad.into_tensor_arg(),
             state.has_update.into_tensor_arg(),
             state.n as u32,
             state.n_dim as u32,
             epoch as u32,
-            T::from(epoch).unwrap(),
-            seed,
+            key,
+            params.neg_sample_rate as u32,
+            if fused { n } else { 0u32 },
+            state.neg_total.into_tensor_arg(),
             params.a,
             params.b,
             two * params.a * params.b,
             two * params.gamma * params.b,
-            T::from(GRAD_CLIP_VAL).unwrap(),
-            T::from(GRAD_REP_EPS).unwrap(),
+            clip,
+            rep_eps,
             T::from(GRAD_DIST_SQ_THRESHOLD).unwrap(),
             state.mu.into_tensor_arg(),
             state.dens_re.into_tensor_arg(),
@@ -987,8 +1260,37 @@ pub fn launch_grad_accum<T>(
             wg,
             state.n_dim as u32,
             dens_enabled,
-            params.neg_sample_rate as u32,
+            state.plane_rows && !dens_enabled,
         );
+    }
+
+    let mut lo = if fused { n } else { 0u32 };
+    while lo < n {
+        let hi = lo.saturating_add(window).min(n);
+        unsafe {
+            umap_neg_window::launch_unchecked::<T>(
+                client,
+                state.cubes_node.clone(),
+                CubeDim::new_1d(wg),
+                state.embd.into_tensor_arg(),
+                state.neg_total.into_tensor_arg(),
+                state.node_grad.into_tensor_arg(),
+                n,
+                state.n_dim as u32,
+                epoch as u32,
+                key,
+                lo,
+                hi,
+                params.a,
+                params.b,
+                two * params.gamma * params.b,
+                clip,
+                rep_eps,
+                wg,
+                state.n_dim as u32,
+            );
+        }
+        lo = hi;
     }
 }
 
@@ -1087,7 +1389,7 @@ pub fn launch_adam_update<T>(
     let one = T::one();
     let n_total = (state.n * state.n_dim) as u32;
     let wg = state.wg_size;
-    let (lr_alpha, epsc) = adam_epoch_scalars(params, epoch);
+    let (lr_alpha, epsc) = adam_epoch_scalars(params, epoch, state.n_epochs);
 
     unsafe {
         umap_adam_update::launch_unchecked::<T>(
@@ -1105,33 +1407,6 @@ pub fn launch_adam_update<T>(
             epsc,
             one - params.beta1,
             one - params.beta2,
-            wg,
-        );
-    }
-}
-
-/// Dispatch `umap_edge_schedule_update` for one epoch.
-///
-/// ### Params
-///
-/// * `client` - CubeCL compute client
-/// * `state` - Device-resident optimiser state
-/// * `epoch` - Current epoch index (0-based)
-pub fn launch_edge_schedule_update<T>(client: &Client, state: &UmapGpuState<T>, epoch: usize)
-where
-    T: ManifoldsFloatGpu,
-{
-    let wg = state.wg_size;
-
-    unsafe {
-        umap_edge_schedule_update::launch_unchecked::<T>(
-            client,
-            state.cubes_edge.clone(),
-            CubeDim::new_1d(wg),
-            state.epochs_per_sample.into_tensor_arg(),
-            state.epoch_of_next_sample.into_tensor_arg(),
-            state.n_edges as u32,
-            T::from(epoch).unwrap(),
             wg,
         );
     }
@@ -1184,27 +1459,25 @@ where
 
 /// Run the full UMAP Adam optimisation on the GPU. Mirrors
 /// `optimise_embedding_adam_parallel` but device-resident throughout: state
-/// is uploaded once, three kernels run per epoch (gradient accumulation,
-/// Adam step, edge-schedule advancement) and the embedding is read back once
-/// at the end.
+/// is uploaded once, the gradient (one launch per negative window) and Adam
+/// steps run per epoch, and the embedding is read back once at the end.
 ///
-/// Without densMAP and from [`HILBERT_MIN_N`] nodes, the nodes are relabelled
+/// Without densMAP and from `HILBERT_MIN_N` nodes, the nodes are relabelled
 /// along a Hilbert curve over the initial layout before upload and mapped back
-/// on readback. Same result in
-/// distribution, but the negative-sampling stream differs from an unordered
-/// run at the same seed.
+/// on readback. Same result in distribution, but the samples differ from an
+/// unordered run at the same seed.
 ///
 /// ### Params
 ///
 /// * `embd` - Initial embedding `[n][n_dim]`, modified in place with the
 ///   optimised coordinates on return
 /// * `graph` - Adjacency-list representation of the symmetrised UMAP graph.
-///   Self-loops are silently dropped; only `i < j` entries are used to build
-///   the CSR
+///   Self-loops are silently dropped. Each entry is its own edge, so a
+///   weight that differs between `(i, j)` and `(j, i)` applies as given in
+///   each direction
 /// * `params` - Adam and UMAP hyperparameters
 /// * `device` - CubeCL runtime device
-/// * `seed` - Random seed for negative sampling. Truncated to `u32` on the
-///   device
+/// * `seed` - Random seed for negative sampling, hashed to a `u32` key
 /// * `verbose` - `0` silent, `1` normal, `2` detailed
 ///
 /// ### Returns
@@ -1225,6 +1498,7 @@ where
     T: ManifoldsFloatGpu,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -1235,7 +1509,23 @@ where
     // neighbours sit close in memory and the attraction gathers hit cache.
     // densMAP state is indexed in the input labels, so it keeps them.
     let order = (dens.is_none() && n_dim >= 2 && n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
-    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
+    let rank = order.as_ref().map(|order| {
+        let mut rank = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        rank
+    });
+    // one entry per directed edge, built in parallel; the sampling reads
+    // nothing per undirected edge, as in `optimise_embedding_adam_parallel`
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        let old = order.as_ref().map_or(i, |o| o[i]);
+        let rank = rank.as_deref();
+        graph[old]
+            .iter()
+            .map(move |&(j, w)| (rank.map_or(j, |r| r[j]), w))
+    })?;
+    drop(rank);
     let client = device.client();
     let state = match &order {
         Some(order) => {
@@ -1246,28 +1536,26 @@ where
     };
     drop(csr);
 
-    // seed fits in u32; upper bits of a u64 seed are unused.
-    let seed_u32 = seed as u32;
+    let key = negative_hash_key(seed);
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         // densMAP: refresh the radii and weights before the gradient pass, so
         // both read the same embedding
         let dens_coeff = match dens {
-            Some(state_dens) if state_dens.is_active(epoch, params.n_epochs) => {
+            Some(state_dens) if state_dens.is_active(epoch, n_epochs) => {
                 Some(launch_dens_update(&client, &state, params, state_dens)?)
             }
             _ => None,
         };
 
-        launch_grad_accum(&client, &state, params, epoch, seed_u32, dens_coeff);
+        launch_grad_accum(&client, &state, params, epoch, key, dens_coeff);
         launch_adam_update(&client, &state, params, epoch);
-        launch_edge_schedule_update(&client, &state, epoch);
 
-        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == params.n_epochs) {
+        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == n_epochs) {
             // launches are async; without the sync the host races ahead and
             // prints every epoch before the device has run them
             sync_client(&client)?;
-            print!("  Epoch {}/{}", epoch + 1, params.n_epochs);
+            print!("  Epoch {}/{}", epoch + 1, n_epochs);
             // the norm needs a readback, so it stays out of the normal path
             if verbosity.detailed_verbosity() {
                 print!(" | grad norm = {:.2?}", launch_grad_norm(&client, &state)?);
@@ -1319,7 +1607,7 @@ mod tests {
             b: 0.9,
             lr: 1.0,
             gamma: 1.0,
-            n_epochs: 10,
+            n_epochs: Some(10),
             neg_sample_rate: 5,
             min_dist: 0.1,
             beta1: 0.9,
@@ -1472,27 +1760,18 @@ mod tests {
             csr.node_edge_offsets
         );
         assert_eq!(
-            state.csr_edge_idx.clone().read(&client).unwrap(),
-            csr.csr_edge_idx
-        );
-        assert_eq!(
             state.csr_other_node.clone().read(&client).unwrap(),
             csr.csr_other_node
         );
     }
 
     #[test]
-    fn test_edge_schedule_initial_state() {
+    fn test_firing_rates_roundtrip() {
         let Some(device) = try_device() else { return };
         let (client, csr, _, state) = build_state(&device);
         assert_eq!(
-            state.epochs_per_sample.clone().read(&client).unwrap(),
-            csr.epochs_per_sample
-        );
-        // Cursors initialised to one period from time 0.
-        assert_eq!(
-            state.epoch_of_next_sample.clone().read(&client).unwrap(),
-            csr.epochs_per_sample
+            state.rates.clone().read(&client).unwrap(),
+            csr.firing_rates()
         );
     }
 
@@ -1507,7 +1786,7 @@ mod tests {
             vec![6.0, 7.0, 8.0],
         ];
         let (_, graph, mut params) = triangle_setup();
-        params.n_epochs = 5;
+        params.n_epochs = Some(5);
         let csr = UmapCsrGraph::from_graph(&graph).unwrap();
         let state = UmapGpuState::<f32>::upload(&embd, &csr, &params, None, &client).unwrap();
 
@@ -1524,17 +1803,16 @@ mod tests {
         graph: &[Vec<(usize, f32)>],
         params: &UmapOptimParams<f32>,
         epoch: usize,
-        seed: u32,
-    ) -> (Vec<f32>, UmapCsrGraph<f32>, Vec<f32>) {
+        key: u32,
+    ) -> (Vec<f32>, UmapCsrGraph<f32>) {
         let client = <WgpuRuntime>::client(device);
         let csr = UmapCsrGraph::from_graph(graph).unwrap();
         let state = UmapGpuState::<f32>::upload(embd, &csr, params, None, &client).unwrap();
 
-        launch_grad_accum(&client, &state, params, epoch, seed, None);
+        launch_grad_accum(&client, &state, params, epoch, key, None);
 
         let grad = state.node_grad.clone().read(&client).unwrap();
-        let next_sample = state.epoch_of_next_sample.clone().read(&client).unwrap();
-        (grad, csr, next_sample)
+        (grad, csr)
     }
 
     // -- densMAP kernels --
@@ -1597,7 +1875,6 @@ mod tests {
         launch_grad_accum(&client, &state, &params, epoch, 42, Some(coeff));
 
         let got = state.node_grad.clone().read(&client).unwrap();
-        let next_sample = state.epoch_of_next_sample.clone().read(&client).unwrap();
 
         // rebuild the same intermediate state on the host
         let embd_flat: Vec<f32> = embd.iter().flatten().copied().collect();
@@ -1621,7 +1898,6 @@ mod tests {
         let want = cpu_grad_accum(
             &embd_flat,
             &csr,
-            &next_sample,
             embd[0].len(),
             epoch,
             42,
@@ -1634,7 +1910,7 @@ mod tests {
 
         // and it must actually differ from the plain gradient, otherwise the
         // comptime arm silently compiled the density code away
-        let (plain, _, _) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
+        let (plain, _) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
         let max_diff = got
             .iter()
             .zip(plain.iter())
@@ -1646,13 +1922,13 @@ mod tests {
         );
     }
 
-    // No edges have ticked yet (epoch 0, periods >= 1.0) -> gradient is zero.
+    // Nothing fires at epoch 0, so the gradient is zero.
     #[test]
     fn test_grad_empty_epoch() {
         let Some(device) = try_device() else { return };
         let (embd, graph, params) = triangle_setup();
 
-        let (got, _, _) = run_grad_kernel(&device, &embd, &graph, &params, 0, 42);
+        let (got, _) = run_grad_kernel(&device, &embd, &graph, &params, 0, 42);
         assert_eq!(got, vec![0.0_f32; embd.len() * embd[0].len()]);
     }
 
@@ -1665,15 +1941,15 @@ mod tests {
         let (embd, graph, mut params) = triangle_setup();
         params.neg_sample_rate = 0;
 
-        // max_weight is 1.0, so epochs_per_sample <= 2.0; epoch=5 ticks everything.
+        // max_weight is 1.0, so epochs_per_sample <= 2.0; epoch 5 fires the
+        // period-1 edges.
         let epoch = 5;
-        let (got, csr, next_sample) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
+        let (got, csr) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
 
         let embd_flat: Vec<f32> = embd.iter().flatten().copied().collect();
         let want = cpu_grad_accum(
             &embd_flat,
             &csr,
-            &next_sample,
             embd[0].len(),
             epoch,
             42,
@@ -1693,13 +1969,12 @@ mod tests {
         let (embd, graph, params) = triangle_setup();
 
         let epoch = 5;
-        let (got, csr, next_sample) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
+        let (got, csr) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
 
         let embd_flat: Vec<f32> = embd.iter().flatten().copied().collect();
         let want = cpu_grad_accum(
             &embd_flat,
             &csr,
-            &next_sample,
             embd[0].len(),
             epoch,
             42,
@@ -1709,6 +1984,84 @@ mod tests {
         );
 
         assert_close(&got, &want, 1e-4, "with-negatives");
+    }
+
+    // 100 nodes over several planes, uneven degrees and weights, so the
+    // plane walk hits rows longer than a plane, empty firings and the
+    // partial last plane.
+    #[test]
+    fn test_grad_multi_plane_matches_cpu() {
+        let Some(device) = try_device() else { return };
+        let (_, _, params) = triangle_setup();
+        let n = 100;
+        let embd: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let t = i as f32 * 0.37;
+                vec![t.cos() * (1.0 + i as f32 * 0.05), t.sin() * 2.0]
+            })
+            .collect();
+        let mut graph: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let deg = 1 + (i * 7) % 40;
+            for s in 1..=deg {
+                let j = (i + s * 3) % n;
+                if j == i || graph[i].iter().any(|&(k, _)| k == j) {
+                    continue;
+                }
+                let w = 0.1 + ((i * 31 + j * 17) % 10) as f32 / 10.0;
+                graph[i].push((j, w));
+                graph[j].push((i, w));
+            }
+        }
+        for row in &mut graph {
+            row.sort_by_key(|&(j, _)| j);
+        }
+
+        for epoch in [1, 3, 7] {
+            let (got, csr) = run_grad_kernel(&device, &embd, &graph, &params, epoch, 42);
+            let embd_flat: Vec<f32> = embd.iter().flatten().copied().collect();
+            let want = cpu_grad_accum(
+                &embd_flat,
+                &csr,
+                2,
+                epoch,
+                42,
+                params.neg_sample_rate,
+                &params,
+                None,
+            );
+            assert_close(&got, &want, 1e-3, "multi-plane");
+        }
+    }
+
+    // One-node target windows, so every negative goes through its own
+    // `umap_neg_window` launch.
+    #[test]
+    fn test_grad_negative_windows_match_cpu() {
+        let Some(device) = try_device() else { return };
+        let (embd, graph, params) = triangle_setup();
+        let client = <WgpuRuntime>::client(&device);
+        let csr = UmapCsrGraph::from_graph(&graph).unwrap();
+        let mut state = UmapGpuState::<f32>::upload(&embd, &csr, &params, None, &client).unwrap();
+        state.neg_window = 1;
+
+        let epoch = 5;
+        launch_grad_accum(&client, &state, &params, epoch, 42, None);
+        let got = state.node_grad.clone().read(&client).unwrap();
+
+        let embd_flat: Vec<f32> = embd.iter().flatten().copied().collect();
+        let want = cpu_grad_accum(
+            &embd_flat,
+            &csr,
+            embd[0].len(),
+            epoch,
+            42,
+            params.neg_sample_rate,
+            &params,
+            None,
+        );
+
+        assert_close(&got, &want, 1e-4, "negative-windows");
     }
 
     // Single hand-computed active edge. Pair of points at (0,0) and (3,0),
@@ -1724,7 +2077,7 @@ mod tests {
             b: 1.0,
             lr: 1.0,
             gamma: 1.0,
-            n_epochs: 10,
+            n_epochs: Some(10),
             neg_sample_rate: 0,
             min_dist: 0.1,
             beta1: 0.9,
@@ -1732,7 +2085,7 @@ mod tests {
             eps: 1e-7,
         };
 
-        let (got, _, _) = run_grad_kernel(&device, &embd, &graph, &params, 5, 42);
+        let (got, _) = run_grad_kernel(&device, &embd, &graph, &params, 5, 42);
 
         // dist_sq = 9, b = 1, a = 1
         // dist_sq_b = 9
@@ -1752,8 +2105,8 @@ mod tests {
         let Some(device) = try_device() else { return };
         let (embd, graph, params) = triangle_setup();
 
-        let (got1, _, _) = run_grad_kernel(&device, &embd, &graph, &params, 5, 42);
-        let (got2, _, _) = run_grad_kernel(&device, &embd, &graph, &params, 5, 42);
+        let (got1, _) = run_grad_kernel(&device, &embd, &graph, &params, 5, 42);
+        let (got2, _) = run_grad_kernel(&device, &embd, &graph, &params, 5, 42);
         assert_eq!(got1, got2);
     }
 
@@ -1783,8 +2136,7 @@ mod tests {
 
         let limits = GpuLimits::from_client(&client);
         let wg_size = umap_workgroup_size(&limits);
-        let (cubes_node, cubes_elem, cubes_edge) =
-            plan_grids(n, n_dim, 0, wg_size, &limits).unwrap();
+        let (cubes_node, cubes_elem) = plan_grids(n, n_dim, wg_size, &limits).unwrap();
 
         let state = UmapGpuState::<f32> {
             embd: GpuTensor::from_slice(embd, vec![n, n_dim], &client).unwrap(),
@@ -1795,9 +2147,11 @@ mod tests {
 
             node_edge_offsets: placeholder_u32.clone(),
             csr_edge_idx: placeholder_u32.clone(),
-            csr_other_node: placeholder_u32,
-            epochs_per_sample: placeholder_f.clone(),
-            epoch_of_next_sample: placeholder_f.clone(),
+            csr_other_node: placeholder_u32.clone(),
+            rates: placeholder_u32.clone(),
+            neg_total: placeholder_u32,
+            neg_window: NEG_WINDOW_NODES,
+            plane_rows: plane_partitions(wg_size, &limits).is_some(),
 
             grad_norm_partial: placeholder_f.clone(),
 
@@ -1811,12 +2165,11 @@ mod tests {
             wg_size,
             cubes_node,
             cubes_elem,
-            cubes_edge,
 
             n,
             n_dim,
             n_edges: 0,
-            n_epochs: params.n_epochs,
+            n_epochs: params.epochs(n),
         };
 
         launch_adam_update(&client, &state, params, epoch);
@@ -1834,7 +2187,7 @@ mod tests {
             b: 0.9,
             lr: 1.0,
             gamma: 1.0,
-            n_epochs: 10,
+            n_epochs: Some(10),
             neg_sample_rate: 5,
             min_dist: 0.1,
             beta1: 0.9,
@@ -1871,7 +2224,7 @@ mod tests {
         params.beta1 = 0.9;
         params.beta2 = 0.999;
         params.eps = 1e-7;
-        params.n_epochs = 10;
+        params.n_epochs = Some(10);
 
         let embd = vec![0.0_f32];
         let m = vec![0.0_f32];
@@ -1939,7 +2292,7 @@ mod tests {
             n_dim,
             &params,
             epoch,
-            params.n_epochs,
+            params.epochs(n),
         );
 
         // FP-tolerant: sqrt and FMAs may compile differently on GPU.
@@ -1991,47 +2344,6 @@ mod tests {
         assert_eq!(v1, v2);
     }
 
-    // -- Edge schedule --
-
-    #[test]
-    fn test_schedule_active_edges_advance() {
-        let Some(device) = try_device() else { return };
-        let (client, csr, _, state) = build_state(&device);
-
-        // csr.epochs_per_sample = [1.0, 2.0, 1.0], initial cursors match.
-        // At epoch=5, all three edges are active (5 >= 1, 2, 1) -> all advance.
-        launch_edge_schedule_update(&client, &state, 5);
-
-        let got = state.epoch_of_next_sample.clone().read(&client).unwrap();
-        let want: Vec<f32> = csr.epochs_per_sample.iter().map(|p| p * 2.0).collect();
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn test_schedule_inactive_edges_untouched() {
-        let Some(device) = try_device() else { return };
-        let (client, csr, _, state) = build_state(&device);
-
-        // At epoch=0, no edge has ticked yet (cursors are 1.0, 2.0, 1.0 all > 0).
-        launch_edge_schedule_update(&client, &state, 0);
-
-        let got = state.epoch_of_next_sample.clone().read(&client).unwrap();
-        assert_eq!(got, csr.epochs_per_sample);
-    }
-
-    #[test]
-    fn test_schedule_mixed_active_inactive() {
-        let Some(device) = try_device() else { return };
-        let (client, _, _, state) = build_state(&device);
-
-        // At epoch=1, cursors [1.0, 2.0, 1.0]: edges 0 and 2 tick (1 >= 1),
-        // edge 1 doesn't (1 < 2).
-        launch_edge_schedule_update(&client, &state, 1);
-
-        let got = state.epoch_of_next_sample.clone().read(&client).unwrap();
-        assert_eq!(got, vec![2.0, 2.0, 2.0]);
-    }
-
     // -- Driver loop --
 
     // Two triangles connected by a weak edge; final embedding should compress
@@ -2060,7 +2372,7 @@ mod tests {
         ];
 
         let mut params = UmapOptimParams::<f32>::default_2d();
-        params.n_epochs = 200;
+        params.n_epochs = Some(200);
 
         optimise_embedding_adam_gpu::<f32>(
             &mut embd,

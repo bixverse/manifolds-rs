@@ -7,14 +7,20 @@
 //! into a per-epoch node order, and "hard negatives" on large layouts, i.e.
 //! negatives drawn from a window around each node in a random 1-D projection
 //! of the embedding. Every epoch is a Jacobi step: gradients are accumulated
-//! against the frozen embedding, then all nodes take their Adam step.
+//! against the frozen embedding, then all nodes take their Adam step. A full
+//! run starts by rescaling the initialisation to its force-balance scale
+//! ([`crate::training::umap_init_balance`]).
 
 use rand::{rngs::SmallRng, seq::SliceRandom, Rng, SeedableRng};
 use rand_distr::StandardNormal;
 use rayon::prelude::*;
 
 use crate::prelude::*;
-use crate::training::umap_csr::UmapCsrGraph;
+use crate::training::umap_csr::{
+    negative_hash_key, RadialTable, SampleScratch, SampleSource, UmapCsrGraph, ATTR_TABLE_EXP,
+    NODE_CHUNK, REP_TABLE_EXP,
+};
+use crate::training::umap_init_balance::{balance_multiplier, BalanceSettings};
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 
 ///////////////
@@ -34,8 +40,12 @@ pub(crate) const V06_ADAM_EPS: f64 = 1e-4;
 /// Stretch on the negative-sampling period, so the 0.6 optimiser draws
 /// `1 / 1.5` as many negatives per positive as the nominal rate. Both
 /// endpoints of an edge draw them, so the total is still above the classic
-/// single-endpoint scheme.
-pub(crate) const V06_NEG_PERIOD_SCALE: f64 = 1.5;
+/// single-endpoint scheme. Kept as the fraction [`V06_NEG_PERIOD`], so the
+/// stateless samplers can count negatives in integers.
+pub(crate) const V06_NEG_PERIOD_SCALE: f64 = V06_NEG_PERIOD.0 as f64 / V06_NEG_PERIOD.1 as f64;
+
+/// [`V06_NEG_PERIOD_SCALE`] as `(numerator, denominator)`.
+pub(crate) const V06_NEG_PERIOD: (u32, u32) = (3, 2);
 
 /// Additive epsilon on the repulsive squared distance.
 pub(crate) const V06_REP_EPS: f64 = 0.001;
@@ -52,9 +62,19 @@ pub(crate) const V06_SMALL_LAYOUT_MAX: usize = 1024;
 /// Attraction multiplier on the small-layout path.
 pub(crate) const V06_SMALL_ATTRACTION_SCALE: f64 = 0.5;
 
-/// Default hard-negative window. Layouts with fewer nodes than this draw
-/// negatives from the whole embedding.
-pub const V06_DEFAULT_NEG_SELECTION_RANGE: usize = 200_000;
+/// Hard-negative window as a fraction of the nodes, umap-learn's `"auto"`
+/// rule. See [`auto_neg_selection_range`].
+const V06_AUTO_RANGE_FRACTION: f64 = 0.15;
+
+/// Smallest window of the `"auto"` rule.
+const V06_AUTO_RANGE_FLOOR: usize = 1_000;
+
+/// Largest window of the `"auto"` rule.
+const V06_AUTO_RANGE_CEILING: usize = 100_000;
+
+/// Above this fraction of the nodes the `"auto"` window switches hard
+/// negatives off.
+const V06_AUTO_RANGE_MAX_FRACTION: f64 = 0.5;
 
 /// Floor on the hard-negative window, so a small configured range still
 /// leaves a usable candidate pool.
@@ -101,6 +121,28 @@ const V06_TAIL_SPAN: f64 = 0.15;
 /// See [`V06_TAIL_SPAN`].
 const V06_TAIL_FLOOR: f64 = 0.05;
 
+/// Fewest directed CSR entries one rayon task of an epoch gets. Coarse levels
+/// of the recursive initialisation hold a few thousand entries, where the
+/// fork-join overhead of finely split tasks outweighs the work; full-size
+/// layouts still split into far more tasks than threads.
+const V06_TASK_ENTRIES: usize = 4_096;
+
+/// Below this many nodes the per-epoch projection order is computed on one
+/// thread and ordered by [`radix_order`]; waking the pool costs more than the
+/// work at the sizes of the coarse levels. Not tuned above that.
+const V06_PAR_SORT_MIN: usize = 262_144;
+
+/// Bins of the approximate projection order from [`V06_PAR_SORT_MIN`]
+/// nodes.
+const V06_ORDER_BINS: usize = 2048;
+
+/// Buckets per pass of [`radix_order`] (11-bit digits, three passes over a
+/// 32-bit key).
+const RADIX_BUCKETS: usize = 1 << 11;
+
+/// Digit mask of [`radix_order`].
+const RADIX_MASK: usize = RADIX_BUCKETS - 1;
+
 /// Quantiles whose span sets the robust spread in [`rescale_isotropic`].
 const V06_RESCALE_QUANTILES: (f64, f64) = (0.05, 0.95);
 
@@ -145,6 +187,88 @@ struct EdgeClock<T> {
     next_sample: T,
     /// Epoch up to which negatives have been drawn for this entry
     next_neg: T,
+}
+
+/// Hard-negative window for a layout of `n` nodes, as umap-learn's
+/// `negative_selection_range="auto"`: [`V06_AUTO_RANGE_FRACTION`] of the
+/// nodes, clamped to [`V06_AUTO_RANGE_FLOOR`] and [`V06_AUTO_RANGE_CEILING`].
+/// A window above [`V06_AUTO_RANGE_MAX_FRACTION`] of the nodes means no hard
+/// negatives (below 2000 nodes).
+///
+/// ### Params
+///
+/// * `n` - Number of nodes
+///
+/// ### Returns
+///
+/// The window, `n` when hard negatives are off.
+pub fn auto_neg_selection_range(n: usize) -> usize {
+    let window = (V06_AUTO_RANGE_FRACTION * n as f64)
+        .max(V06_AUTO_RANGE_FLOOR as f64)
+        .min(V06_AUTO_RANGE_CEILING as f64);
+    if window > V06_AUTO_RANGE_MAX_FRACTION * n as f64 {
+        return n;
+    }
+    (window.round() as usize).clamp(1, n.max(1))
+}
+
+/// Mean negatives per edge firing of the stateless samplers,
+/// `neg_sample_rate / V06_NEG_PERIOD_SCALE` as an exact fraction.
+///
+/// ### Params
+///
+/// * `neg_sample_rate` - Nominal negatives per positive
+///
+/// ### Returns
+///
+/// `(numerator, denominator)`.
+pub(crate) fn neg_per_firing(neg_sample_rate: usize) -> (u32, u32) {
+    (neg_sample_rate as u32 * V06_NEG_PERIOD.1, V06_NEG_PERIOD.0)
+}
+
+/// Attractive gradient coefficient `-2ab t^(b-1) / (1 + a t^b)` at squared
+/// distance `t`.
+///
+/// ### Params
+///
+/// * `t` - Squared distance
+/// * `a` - Curve parameter `a`
+/// * `b` - Curve parameter `b`
+///
+/// ### Returns
+///
+/// The coefficient on `(y_i - y_j)`, `0` at `t = 0`.
+fn attraction_coeff(t: f64, a: f64, b: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let power = t.powf(b);
+    -2.0 * a * b * power / (t * (a * power + 1.0))
+}
+
+/// Soft-clipped repulsive gradient coefficient at squared distance `t`, with
+/// the hard-negative scale applied before the clip.
+///
+/// ### Params
+///
+/// * `t` - Squared distance
+/// * `a` - Curve parameter `a`
+/// * `b` - Curve parameter `b`
+/// * `gamma` - Repulsion strength
+/// * `clip` - `min(gamma, V06_REP_CLIP_MAX)`
+/// * `scale` - Hard-negative repulsion scale
+///
+/// ### Returns
+///
+/// The coefficient on `(y_i - y_k)`, `0` at `t = 0`.
+fn repulsion_coeff_f64(t: f64, a: f64, b: f64, gamma: f64, clip: f64, scale: f64) -> f64 {
+    // gamma = 0 would give 0 * tanh(0 / 0)
+    if t <= 0.0 || gamma <= 0.0 {
+        return 0.0;
+    }
+    let c = scale * 2.0 * gamma * b / ((V06_REP_EPS + t) * (a * t.powf(b) + 1.0));
+    let r = t.sqrt();
+    clip * (c * r / gamma).tanh() / r
 }
 
 /// Linear-interpolation quantile of an unsorted slice, as numpy's default.
@@ -207,6 +331,8 @@ pub(crate) fn alpha_schedule(n_epochs: usize, lr: f64, good_init: bool) -> Vec<f
 ///
 /// Hard negatives for a node are drawn from a window around its rank, so
 /// they are nodes that are close in the embedding along that direction.
+/// From [`V06_PAR_SORT_MIN`] nodes the order is binned ([`binned_ranks`]),
+/// below it exact up to [`radix_order`]'s key precision.
 ///
 /// ### Params
 ///
@@ -234,29 +360,175 @@ where
         .max(f64::MIN_POSITIVE);
     dir.iter_mut().for_each(|x| *x /= norm);
 
-    let proj: Vec<f64> = embd
-        .par_chunks_exact(n_dim)
-        .map(|p| {
-            p.iter()
-                .zip(&dir)
-                .map(|(x, d)| x.to_f64().unwrap() * d)
-                .sum()
-        })
-        .collect();
+    let project = |p: &[T]| -> f64 {
+        p.iter()
+            .zip(&dir)
+            .map(|(x, d)| x.to_f64().unwrap() * d)
+            .sum()
+    };
+    let n = embd.len() / n_dim;
+    let parallel = n >= V06_PAR_SORT_MIN;
+    let proj: Vec<f64> = if parallel {
+        embd.par_chunks_exact(n_dim).map(project).collect()
+    } else {
+        embd.chunks_exact(n_dim).map(project).collect()
+    };
 
-    let mut order: Vec<u32> = (0..proj.len() as u32).collect();
-    // ties broken by index keep the order reproducible
-    order.par_sort_unstable_by(|&i, &j| {
-        proj[i as usize]
-            .total_cmp(&proj[j as usize])
-            .then(i.cmp(&j))
-    });
+    if parallel {
+        let ranks = binned_ranks(&proj);
+        let mut order = vec![0u32; n];
+        for (i, &r) in ranks.iter().enumerate() {
+            order[r as usize] = i as u32;
+        }
+        return (order, ranks);
+    }
+    let order = radix_order(&proj);
 
     let mut ranks = vec![0u32; order.len()];
     for (k, &i) in order.iter().enumerate() {
         ranks[i as usize] = k as u32;
     }
     (order, ranks)
+}
+
+/// Ranks of `values` under a counting sort into [`V06_ORDER_BINS`]
+/// equal-width bins, ties by index.
+///
+/// Approximate: values that share a bin keep index order. A bin is far
+/// narrower than a hard-negative window, so the windows barely move. The
+/// result does not depend on the thread count.
+///
+/// ### Params
+///
+/// * `values` - Values to rank
+///
+/// ### Returns
+///
+/// `ranks[i]`, the position of `i` in the binned order.
+fn binned_ranks(values: &[f64]) -> Vec<u32> {
+    let n = values.len();
+    let (lo, hi) = values
+        .par_iter()
+        .fold(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo, hi), &x| (lo.min(x), hi.max(x)),
+        )
+        .reduce(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        );
+    let scale = if hi > lo {
+        V06_ORDER_BINS as f64 / (hi - lo)
+    } else {
+        0.0
+    };
+    let bin = |x: f64| (((x - lo) * scale) as usize).min(V06_ORDER_BINS - 1);
+    let chunk = n.div_ceil(rayon::current_num_threads()).max(1);
+    // per-chunk histograms, then turned into each chunk's first slot per bin
+    let mut starts: Vec<Vec<u32>> = values
+        .par_chunks(chunk)
+        .map(|c| {
+            let mut h = vec![0u32; V06_ORDER_BINS];
+            c.iter().for_each(|&x| h[bin(x)] += 1);
+            h
+        })
+        .collect();
+    let mut total = 0;
+    for b in 0..V06_ORDER_BINS {
+        for h in &mut starts {
+            (h[b], total) = (total, total + h[b]);
+        }
+    }
+    let mut ranks = vec![0u32; n];
+    ranks
+        .par_chunks_mut(chunk)
+        .zip(values.par_chunks(chunk))
+        .zip(starts.par_iter_mut())
+        .for_each(|((r, c), h)| {
+            for (r, &x) in r.iter_mut().zip(c) {
+                let b = bin(x);
+                *r = h[b];
+                h[b] += 1;
+            }
+        });
+    ranks
+}
+
+/// Bits of an `f64` whose unsigned order is the `total_cmp` order.
+///
+/// ### Params
+///
+/// * `x` - The value
+///
+/// ### Returns
+///
+/// The order-preserving key.
+#[inline(always)]
+fn total_order_bits(x: f64) -> u64 {
+    let bits = x.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    }
+}
+
+/// Indices that sort `values`, by an LSD radix sort on the upper 32 bits of
+/// their order-preserving keys (sign, exponent and 20 mantissa bits).
+///
+/// The sort is stable, so values that agree to that precision keep index
+/// order. Linear in `n`, unlike the comparison sort it replaces on the small
+/// per-epoch orders of the coarse levels.
+///
+/// ### Params
+///
+/// * `values` - Values to order
+///
+/// ### Returns
+///
+/// `order` with `values[order[k]]` non-decreasing.
+fn radix_order(values: &[f64]) -> Vec<u32> {
+    let n = values.len();
+    let mut cur: Vec<(u32, u32)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| ((total_order_bits(x) >> 32) as u32, i as u32))
+        .collect();
+    let mut nxt = vec![(0u32, 0u32); n];
+    for shift in [0u32, 11, 22] {
+        let mut count = [0usize; RADIX_BUCKETS + 1];
+        for &(k, _) in &cur {
+            count[((k >> shift) as usize & RADIX_MASK) + 1] += 1;
+        }
+        if count.contains(&n) {
+            continue;
+        }
+        for b in 0..RADIX_BUCKETS {
+            count[b + 1] += count[b];
+        }
+        for &item in &cur {
+            let b = (item.0 >> shift) as usize & RADIX_MASK;
+            nxt[count[b]] = item;
+            count[b] += 1;
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    cur.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Nodes one rayon task of an epoch gets, so that it holds about
+/// [`V06_TASK_ENTRIES`] CSR entries.
+///
+/// ### Params
+///
+/// * `csr` - Graph in CSR form
+///
+/// ### Returns
+///
+/// The minimum number of nodes per task, at least `1`.
+fn nodes_per_task<T>(csr: &UmapCsrGraph<T>) -> usize {
+    let avg_degree = (csr.csr_other_node.len() / csr.n.max(1)).max(1);
+    (V06_TASK_ENTRIES / avg_degree).max(1)
 }
 
 /// Start of the hard-negative window centred on `center`, clamped to the
@@ -533,8 +805,21 @@ where
     }
     let characteristic = (log_span_sum / n_dim as f64).exp();
     let target = (n as f64).log10() * 3.0 * (gamma + 1.0).log2();
-    let mult = target / characteristic;
+    centre_and_scale(embd, n_dim, &mean, target / characteristic);
+}
 
+/// Centre an embedding and multiply it by one factor.
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `mean` - Per-axis mean `[n_dim]`
+/// * `mult` - Multiplier applied after centring
+fn centre_and_scale<T>(embd: &mut [T], n_dim: usize, mean: &[f64], mult: f64)
+where
+    T: ManifoldsFloat,
+{
     embd.par_chunks_exact_mut(n_dim).for_each(|p| {
         for d in 0..n_dim {
             p[d] = T::from_f64((p[d].to_f64().unwrap() - mean[d]) * mult).unwrap();
@@ -542,14 +827,66 @@ where
     });
 }
 
+/// Centre an initialisation and put it at its force-balance scale, as
+/// umap-learn's `init_rescale="balance"`.
+///
+/// Falls back to [`rescale_isotropic`] when no balance scale exists.
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `csr` - The layout graph
+/// * `cfg` - The layout configuration the run will use
+pub(crate) fn rescale_balance<T>(
+    embd: &mut [T],
+    n_dim: usize,
+    csr: &UmapCsrGraph<T>,
+    cfg: &V06Config<T>,
+) where
+    T: ManifoldsFloat,
+{
+    let n = embd.len() / n_dim.max(1);
+    if n == 0 {
+        return;
+    }
+    let settings = BalanceSettings {
+        a: cfg.a.to_f64().unwrap(),
+        b: cfg.b.to_f64().unwrap(),
+        gamma: cfg.gamma.to_f64().unwrap(),
+        neg_sample_rate: cfg.neg_sample_rate as f64,
+        window: n.min(V06_MIN_NEG_SELECTION_RANGE.max(cfg.neg_selection_range)),
+        neg_scale: HardNegScale::new(cfg.neg_selection_range, n).scale,
+        att_scale: if n <= V06_SMALL_LAYOUT_MAX {
+            V06_SMALL_ATTRACTION_SCALE
+        } else {
+            1.0
+        },
+        clip_max: V06_REP_CLIP_MAX,
+        rep_eps: V06_REP_EPS,
+        neg_period_scale: V06_NEG_PERIOD_SCALE,
+    };
+    match balance_multiplier(embd, n_dim, csr, &settings) {
+        Some(mult) => {
+            let mut mean = vec![0.0f64; n_dim];
+            for p in embd.chunks_exact(n_dim) {
+                for d in 0..n_dim {
+                    mean[d] += p[d].to_f64().unwrap();
+                }
+            }
+            mean.iter_mut().for_each(|m| *m /= n as f64);
+            centre_and_scale(embd, n_dim, &mean, mult);
+        }
+        None => rescale_isotropic(embd, n_dim, cfg.gamma.to_f64().unwrap()),
+    }
+}
+
 /// Run the 0.6 Adam layout on a flat embedding.
 ///
-/// Parallel over nodes per epoch. Each node walks its own CSR row: sampled
-/// edges pull it towards the neighbour, and each sampled edge draws its own
-/// negatives for that node, so both endpoints of an edge repel. Negatives
-/// are `order[(p * (epoch + q + 1)) mod range]` (offset into the node's
-/// hard-negative window when active) for CSR position `p` and draw `q`; the
-/// randomness is in `order`, reshuffled or re-projected every epoch.
+/// Dispatches on size like the reference: layouts above
+/// [`V06_SMALL_LAYOUT_MAX`] nodes take [`optimise_layout_v06_large`], smaller
+/// ones (the coarse levels of the recursive initialisation)
+/// [`optimise_layout_v06_small`].
 ///
 /// ### Params
 ///
@@ -557,18 +894,14 @@ where
 /// * `n_dim` - Embedding dimension
 /// * `csr` - Graph in CSR form
 /// * `cfg` - Layout configuration
-/// * `seed` - Seed for node orders, projections and the scale adaptation
+/// * `seed` - Seed for node orders, projections, negatives and the scale
+///   adaptation
 /// * `verbose` - `0` silent, `1` or `2` print the epoch every 50 epochs
 ///
 /// ### Returns
 ///
 /// `Ok(())`, or `ManifoldsError::GraphSizeMismatch` if the graph and the
 /// embedding disagree on the number of nodes.
-///
-/// ### References
-///
-/// McInnes, umap-learn 0.6, `umap/layouts.py`
-/// (`optimize_layout_euclidean_single_epoch_adam`).
 pub(crate) fn optimise_layout_v06<T>(
     embd: &mut [T],
     n_dim: usize,
@@ -580,7 +913,6 @@ pub(crate) fn optimise_layout_v06<T>(
 where
     T: ManifoldsFloat,
 {
-    let verbosity = parse_verbosity_level(verbose);
     let n = csr.n;
     if embd.len() != n * n_dim {
         return Err(ManifoldsError::GraphSizeMismatch {
@@ -588,11 +920,289 @@ where
             n_embd: embd.len() / n_dim.max(1),
         });
     }
+    if n > V06_SMALL_LAYOUT_MAX {
+        optimise_layout_v06_large(embd, n_dim, csr, cfg, seed, verbose);
+    } else {
+        optimise_layout_v06_small(embd, n_dim, csr, cfg, seed, verbose);
+    }
+    Ok(())
+}
 
-    let small = n <= V06_SMALL_LAYOUT_MAX;
-    let hard_negatives = cfg.neg_selection_range < n;
+/// The 0.6 Adam layout of a graph above [`V06_SMALL_LAYOUT_MAX`] nodes, as
+/// umap-learn's radial-table kernel computes it.
+///
+/// - Edge sampling is stateless: a fixed-point firing rate per CSR entry
+///   decides from the epoch alone whether the edge fires and how many
+///   negatives it draws ([`fires`], [`negatives_for_firing`]).
+/// - A node's negatives are a Weyl sequence hashed from the seed, the node
+///   and the epoch, mapped onto the whole embedding or, with hard negatives,
+///   onto the node's window of a projection-ordered copy of the positions.
+/// - Both force coefficients come from [`RadialTable`]s.
+/// - Nodes run in chunks per rayon task; within a chunk, node `i + 1`'s
+///   samples are resolved and prefetched before node `i`'s forces are
+///   computed, and each node takes its Adam step straight away, writing to a
+///   second buffer since the others still read its old position.
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `csr` - Graph in CSR form
+/// * `cfg` - Layout configuration
+/// * `seed` - Seed for projections, negatives and the scale adaptation
+/// * `verbose` - `0` silent, `1` or `2` print the epoch every 50 epochs
+///
+/// ### References
+///
+/// McInnes, umap-learn 0.6, `umap/layouts.py` (`_radial_table_adam_epoch`).
+fn optimise_layout_v06_large<T>(
+    embd: &mut [T],
+    n_dim: usize,
+    csr: &UmapCsrGraph<T>,
+    cfg: &V06Config<T>,
+    seed: u64,
+    verbose: usize,
+) where
+    T: ManifoldsFloat,
+{
+    let verbosity = parse_verbosity_level(verbose);
+    let n = csr.n;
+    let hard = cfg.neg_selection_range < n;
     let range = n.min(V06_MIN_NEG_SELECTION_RANGE.max(cfg.neg_selection_range));
     let mut neg_scale = HardNegScale::new(cfg.neg_selection_range, n);
+
+    let (a, b, gamma) = (
+        cfg.a.to_f64().unwrap(),
+        cfg.b.to_f64().unwrap(),
+        cfg.gamma.to_f64().unwrap(),
+    );
+    let clip = gamma.min(V06_REP_CLIP_MAX);
+    let lut = SplitPowLut::new(cfg.b);
+    let attr_table = RadialTable::new(ATTR_TABLE_EXP, |t| attraction_coeff(t, a, b));
+    let mut rep_table: Option<(f64, RadialTable)> = None;
+
+    let neg_per_firing = neg_per_firing(cfg.neg_sample_rate);
+    let rates = csr.firing_rates();
+    let max_deg = csr.max_degree();
+    let key = negative_hash_key(seed);
+    let task_nodes = nodes_per_task(csr);
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    let (mut order, mut ranks) = if hard {
+        projection_order(embd, n_dim, &mut rng)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut window = if hard {
+        vec![T::zero(); n * n_dim]
+    } else {
+        Vec::new()
+    };
+
+    let alphas = alpha_schedule(cfg.n_epochs, cfg.lr.to_f64().unwrap(), cfg.good_init);
+    let beta1 = T::from_f64(V06_BETA1).unwrap();
+    let beta2 = T::from_f64(V06_BETA2).unwrap();
+    let adam_eps = T::from_f64(V06_ADAM_EPS).unwrap();
+    let mut cur = embd.to_vec();
+    let mut nxt = vec![T::zero(); n * n_dim];
+    let mut m = vec![T::zero(); n * n_dim];
+    let mut v = vec![T::zero(); n * n_dim];
+
+    for epoch in 0..cfg.n_epochs {
+        if hard && HardNegScale::due(epoch, cfg.n_epochs) {
+            neg_scale.update(negative_force_ratio(
+                &cur,
+                n_dim,
+                &order,
+                cfg.neg_selection_range.max(1),
+                cfg,
+                &lut,
+                &mut adapt_rng,
+            ));
+        }
+        let scale = neg_scale.scale;
+        if rep_table.as_ref().is_none_or(|(s, _)| *s != scale) {
+            let table = RadialTable::new(REP_TABLE_EXP, |t| {
+                repulsion_coeff_f64(t, a, b, gamma, clip, scale)
+            });
+            rep_table = Some((scale, table));
+        }
+        let rep = &rep_table.as_ref().expect("built above").1;
+
+        if hard {
+            window
+                .par_chunks_exact_mut(n_dim)
+                .zip(order.par_iter())
+                .with_min_len(task_nodes)
+                .for_each(|(w, &i)| {
+                    let i = i as usize;
+                    w.copy_from_slice(&cur[i * n_dim..(i + 1) * n_dim]);
+                });
+        }
+        let pts: &[T] = &cur;
+        let src = SampleSource {
+            offsets: &csr.node_edge_offsets,
+            targets: &csr.csr_other_node,
+            rates: &rates,
+            neg_per_firing,
+            all_draw: true,
+            key,
+            pts,
+            neg_pts: if hard { &window } else { &cur },
+            n_dim,
+        };
+        let ranks_ro = &ranks;
+        let ep = epoch as u64;
+        let alpha = T::from_f64(alphas[epoch]).unwrap();
+        let t = T::from(epoch + 1).unwrap();
+        let bc1 = T::one() - beta1.powf(t);
+        let bc2 = T::one() - beta2.powf(t);
+
+        nxt.par_chunks_mut(NODE_CHUNK * n_dim)
+            .zip(m.par_chunks_mut(NODE_CHUNK * n_dim))
+            .zip(v.par_chunks_mut(NODE_CHUNK * n_dim))
+            .enumerate()
+            .with_min_len(task_nodes.div_ceil(NODE_CHUNK))
+            .for_each_init(
+                || {
+                    (
+                        SampleScratch::new(max_deg, neg_per_firing),
+                        vec![T::zero(); n_dim],
+                    )
+                },
+                |(sc, g), (c, ((out, mc), vc))| {
+                    let first = c * NODE_CHUNK;
+                    let last = first + out.len() / n_dim;
+                    // node i + 1 is resolved (and its rows prefetched) before
+                    // node i's forces are computed
+                    for i in first..=last {
+                        if i < last {
+                            let (start, span) = if hard {
+                                (window_start(ranks_ro[i] as usize, range, n), range as u64)
+                            } else {
+                                (0, n as u64)
+                            };
+                            src.resolve(sc, (i - first) & 1, i, ep, start, span);
+                        }
+                        if i == first {
+                            continue;
+                        }
+                        let node = i - 1;
+                        let slot = (node - first) & 1;
+                        let (n_fired, n_neg) = sc.counts[slot];
+                        let yi = &pts[node * n_dim..(node + 1) * n_dim];
+                        if n_dim == 2 {
+                            let mut g2 = [T::zero(); 2];
+                            for &p in &sc.fired[slot][..n_fired] {
+                                let o = src.targets[p as usize] as usize * 2;
+                                let (d0, d1) = (yi[0] - pts[o], yi[1] - pts[o + 1]);
+                                let coeff = attr_table
+                                    .coeff(d0 * d0 + d1 * d1, |t| attraction_coeff(t, a, b));
+                                g2[0] += coeff * d0;
+                                g2[1] += coeff * d1;
+                            }
+                            for &row in &sc.neg[slot][..n_neg] {
+                                let o = row as usize * 2;
+                                let (d0, d1) = (yi[0] - src.neg_pts[o], yi[1] - src.neg_pts[o + 1]);
+                                let coeff = rep.coeff(d0 * d0 + d1 * d1, |t| {
+                                    repulsion_coeff_f64(t, a, b, gamma, clip, scale)
+                                });
+                                g2[0] += coeff * d0;
+                                g2[1] += coeff * d1;
+                            }
+                            g.copy_from_slice(&g2);
+                        } else {
+                            g.fill(T::zero());
+                            for &p in &sc.fired[slot][..n_fired] {
+                                let j = src.targets[p as usize] as usize;
+                                let o = &pts[j * n_dim..(j + 1) * n_dim];
+                                let t = yi
+                                    .iter()
+                                    .zip(o)
+                                    .fold(T::zero(), |s, (x, y)| s + (*x - *y) * (*x - *y));
+                                let coeff = attr_table.coeff(t, |t| attraction_coeff(t, a, b));
+                                for d in 0..n_dim {
+                                    g[d] += coeff * (yi[d] - o[d]);
+                                }
+                            }
+                            for &row in &sc.neg[slot][..n_neg] {
+                                let k = row as usize;
+                                let o = &src.neg_pts[k * n_dim..(k + 1) * n_dim];
+                                let t = yi
+                                    .iter()
+                                    .zip(o)
+                                    .fold(T::zero(), |s, (x, y)| s + (*x - *y) * (*x - *y));
+                                let coeff = rep
+                                    .coeff(t, |t| repulsion_coeff_f64(t, a, b, gamma, clip, scale));
+                                for d in 0..n_dim {
+                                    g[d] += coeff * (yi[d] - o[d]);
+                                }
+                            }
+                        }
+                        let base = (node - first) * n_dim;
+                        for d in 0..n_dim {
+                            let (k, gd) = (base + d, g[d]);
+                            if gd == T::zero() {
+                                out[k] = yi[d];
+                                continue;
+                            }
+                            mc[k] = beta1 * mc[k] + (T::one() - beta1) * gd;
+                            vc[k] = beta2 * vc[k] + (T::one() - beta2) * gd * gd;
+                            out[k] =
+                                yi[d] + alpha * (mc[k] / bc1) / ((vc[k] / bc2).sqrt() + adam_eps);
+                        }
+                    }
+                },
+            );
+        std::mem::swap(&mut cur, &mut nxt);
+
+        if hard {
+            (order, ranks) = projection_order(&cur, n_dim, &mut rng);
+        }
+        if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == cfg.n_epochs) {
+            println!("  Epoch {}/{}", epoch + 1, cfg.n_epochs);
+        }
+    }
+    embd.copy_from_slice(&cur);
+}
+
+/// The 0.6 Adam layout of a graph of at most [`V06_SMALL_LAYOUT_MAX`] nodes,
+/// as umap-learn's small-layout kernel computes it.
+///
+/// Parallel over nodes per epoch. Each node walks its own CSR row: sampled
+/// edges pull it towards the neighbour at half strength, and each sampled
+/// edge draws its own negatives for that node, so both endpoints of an edge
+/// repel. Negatives are `order[(p * (epoch + q + 1)) mod n]` for CSR position
+/// `p` and draw `q`; the randomness is in `order`, reshuffled or re-projected
+/// every epoch.
+///
+/// ### Params
+///
+/// * `embd` - Flat row-major embedding `[n * n_dim]`, modified in place
+/// * `n_dim` - Embedding dimension
+/// * `csr` - Graph in CSR form
+/// * `cfg` - Layout configuration
+/// * `seed` - Seed for the node orders
+/// * `verbose` - `0` silent, `1` or `2` print the epoch every 50 epochs
+///
+/// ### References
+///
+/// McInnes, umap-learn 0.6, `umap/layouts.py`
+/// (`optimize_small_layout_euclidean_single_epoch_adam`).
+fn optimise_layout_v06_small<T>(
+    embd: &mut [T],
+    n_dim: usize,
+    csr: &UmapCsrGraph<T>,
+    cfg: &V06Config<T>,
+    seed: u64,
+    verbose: usize,
+) where
+    T: ManifoldsFloat,
+{
+    let verbosity = parse_verbosity_level(verbose);
+    let n = csr.n;
+    let hard_negatives = cfg.neg_selection_range < n;
 
     let lut = SplitPowLut::new(cfg.b);
     let two = T::from_f64(2.0).unwrap();
@@ -600,11 +1210,7 @@ where
     let two_gamma_b = two * cfg.gamma * cfg.b;
     let rep_clip = cfg.gamma.min(T::from_f64(V06_REP_CLIP_MAX).unwrap());
     let rep_eps = T::from_f64(V06_REP_EPS).unwrap();
-    let attr_scale = if small {
-        T::from_f64(V06_SMALL_ATTRACTION_SCALE).unwrap()
-    } else {
-        T::one()
-    };
+    let attr_scale = T::from_f64(V06_SMALL_ATTRACTION_SCALE).unwrap();
     let beta1 = T::from_f64(V06_BETA1).unwrap();
     let beta2 = T::from_f64(V06_BETA2).unwrap();
     let adam_eps = T::from_f64(V06_ADAM_EPS).unwrap();
@@ -618,6 +1224,7 @@ where
         .collect();
 
     let offsets = &csr.node_edge_offsets;
+    let task_nodes = nodes_per_task(csr);
     let mut clocks: Vec<EdgeClock<T>> = csr
         .csr_edge_idx
         .iter()
@@ -636,12 +1243,7 @@ where
     }
 
     let mut rng = SmallRng::seed_from_u64(seed);
-    let mut adapt_rng = SmallRng::seed_from_u64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    let (mut order, mut ranks): (Vec<u32>, Vec<u32>) = if !small && hard_negatives {
-        projection_order(embd, n_dim, &mut rng)
-    } else {
-        ((0..n as u32).collect(), (0..n as u32).collect())
-    };
+    let mut order: Vec<u32> = (0..n as u32).collect();
 
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr.to_f64().unwrap(), cfg.good_init);
     let mut grads = vec![T::zero(); n * n_dim];
@@ -649,166 +1251,73 @@ where
     let mut v = vec![T::zero(); n * n_dim];
 
     for epoch in 0..cfg.n_epochs {
-        if !small && hard_negatives && HardNegScale::due(epoch, cfg.n_epochs) {
-            neg_scale.update(negative_force_ratio(
-                embd,
-                n_dim,
-                &order,
-                cfg.neg_selection_range.max(1),
-                cfg,
-                &lut,
-                &mut adapt_rng,
-            ));
-        }
-
         let epoch_t = T::from(epoch).unwrap();
-        let neg_scale_t = if small {
-            T::one()
-        } else {
-            T::from_f64(neg_scale.scale).unwrap()
-        };
         let embd_ro: &[T] = embd;
         let order_ro = &order;
-        let ranks_ro = &ranks;
 
-        if n_dim == 2 {
-            // as the general pass below, with the node's step in registers
-            let (pts, _) = embd_ro.as_chunks::<2>();
-            let (g2, _) = grads.as_chunks_mut::<2>();
-            g2.par_iter_mut()
-                .zip(rows.par_iter_mut())
-                .enumerate()
-                .for_each(|(i, (grad, row_clocks))| {
-                    let yi = pts[i];
-                    let mut g = [T::zero(); 2];
-                    let row_start = offsets[i] as usize;
-                    let win_start = if small {
-                        0
-                    } else {
-                        window_start(ranks_ro[i] as usize, range, n)
-                    };
-                    let modulus = if small { n } else { range };
+        grads
+            .par_chunks_exact_mut(n_dim)
+            .zip(rows.par_iter_mut())
+            .enumerate()
+            .with_min_len(task_nodes)
+            .for_each(|(i, (grad, row_clocks))| {
+                grad.iter_mut().for_each(|g| *g = T::zero());
+                let current = &embd_ro[i * n_dim..(i + 1) * n_dim];
+                let row_start = offsets[i] as usize;
 
-                    for (local, clock) in row_clocks.iter_mut().enumerate() {
-                        if clock.next_sample > epoch_t {
-                            continue;
-                        }
-                        let p = row_start + local;
-                        let e = csr.csr_edge_idx[p] as usize;
-                        let yj = pts[csr.csr_other_node[p] as usize];
-                        let (d0, d1) = (yi[0] - yj[0], yi[1] - yj[1]);
-                        let dist_sq = T::zero() + d0 * d0 + d1 * d1;
-                        if dist_sq > T::zero() {
-                            let dist_sq_b = lut.get(dist_sq);
-                            let coeff = -attr_scale * two_a_b * dist_sq_b
-                                / (dist_sq * (cfg.a * dist_sq_b + T::one()));
-                            g[0] += coeff * d0;
-                            g[1] += coeff * d1;
-                        }
-                        clock.next_sample += csr.epochs_per_sample[e];
-
-                        let n_neg = ((epoch_t - clock.next_neg) / epochs_per_neg[e])
-                            .floor()
-                            .to_usize()
-                            .unwrap_or(0);
-                        for q in 0..n_neg {
-                            let hash = ((p as u64) * (epoch as u64 + q as u64 + 1) % modulus as u64)
-                                as usize;
-                            let yk = pts[order_ro[(win_start + hash) % n] as usize];
-                            let (d0, d1) = (yi[0] - yk[0], yi[1] - yk[1]);
-                            let dist_sq = T::zero() + d0 * d0 + d1 * d1;
-                            if dist_sq > T::zero() {
-                                let coeff = neg_scale_t
-                                    * repulsion_coeff(
-                                        dist_sq,
-                                        lut.get(dist_sq),
-                                        cfg.a,
-                                        two_gamma_b,
-                                        cfg.gamma,
-                                        rep_clip,
-                                        rep_eps,
-                                    );
-                                g[0] += coeff * d0;
-                                g[1] += coeff * d1;
-                            }
-                        }
-                        clock.next_neg += T::from(n_neg).unwrap() * epochs_per_neg[e];
+                for (local, clock) in row_clocks.iter_mut().enumerate() {
+                    if clock.next_sample > epoch_t {
+                        continue;
                     }
-                    *grad = g;
-                });
-        } else {
-            grads
-                .par_chunks_exact_mut(n_dim)
-                .zip(rows.par_iter_mut())
-                .enumerate()
-                .for_each(|(i, (grad, row_clocks))| {
-                    grad.iter_mut().for_each(|g| *g = T::zero());
-                    let base_i = i * n_dim;
-                    let current = &embd_ro[base_i..base_i + n_dim];
-                    let row_start = offsets[i] as usize;
-                    let win_start = if small {
-                        0
-                    } else {
-                        window_start(ranks_ro[i] as usize, range, n)
-                    };
-                    let modulus = if small { n } else { range };
+                    let p = row_start + local;
+                    let e = csr.csr_edge_idx[p] as usize;
+                    let j = csr.csr_other_node[p] as usize;
+                    let other = &embd_ro[j * n_dim..(j + 1) * n_dim];
 
-                    for (local, clock) in row_clocks.iter_mut().enumerate() {
-                        if clock.next_sample > epoch_t {
-                            continue;
+                    let dist_sq = current
+                        .iter()
+                        .zip(other)
+                        .fold(T::zero(), |s, (x, y)| s + (*x - *y) * (*x - *y));
+                    if dist_sq > T::zero() {
+                        let dist_sq_b = lut.get(dist_sq);
+                        let coeff = -attr_scale * two_a_b * dist_sq_b
+                            / (dist_sq * (cfg.a * dist_sq_b + T::one()));
+                        for d in 0..n_dim {
+                            grad[d] += coeff * (current[d] - other[d]);
                         }
-                        let p = row_start + local;
-                        let e = csr.csr_edge_idx[p] as usize;
-                        let j = csr.csr_other_node[p] as usize;
-                        let other = &embd_ro[j * n_dim..(j + 1) * n_dim];
+                    }
+                    clock.next_sample += csr.epochs_per_sample[e];
 
+                    let n_neg = ((epoch_t - clock.next_neg) / epochs_per_neg[e])
+                        .floor()
+                        .to_usize()
+                        .unwrap_or(0);
+                    for q in 0..n_neg {
+                        let hash = ((p as u64) * (epoch as u64 + q as u64 + 1) % n as u64) as usize;
+                        let k = order_ro[hash] as usize;
+                        let pk = &embd_ro[k * n_dim..(k + 1) * n_dim];
                         let dist_sq = current
                             .iter()
-                            .zip(other)
+                            .zip(pk)
                             .fold(T::zero(), |s, (x, y)| s + (*x - *y) * (*x - *y));
                         if dist_sq > T::zero() {
-                            let dist_sq_b = lut.get(dist_sq);
-                            let coeff = -attr_scale * two_a_b * dist_sq_b
-                                / (dist_sq * (cfg.a * dist_sq_b + T::one()));
+                            let coeff = repulsion_coeff(
+                                dist_sq,
+                                lut.get(dist_sq),
+                                cfg.a,
+                                two_gamma_b,
+                                cfg.gamma,
+                                rep_clip,
+                                rep_eps,
+                            );
                             for d in 0..n_dim {
-                                grad[d] += coeff * (current[d] - other[d]);
+                                grad[d] += coeff * (current[d] - pk[d]);
                             }
                         }
-                        clock.next_sample += csr.epochs_per_sample[e];
-
-                        let n_neg = ((epoch_t - clock.next_neg) / epochs_per_neg[e])
-                            .floor()
-                            .to_usize()
-                            .unwrap_or(0);
-                        for q in 0..n_neg {
-                            let hash = ((p as u64) * (epoch as u64 + q as u64 + 1) % modulus as u64)
-                                as usize;
-                            let k = order_ro[(win_start + hash) % n] as usize;
-                            let pk = &embd_ro[k * n_dim..(k + 1) * n_dim];
-                            let dist_sq = current
-                                .iter()
-                                .zip(pk)
-                                .fold(T::zero(), |s, (x, y)| s + (*x - *y) * (*x - *y));
-                            if dist_sq > T::zero() {
-                                let coeff = neg_scale_t
-                                    * repulsion_coeff(
-                                        dist_sq,
-                                        lut.get(dist_sq),
-                                        cfg.a,
-                                        two_gamma_b,
-                                        cfg.gamma,
-                                        rep_clip,
-                                        rep_eps,
-                                    );
-                                for d in 0..n_dim {
-                                    grad[d] += coeff * (current[d] - pk[d]);
-                                }
-                            }
-                        }
-                        clock.next_neg += T::from(n_neg).unwrap() * epochs_per_neg[e];
                     }
-                });
-        }
+                    clock.next_neg += T::from(n_neg).unwrap() * epochs_per_neg[e];
+                }
+            });
 
         let alpha = T::from_f64(alphas[epoch]).unwrap();
         let t = T::from(epoch + 1).unwrap();
@@ -817,6 +1326,7 @@ where
         embd.par_iter_mut()
             .zip(grads.par_iter())
             .zip(m.par_iter_mut().zip(v.par_iter_mut()))
+            .with_min_len(task_nodes * n_dim)
             .for_each(|((x, &g), (mi, vi))| {
                 if g != T::zero() {
                     *mi = beta1 * *mi + (T::one() - beta1) * g;
@@ -826,7 +1336,7 @@ where
             });
 
         if hard_negatives {
-            (order, ranks) = projection_order(embd, n_dim, &mut rng);
+            (order, _) = projection_order(embd, n_dim, &mut rng);
         } else {
             order.shuffle(&mut rng);
         }
@@ -835,20 +1345,21 @@ where
             println!("  Epoch {}/{}", epoch + 1, cfg.n_epochs);
         }
     }
-
-    Ok(())
 }
 
 /// Optimise a UMAP embedding with the umap-learn 0.6 Adam.
 ///
-/// Rescales the initialisation with `rescale_isotropic` first, as the 0.6
-/// pipeline does, then runs `optimise_layout_v06`. `beta1`, `beta2` and
-/// `eps` in `params` are ignored; the 0.6 constants are fixed.
+/// Puts the initialisation at its force-balance scale first
+/// (`rescale_balance`), as umap-learn does, then runs `optimise_layout_v06`.
+/// `beta1`, `beta2` and `eps` in `params` are ignored; the 0.6 constants are
+/// fixed.
 ///
 /// ### Params
 ///
 /// * `embd` - Initial embedding `[n][n_dim]`, modified in place
-/// * `graph` - Symmetric adjacency list
+/// * `graph` - Symmetric adjacency list, rows sorted by column. Each entry
+///   is its own edge, so a weight that differs between `(i, j)` and `(j, i)`
+///   applies as given in each direction.
 /// * `params` - Curve, learning rate, repulsion, epochs and negative rate
 /// * `good_init` - Use the short warm-up meant for a good initialisation
 ///   (the recursive initialisation)
@@ -876,19 +1387,18 @@ where
     let n_dim = embd[0].len();
     let mut flat: Vec<T> = embd.iter().flatten().copied().collect();
 
-    rescale_isotropic(&mut flat, n_dim, params.gamma.to_f64().unwrap());
-
-    let csr = UmapCsrGraph::from_graph(graph)?;
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| graph[i].iter().copied())?;
     let cfg = V06Config {
         a: params.a,
         b: params.b,
         gamma: params.gamma,
         lr: params.lr,
-        n_epochs: params.n_epochs,
+        n_epochs: params.epochs(n),
         neg_sample_rate: params.neg_sample_rate,
-        neg_selection_range: V06_DEFAULT_NEG_SELECTION_RANGE,
+        neg_selection_range: auto_neg_selection_range(n),
         good_init,
     };
+    rescale_balance(&mut flat, n_dim, &csr, &cfg);
     optimise_layout_v06(&mut flat, n_dim, &csr, &cfg, seed, verbose)?;
 
     for (point, chunk) in embd.iter_mut().zip(flat.chunks_exact(n_dim)) {
@@ -1056,7 +1566,7 @@ mod tests {
     fn test_v06_reproducible_same_seed() {
         let graph = two_rings(100, 5);
         let csr = UmapCsrGraph::from_graph(&graph).unwrap();
-        let cfg = config(50, V06_DEFAULT_NEG_SELECTION_RANGE);
+        let cfg = config(50, 200);
         let mut a = random_flat(200, 2, 3);
         let mut b = a.clone();
         optimise_layout_v06(&mut a, 2, &csr, &cfg, 11, 0).unwrap();
@@ -1070,15 +1580,7 @@ mod tests {
         let csr = UmapCsrGraph::from_graph(&graph).unwrap();
         let mut embd = random_flat(400, 2, 5);
         rescale_isotropic(&mut embd, 2, 1.0);
-        optimise_layout_v06(
-            &mut embd,
-            2,
-            &csr,
-            &config(200, V06_DEFAULT_NEG_SELECTION_RANGE),
-            1,
-            0,
-        )
-        .unwrap();
+        optimise_layout_v06(&mut embd, 2, &csr, &config(200, 400), 1, 0).unwrap();
         assert!(embd.iter().all(|x| x.is_finite()));
         assert!(edge_ratio(&embd, &graph) < 0.2);
     }

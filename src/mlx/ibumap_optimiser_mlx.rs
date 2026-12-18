@@ -8,6 +8,8 @@
 //! `irfft2`. The update recomputes each point's box from its position with
 //! the count kernel's arithmetic. All `f32`.
 
+use rayon::prelude::*;
+
 use crate::mlx::ffi::*;
 use crate::mlx::umap_optimiser_mlx::HILBERT_MIN_N;
 use crate::prelude::*;
@@ -82,7 +84,8 @@ inline float tg_max(float v, threadgroup float* sh, uint sg, uint lane, uint nsg
 
 /// Attraction over the fired edges with hub damping, the field at the box
 /// node with the norm clip, the SGD step, and one `[min, max]` partial of the
-/// new positions per threadgroup.
+/// new positions per threadgroup. A SIMD group walks its 32 CSR rows in turn,
+/// lanes striding each row, so the CSR reads coalesce.
 ///
 /// `gu = [n, nb, nf, n_groups, n_edges]`. `fp = [coord_min, box_width,
 /// epoch, alpha, a, b, 2ab, clip, rep_lim, norm_eps]`.
@@ -91,32 +94,50 @@ const UPDATE_SOURCE: &str = r#"
     uint n = gu[0];
     float lo = INFINITY;
     float hi = -INFINITY;
-    if (i < n) {
-        uint nb = gu[1];
-        uint nf = gu[2];
-        float alpha = fp[3];
-        float a = fp[4];
-        float b = fp[5];
-        float clip = fp[7];
-        float xi = pos[2 * i];
-        float yi = pos[2 * i + 1];
-        float ax = 0.0f;
-        float ay = 0.0f;
-        uint end = indptr[i + 1];
-        for (uint p = indptr[i]; p < end; p++) {
-            if (cursor[edge_idx[p]] <= fp[2]) {
+    float alpha = fp[3];
+    float a = fp[4];
+    float b = fp[5];
+    float clip = fp[7];
+    float xi = i < n ? pos[2 * i] : 0.0f;
+    float yi = i < n ? pos[2 * i + 1] : 0.0f;
+    float ax = 0.0f;
+    float ay = 0.0f;
+    // one row at a time per SIMD group: the lanes stride the row's entries
+    // so the CSR reads are coalesced, and lane r keeps row r
+    uint lane = thread_index_in_simdgroup;
+    uint row0 = i - lane;
+    for (uint r = 0; r < 32; r++) {
+        uint row = row0 + r;
+        if (row >= n) break;
+        float rx = simd_shuffle(xi, (ushort)r);
+        float ry = simd_shuffle(yi, (ushort)r);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        uint end = indptr[row + 1];
+        for (uint p = indptr[row] + lane; p < end; p += 32) {
+            if (cursor[p] <= fp[2]) {
                 uint j = other[p];
-                float dx = xi - pos[2 * j];
-                float dy = yi - pos[2 * j + 1];
+                float dx = rx - pos[2 * j];
+                float dy = ry - pos[2 * j + 1];
                 float d2 = dx * dx + dy * dy;
                 if (d2 > 0.0f) {
                     float pb = pow(d2, b);
                     float g = -fp[6] * (pb / d2) / (a * pb + 1.0f);
-                    ax += alpha * clamp(g * dx, -clip, clip);
-                    ay += alpha * clamp(g * dy, -clip, clip);
+                    sx += alpha * clamp(g * dx, -clip, clip);
+                    sy += alpha * clamp(g * dy, -clip, clip);
                 }
             }
         }
+        float tx = simd_sum(sx);
+        float ty = simd_sum(sy);
+        if (lane == r) {
+            ax = tx;
+            ay = ty;
+        }
+    }
+    if (i < n) {
+        uint nb = gu[1];
+        uint nf = gu[2];
         float top = (float)(nb - 1);
         uint bx = (uint)clamp(floor((xi - fp[0]) / fp[1]), 0.0f, top);
         uint by = (uint)clamp(floor((yi - fp[0]) / fp[1]), 0.0f, top);
@@ -140,7 +161,6 @@ const UPDATE_SOURCE: &str = r#"
     }
     threadgroup float sh[32];
     uint sg = simdgroup_index_in_threadgroup;
-    uint lane = thread_index_in_simdgroup;
     uint nsg = simdgroups_per_threadgroup;
     float l = tg_min(lo, sh, sg, lane, nsg);
     float h = tg_max(hi, sh, sg, lane, nsg);
@@ -335,7 +355,6 @@ impl Kernels {
                     "pos",
                     "conv",
                     "indptr",
-                    "edge_idx",
                     "other",
                     "cursor",
                     "rep_weight",
@@ -404,6 +423,7 @@ where
     T: ManifoldsFloat,
 {
     let n = embd.len();
+    let n_epochs = params.epochs(n);
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
@@ -416,16 +436,32 @@ where
     let f = |x: T| x.to_f32().unwrap();
 
     let order = (n >= HILBERT_MIN_N).then(|| hilbert_order(embd));
-    let csr = UmapCsrGraph::from_graph_ordered(graph, order.as_deref())?;
+    let rank = order.as_ref().map(|order| {
+        let mut rank = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        rank
+    });
+    // one entry per directed edge, built in parallel: with symmetric weights
+    // the two cursors of an edge tick together, so the samples match the
+    // CPU's undirected edges, and the cursor index is the entry index
+    let csr = UmapCsrGraph::from_entry_rows(n, |i| {
+        let old = order.as_ref().map_or(i, |o| o[i]);
+        let rank = rank.as_deref();
+        graph[old]
+            .iter()
+            .map(move |&(j, w)| (rank.map_or(j, |r| r[j]), w))
+    })?;
+    drop(rank);
     let degrees: Vec<T> = (0..n)
+        .into_par_iter()
         .map(|i| {
             let (s, e) = (
                 csr.node_edge_offsets[i] as usize,
                 csr.node_edge_offsets[i + 1] as usize,
             );
-            csr.csr_edge_idx[s..e]
-                .iter()
-                .fold(T::zero(), |acc, &k| acc + csr.mu[k as usize])
+            csr.mu[s..e].iter().fold(T::zero(), |acc, &w| acc + w)
         })
         .collect();
     let (rep_weight, damp) = ibfft_point_weights(&degrees, params.neg_sample_rate);
@@ -451,8 +487,7 @@ where
     let (nn_i, ne) = (n as i32, csr.n_edges);
     let n_groups = n.div_ceil(IBUMAP_MLX_THREADGROUP);
     let indptr = Array::from_u32(&csr.node_edge_offsets, &[nn_i + 1]);
-    let edge_idx = Array::from_u32(&csr.csr_edge_idx, &[2 * ne as i32]);
-    let other = Array::from_u32(&csr.csr_other_node, &[2 * ne as i32]);
+    let other = Array::from_u32(&csr.csr_other_node, &[ne as i32]);
     let epochs_per_sample = Array::from_f32(&eps, &[ne as i32]);
     let rep_weight = Array::from_f32(&rep_weight, &[nn_i]);
     let damp = Array::from_f32(&damp, &[nn_i]);
@@ -467,7 +502,7 @@ where
     let gamma = params.gamma.to_f64().unwrap();
     let lr = params.lr.to_f64().unwrap();
 
-    for epoch in 0..params.n_epochs {
+    for epoch in 0..n_epochs {
         if let Some(e) = &ext {
             eval_all(&[e], false)?;
             (lo, hi) = e
@@ -489,7 +524,7 @@ where
         let g = grid.as_ref().expect("grid built above");
         let (nb, nf) = (g.n_boxes, g.n_fft);
 
-        let alpha = lr * (1.0 - epoch as f64 / params.n_epochs as f64);
+        let alpha = lr * (1.0 - epoch as f64 / n_epochs as f64);
         let fp = Array::from_f32(
             &[
                 lo as f32,
@@ -552,7 +587,6 @@ where
                     &pos,
                     &conv,
                     &indptr,
-                    &edge_idx,
                     &other,
                     &cursor,
                     &rep_weight,
@@ -590,13 +624,12 @@ where
         cursor = cursor_next;
         ext = Some(ext_next);
 
-        if verbosity.normal_verbosity()
-            && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == params.n_epochs)
+        if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == n_epochs)
         {
             println!(
                 "  Epoch {}/{} | span = {:.1} | n_boxes = {}",
                 epoch + 1,
-                params.n_epochs,
+                n_epochs,
                 hi - lo,
                 nb
             );
@@ -659,7 +692,7 @@ mod tests {
         let (start, graph) = two_clusters(2_000);
         for epochs in [1usize, 5] {
             let params = UmapOptimParams::<f32> {
-                n_epochs: epochs,
+                n_epochs: Some(epochs),
                 ..UmapOptimParams::default_2d()
             };
             let mut cpu = start.clone();

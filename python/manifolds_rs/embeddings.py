@@ -45,7 +45,6 @@ from ._params import (
     UmapGraph,
     UmapOptim,
     merge,
-    umap_epochs,
 )
 from ._validate import check_choice
 
@@ -73,8 +72,8 @@ class UMAP(BaseEmbedding):
             `spread` it fits the repulsion curve; neither is used for anything
             else.
         spread: Scale of the embedding relative to `min_dist`.
-        n_epochs: Optimisation epochs. ``None`` means 500, or 200 for the SGD
-            optimisers above 10,000 samples, as umap-learn does.
+        n_epochs: Optimisation epochs. ``None`` means 500 up to 10,000
+            samples and 200 above, as umap-learn and uwot do.
         learning_rate: Initial learning rate.
         init: ``"spectral"``, ``"pca"``, ``"random"`` or ``"recursive"`` (the
             umap-learn 0.6 initialisation).
@@ -163,7 +162,7 @@ class UMAP(BaseEmbedding):
             "graph_params": merge(self.graph_params),
             "optim_params": merge(
                 self.optim_params,
-                n_epochs=umap_epochs(self.n_epochs, self.optimiser, n_samples),
+                n_epochs=self.n_epochs,
                 lr=self.learning_rate,
             ),
         }

@@ -226,7 +226,7 @@ fn run_bench(label: &str, n_per_cluster: usize) {
     drop(csr);
 
     let params = UmapOptimParams::<f32> {
-        n_epochs: N_EPOCHS,
+        n_epochs: Some(N_EPOCHS),
         ..Default::default()
     };
     let init = random_embedding(n, 7);

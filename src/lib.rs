@@ -497,7 +497,7 @@ where
         umap_params.ann_type.clone(),
         &umap_params.graph_params,
         &umap_params.nn_params,
-        umap_params.optim_params.n_epochs,
+        umap_params.optim_params.epochs(data.nrows()),
         seed,
         verbose,
     )?;
@@ -574,7 +574,7 @@ where
                 #[cfg(mlx_available)]
                 UmapOptimiser::IbumapMlx => "ibUMAP (FFT field repulsion, MLX)",
             },
-            umap_params.optim_params.n_epochs,
+            umap_params.optim_params.epochs(data.nrows()),
             n_edges.separate_with_underscores()
         );
     }
@@ -5732,7 +5732,7 @@ where
         umap_params.ann_type.clone(),
         &umap_params.graph_params,
         &umap_params.nn_params,
-        umap_params.optim_params.n_epochs,
+        umap_params.optim_params.epochs(data.nrows()),
         device.clone(),
         seed,
         verbose,
@@ -5813,7 +5813,7 @@ where
                 #[cfg(mlx_available)]
                 UmapOptimiserGpu::IbumapMlx => "ibUMAP (FFT field repulsion, MLX)",
             },
-            umap_params.optim_params.n_epochs,
+            umap_params.optim_params.epochs(data.nrows()),
             n_edges.separate_with_underscores()
         );
     }

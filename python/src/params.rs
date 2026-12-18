@@ -367,7 +367,7 @@ where
     set(&mut p.b, r.float::<T>("b")?);
     set(&mut p.lr, r.float::<T>("lr")?);
     set(&mut p.gamma, r.float::<T>("gamma")?);
-    set(&mut p.n_epochs, r.get::<usize>("n_epochs")?);
+    p.n_epochs = r.get::<usize>("n_epochs")?.or(p.n_epochs);
     set(&mut p.neg_sample_rate, r.get::<usize>("neg_sample_rate")?);
     set(&mut p.beta1, r.float::<T>("beta1")?);
     set(&mut p.beta2, r.float::<T>("beta2")?);

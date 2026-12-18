@@ -155,7 +155,7 @@ fn chunk_bounds(chunk: usize, len: usize) -> (usize, usize) {
 /// ### Returns
 ///
 /// One mutable slice per row, in row order.
-fn row_slices_mut<'a, U>(buf: &'a mut [U], indptr: &[usize]) -> Vec<&'a mut [U]> {
+pub(crate) fn row_slices_mut<'a, U>(buf: &'a mut [U], indptr: &[usize]) -> Vec<&'a mut [U]> {
     let mut slices = Vec::with_capacity(indptr.len().saturating_sub(1));
     let mut rest = buf;
 
@@ -198,18 +198,28 @@ where
         indptr[i + 1] += indptr[i];
     }
 
-    let mut entries = vec![(0u32, T::zero()); nnz];
-    let mut cursor = indptr[..n].to_vec();
-
-    for ((&i, &j), &w) in graph
-        .row_indices
-        .iter()
-        .zip(&graph.col_indices)
-        .zip(&graph.values)
-    {
-        entries[cursor[i]] = (j as u32, w);
-        cursor[i] += 1;
-    }
+    // a COO already grouped by row (the kNN graph) needs no scatter
+    let mut entries: Vec<(u32, T)> = if graph.row_indices.par_windows(2).all(|p| p[0] <= p[1]) {
+        graph
+            .col_indices
+            .par_iter()
+            .zip(&graph.values)
+            .map(|(&j, &w)| (j as u32, w))
+            .collect()
+    } else {
+        let mut entries = vec![(0u32, T::zero()); nnz];
+        let mut cursor = indptr[..n].to_vec();
+        for ((&i, &j), &w) in graph
+            .row_indices
+            .iter()
+            .zip(&graph.col_indices)
+            .zip(&graph.values)
+        {
+            entries[cursor[i]] = (j as u32, w);
+            cursor[i] += 1;
+        }
+        entries
+    };
 
     row_slices_mut(&mut entries, &indptr)
         .into_par_iter()

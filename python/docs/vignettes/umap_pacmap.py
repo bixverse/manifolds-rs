@@ -173,8 +173,8 @@ panels(
 #   propagation initialisation, and it takes the short warm-up umap-learn uses
 #   for a good start.
 #
-# Like umap-learn, the SGD optimisers drop to 200 epochs above 10k samples
-# unless you set `n_epochs`.
+# Like umap-learn, every UMAP optimiser runs 200 epochs above 10k samples and
+# 500 below, unless you set `n_epochs`.
 
 # %%
 optimisers = {
