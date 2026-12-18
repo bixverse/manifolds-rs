@@ -544,6 +544,23 @@ impl RadialTable {
     }
 }
 
+/// Mean negatives per edge firing of the parallel Adam (CPU, GPU and MLX).
+///
+/// Both endpoints of an edge draw, each half of `neg_sample_rate`, so an
+/// undirected edge draws `neg_sample_rate` in total and no node's repulsion
+/// depends on its row number.
+///
+/// ### Params
+///
+/// * `neg_sample_rate` - Negatives per positive
+///
+/// ### Returns
+///
+/// `(numerator, denominator)`.
+pub(crate) fn adam_neg_per_firing(neg_sample_rate: usize) -> (u32, u32) {
+    (neg_sample_rate as u32, 2)
+}
+
 /// Per-thread scratch of a pipelined per-node pass: the resolved samples of
 /// two nodes, so the next node's rows are prefetched while the current one's
 /// forces are computed.
@@ -590,9 +607,6 @@ pub(crate) struct SampleSource<'a, T> {
     pub rates: &'a [u32],
     /// Mean negatives per firing as `(num, den)`
     pub neg_per_firing: (u32, u32),
-    /// `true`: every firing draws negatives; `false`: only firings of edges
-    /// to a higher-numbered node do
-    pub all_draw: bool,
     /// Key from [`negative_hash_key`]
     pub key: u32,
     /// Flat positions the neighbour rows index
@@ -644,11 +658,9 @@ impl<T> SampleSource<'_, T> {
         for &p in &fired[..n_fired] {
             let row = self.targets[p as usize] as usize;
             prefetch_read(&self.pts[row * self.n_dim]);
-            if self.all_draw || row > node {
-                let count = (epoch * self.rates[p as usize] as u64) >> RATE_BITS;
-                let (num, den) = self.neg_per_firing;
-                total += negatives_for_firing(count, num as u64, den as u64);
-            }
+            let count = (epoch * self.rates[p as usize] as u64) >> RATE_BITS;
+            let (num, den) = self.neg_per_firing;
+            total += negatives_for_firing(count, num as u64, den as u64);
         }
         let mut x = weyl_start(self.key, node as u32, epoch as u32);
         let neg = &mut sc.neg[slot];
@@ -876,10 +888,9 @@ where
                 }
             }
 
-            if other > node {
-                let fired = (epoch as u64 * rates[pos] as u64) >> RATE_BITS;
-                total += negatives_for_firing(fired, neg_sample_rate as u64, 1);
-            }
+            let fired = (epoch as u64 * rates[pos] as u64) >> RATE_BITS;
+            let (num, den) = adam_neg_per_firing(neg_sample_rate);
+            total += negatives_for_firing(fired, num as u64, den as u64);
         }
 
         let mut x = weyl_start(key, node as u32, epoch as u32);

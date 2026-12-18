@@ -55,6 +55,13 @@ inline uint umap_hash32(uint x) {
     return x ^ (x >> 16);
 }
 
+// Negatives an edge draws at this firing: `negatives_for_firing` on the CPU.
+inline uint umap_negatives_at_firing(uint epoch, uint rate, uint lo, uint neg_num, uint neg_den) {
+    uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
+    uint count = k * neg_num / neg_den - (k - 1) * neg_num / neg_den;
+    return (k == 1 && count > 0) ? count - 1 : count;
+}
+
 // Repulsion from the node's negatives in the target window [lo, hi): the
 // whole Weyl sequence is replayed, only the targets in the window gathered.
 // `P` because MLX binds arrays of fewer than 8 elements as `constant`.
@@ -92,8 +99,8 @@ inline void umap_repulse(
 /// `umap_grad_accum`. Writes the full gradient and whether any edge fired.
 ///
 /// Template ints: `N_DIM`, `DENS` (0 or 1, compiles the density term in or
-/// out). `up = [n, epoch, key, neg_rate, neg_hi]`: negatives below `neg_hi` are
-/// gathered here, later windows by [`NEG_WINDOW_SOURCE`]. `fp = [unused, a, b, 2ab,
+/// out). `up = [n, epoch, key, neg_num, neg_den, neg_hi]`: negatives below `neg_hi`
+/// are gathered here, later windows by [`NEG_WINDOW_SOURCE`]. `fp = [unused, a, b, 2ab,
 /// 2 gamma b, clip, rep_eps, dist_sq_threshold, lr_alpha, epsc, 1 - beta1,
 /// 1 - beta2, dens_coeff]`, shared by both epoch kernels.
 const GRAD_SOURCE: &str = r#"
@@ -101,7 +108,8 @@ const GRAD_SOURCE: &str = r#"
     uint n = up[0];
     uint epoch = up[1];
     uint key = up[2];
-    uint neg_rate = up[3];
+    uint neg_num = up[3];
+    uint neg_den = up[4];
 
     float a = fp[1];
     float b = fp[2];
@@ -161,10 +169,7 @@ const GRAD_SOURCE: &str = r#"
                         acc[d] += 2.0f * grad_coeff * delta[d];
                     }
                 }
-                if (other > row) {
-                    uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
-                    cnt += (k == 1 && neg_rate > 0) ? neg_rate - 1 : neg_rate;
-                }
+                cnt += umap_negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
             }
             uint row_total = simd_sum(cnt);
             uint row_active = simd_max(act);
@@ -227,15 +232,11 @@ const GRAD_SOURCE: &str = r#"
                 }
             }
 
-            // negatives once per undirected edge, from its lower endpoint
-            if (other > node) {
-                uint k = (mulhi(epoch, rate) << 1) | (lo >> 31);
-                total += (k == 1 && neg_rate > 0) ? neg_rate - 1 : neg_rate;
-            }
+            total += umap_negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
         }
     }
 
-    umap_repulse<N_DIM>(embd, grad, self_pos, node, total, n, epoch, key, 0, up[4],
+    umap_repulse<N_DIM>(embd, grad, self_pos, node, total, n, epoch, key, 0, up[5],
                         a, b, two_gamma_b, clip_val, rep_eps);
 
     for (int d = 0; d < N_DIM; d++) {
@@ -503,7 +504,7 @@ impl Kernels {
     /// * `dens_on` - Compile in the density term
     /// * `epoch` - Epoch
     /// * `key` - Negative-sample hash key
-    /// * `neg_rate` - Negatives per firing
+    /// * `neg_per_firing` - Negatives per firing as `(num, den)`
     /// * `fp` - Per-epoch f32 parameters, see [`GRAD_SOURCE`]
     /// * `s` - Stream to run on
     ///
@@ -519,7 +520,7 @@ impl Kernels {
         dens_on: bool,
         epoch: u32,
         key: u32,
-        neg_rate: u32,
+        neg_per_firing: (u32, u32),
         fp: &Array,
         s: &Stream,
     ) -> Result<EpochState, ManifoldsError> {
@@ -528,7 +529,8 @@ impl Kernels {
         let (grid, tg) = self.node_grid();
         let fused = self.window >= self.n;
         let neg_hi = if fused { self.n as u32 } else { 0 };
-        let up = Array::from_u32(&[self.n as u32, epoch, key, neg_rate, neg_hi], &[5]);
+        let (neg_num, neg_den) = neg_per_firing;
+        let up = Array::from_u32(&[self.n as u32, epoch, key, neg_num, neg_den, neg_hi], &[6]);
         let mut g_out = self
             .grad
             .apply(
@@ -871,7 +873,7 @@ where
             dens_coeff.is_some(),
             epoch as u32,
             key,
-            params.neg_sample_rate as u32,
+            adam_neg_per_firing(params.neg_sample_rate),
             &fp_arr,
             &s,
         )?;
@@ -1038,7 +1040,7 @@ mod tests {
                 coeff.is_some(),
                 epoch as u32,
                 key,
-                params.neg_sample_rate as u32,
+                adam_neg_per_firing(params.neg_sample_rate),
                 &Array::from_f32(&fp, &[N_EPOCH_PARAMS as i32]),
                 &s,
             )

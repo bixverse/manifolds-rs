@@ -1636,6 +1636,8 @@ where
 /// - Edge sampling is stateless: a fixed-point firing rate per CSR entry
 ///   decides from the epoch alone whether an edge fires and how many negatives
 ///   it draws, and a node's negatives are hashed from the seed, node and epoch
+/// - Both endpoints of an edge draw negatives, each at half of
+///   `neg_sample_rate`
 /// - Utilises LUTs to avoid expensive float powers
 ///
 /// ### Params
@@ -1698,7 +1700,7 @@ where
     let rates = csr.firing_rates();
     let max_deg = csr.max_degree();
     let key = negative_hash_key(seed);
-    let neg_per_firing = (params.neg_sample_rate as u32, 1);
+    let neg_per_firing = adam_neg_per_firing(params.neg_sample_rate);
 
     let (a, b, gamma) = (
         params.a.to_f64().unwrap(),
@@ -1776,7 +1778,6 @@ where
             targets: &csr.csr_other_node,
             rates: &rates,
             neg_per_firing,
-            all_draw: false,
             key,
             pts,
             neg_pts: pts,

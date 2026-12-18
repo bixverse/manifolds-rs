@@ -1073,7 +1073,6 @@ fn optimise_layout_v06_large<T>(
             targets: &csr.csr_other_node,
             rates: &rates,
             neg_per_firing,
-            all_draw: true,
             key,
             pts,
             neg_pts: if hard { &window } else { &cur },

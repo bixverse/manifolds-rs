@@ -18,7 +18,9 @@ use rand::{rngs::SmallRng, seq::SliceRandom, SeedableRng};
 
 use crate::prelude::*;
 use crate::training::umap_csr::{check_graph_size, negative_hash_key, UmapCsrGraph};
-use crate::training::umap_optimiser_gpu::{hash32_gpu, mul_hi, sync_client, umap_workgroup_size};
+use crate::training::umap_optimiser_gpu::{
+    hash32_gpu, mul_hi, negatives_at_firing, sync_client, umap_workgroup_size,
+};
 use crate::training::umap_optimiser_v06::*;
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 
@@ -355,29 +357,6 @@ fn v06_adam_update<F: Float + CubeElement + LaunchArg>(
     }
 }
 
-/// Negatives an edge draws at its `k`th firing,
-/// `floor(k num / den) - floor((k - 1) num / den)`, one fewer at the first.
-///
-/// ### Params
-///
-/// * `epoch` - Current epoch
-/// * `rate` - Fixed-point firing rate of the edge
-/// * `lo` - `epoch * rate`, wrapping
-/// * `neg_num`, `neg_den` - Negatives per firing as a fraction
-///
-/// ### Returns
-///
-/// The negative count.
-#[cube]
-fn v06_negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_num: u32, neg_den: u32) -> u32 {
-    let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
-    let mut count = k * neg_num / neg_den - (k - 1u32) * neg_num / neg_den;
-    if k == 1u32 && count > 0u32 {
-        count -= 1u32;
-    }
-    count
-}
-
 /// Copy the embedding into projection order, `embd_rank[t] = embd[order[t]]`,
 /// so the hard negatives of `v06_layout_epoch` gather from a contiguous
 /// window instead of from nodes scattered over the whole embedding.
@@ -570,7 +549,7 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
                                 acc[d as usize] += coeff * (rs[d as usize] - po[d as usize]);
                             }
                         }
-                        cnt += v06_negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
+                        cnt += negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
                     }
                     p += PLANE_DIM;
                 }
@@ -612,7 +591,7 @@ fn v06_layout_epoch<F: Float + CubeElement + LaunchArg>(
                                 coeff * (cur[d as usize] - embd[(base_j + d) as usize]);
                         }
                     }
-                    total += v06_negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
+                    total += negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
                 }
                 p += 1u32;
             }

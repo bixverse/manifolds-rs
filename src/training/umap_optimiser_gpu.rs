@@ -568,28 +568,33 @@ pub(crate) fn hash32_gpu(x: u32) -> u32 {
     h ^ (h >> 16u32)
 }
 
-/// Negatives an edge draws at this firing: `neg_rate`, one fewer at its
-/// first. Device twin of the CPU's `negatives_for_firing` with a whole
-/// `neg_rate`.
+/// Negatives an edge draws at its `k`th firing,
+/// `floor(k num / den) - floor((k - 1) num / den)`, one fewer at the first.
 ///
 /// ### Params
 ///
 /// * `epoch` - Current epoch
 /// * `rate` - Fixed-point firing rate of the edge
 /// * `lo` - `epoch * rate`, wrapping
-/// * `neg_rate` - Negatives per firing
+/// * `neg_num`, `neg_den` - Negatives per firing as a fraction
 ///
 /// ### Returns
 ///
 /// The negative count.
 #[cube]
-fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
+pub(crate) fn negatives_at_firing(
+    epoch: u32,
+    rate: u32,
+    lo: u32,
+    neg_num: u32,
+    neg_den: u32,
+) -> u32 {
     let k = (mul_hi(epoch, rate) << 1u32) | (lo >> 31u32);
-    let mut c = neg_rate;
-    if k == 1u32 && neg_rate > 0u32 {
-        c -= 1u32;
+    let mut count = k * neg_num / neg_den - (k - 1u32) * neg_num / neg_den;
+    if k == 1u32 && count > 0u32 {
+        count -= 1u32;
     }
-    c
+    count
 }
 
 /////////////
@@ -603,10 +608,9 @@ fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
 /// sequence: the same stateless samples as the CPU's
 /// `optimise_embedding_adam_parallel`. An edge fires when the fractional part
 /// of `epoch * rate` drops below `rate`; its `k`th firing draws
-/// `neg_sample_rate` negatives (one fewer at the first), counted from the
-/// lower endpoint only, so an edge stored in both directions draws once and
-/// one stored only under its higher endpoint never does. Only negatives
-/// below `neg_hi` are gathered here (see `NEG_WINDOW_NODES`). Writes
+/// `neg_num / neg_den` negatives on average, from whichever endpoint's row it
+/// is in. Only negatives below `neg_hi` are gathered here (see
+/// `NEG_WINDOW_NODES`). Writes
 /// `node_grad[node]` in full, the negative count to `neg_total[node]`, and
 /// sets `has_update[node]` to `1` iff at least one edge fired. No atomics, no
 /// shared memory, no schedule state.
@@ -624,7 +628,7 @@ fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
 /// * `n_dim` - Embedding dimensionality
 /// * `epoch` - Current epoch
 /// * `key` - Negative-sample hash key, from `negative_hash_key`
-/// * `neg_rate` - Negatives per firing
+/// * `neg_num`, `neg_den` - Negatives per firing as a fraction
 /// * `neg_hi` - Negatives below it are gathered here: `n` with a single
 ///   target window, `0` when `umap_neg_window` draws them all
 /// * `neg_total` - Negatives per node output `[n]`, for `umap_neg_window`
@@ -668,7 +672,8 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
     n_dim: u32,
     epoch: u32,
     key: u32,
-    neg_rate: u32,
+    neg_num: u32,
+    neg_den: u32,
     neg_hi: u32,
     neg_total: &mut Tensor<u32>,
     a: F,
@@ -760,9 +765,7 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
                                     two * grad_coeff * (po[d as usize] - rs[d as usize]);
                             }
                         }
-                        if other > row {
-                            cnt += negatives_at_firing(epoch, rate, lo, neg_rate);
-                        }
+                        cnt += negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
                     }
                     pos += PLANE_DIM;
                 }
@@ -850,10 +853,7 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
                             }
                         }
                     }
-                    // negatives once per undirected edge, from its lower endpoint
-                    if other > node {
-                        total += negatives_at_firing(epoch, rate, lo, neg_rate);
-                    }
+                    total += negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
                 }
                 pos += 1u32;
             }
@@ -1225,6 +1225,7 @@ pub fn launch_grad_accum<T>(
     let n = state.n as u32;
     let window = state.neg_window;
     let fused = window >= n;
+    let (neg_num, neg_den) = adam_neg_per_firing(params.neg_sample_rate);
     let clip = T::from(GRAD_CLIP_VAL).unwrap();
     let rep_eps = T::from(GRAD_REP_EPS).unwrap();
 
@@ -1244,7 +1245,8 @@ pub fn launch_grad_accum<T>(
             state.n_dim as u32,
             epoch as u32,
             key,
-            params.neg_sample_rate as u32,
+            neg_num,
+            neg_den,
             if fused { n } else { 0u32 },
             state.neg_total.into_tensor_arg(),
             params.a,
