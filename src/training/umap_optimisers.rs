@@ -1624,7 +1624,8 @@ where
 
 /// Optimise UMAP embedding using Adam optimiser (parallel batch version)
 ///
-/// Implements uwot's `BatchUpdate` with `NodeWorker` behaviour:
+/// The same idea as uwot's `umap2` batch Adam, with its own edge and negative
+/// sampling:
 ///
 /// - Parallelises over nodes using Rayon
 /// - Each node gathers its gradient from the frozen embedding of the epoch and
