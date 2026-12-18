@@ -380,7 +380,15 @@ fn umap_end_to_end() {
             initialisation: init.clone(),
             ..UmapParamsGpu::default()
         };
-        umap_gpu(data.as_ref(), knn, &params, WgpuDevice::default().into(), seed, 1).unwrap()
+        umap_gpu(
+            data.as_ref(),
+            knn,
+            &params,
+            WgpuDevice::default().into(),
+            seed,
+            1,
+        )
+        .unwrap()
     } else {
         let params = UmapParams::<f32> {
             optimiser: opt.clone(),

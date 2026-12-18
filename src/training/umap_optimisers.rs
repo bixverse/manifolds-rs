@@ -1676,6 +1676,7 @@ where
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
+    check_graph_size(graph.len(), n)?;
     let n_dim = embd[0].len();
     let verbosity = parse_verbosity_level(verbose);
     let mut dens_scratch = dens.map(|_| UmapDensScratch::<T>::new(n));

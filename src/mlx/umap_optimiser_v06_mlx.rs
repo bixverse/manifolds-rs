@@ -12,7 +12,7 @@ use rand::{rngs::SmallRng, seq::SliceRandom, SeedableRng};
 use crate::mlx::ffi::*;
 use crate::mlx::umap_optimiser_mlx::{launch_1d, LOG_EVERY};
 use crate::prelude::*;
-use crate::training::umap_csr::{negative_hash_key, UmapCsrGraph};
+use crate::training::umap_csr::{check_graph_size, negative_hash_key, UmapCsrGraph};
 use crate::training::umap_optimiser_v06::*;
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 
@@ -188,9 +188,9 @@ struct V06EpochState {
     m: Array,
     /// Second Adam moment `[n * n_dim]`
     v: Array,
-    /// Next sample epoch per CSR entry `[2 * n_edges]`
+    /// Next sample epoch per CSR entry `[n_entries]`
     next_sample: Array,
-    /// Negatives drawn up to this epoch, per CSR entry `[2 * n_edges]`
+    /// Negatives drawn up to this epoch, per CSR entry `[n_entries]`
     next_neg: Array,
 }
 
@@ -198,9 +198,9 @@ struct V06EpochState {
 struct V06GraphArrays {
     /// CSR row pointers `[n + 1]`
     offsets: Array,
-    /// Edge index per CSR entry `[2 * n_edges]`
+    /// Edge index per CSR entry `[n_entries]`
     edge_idx: Array,
-    /// Other endpoint per CSR entry `[2 * n_edges]`
+    /// Other endpoint per CSR entry `[n_entries]`
     other: Array,
     /// Sampling period per edge `[n_edges]`
     epochs_per_sample: Array,
@@ -218,7 +218,7 @@ struct V06Kernels {
     n: usize,
     /// Embedding dimension
     n_dim: usize,
-    /// Number of CSR entries, `2 * n_edges`
+    /// Number of CSR entries
     n_entries: usize,
 }
 
@@ -510,6 +510,7 @@ const V06_LARGE_SOURCE: &str = r#"
 /// window. One thread per rank. Template int: `N_DIM`.
 const V06_RANK_GATHER_SOURCE: &str = r#"
     uint t = thread_position_in_grid.x;
+    if (t >= uint(order_shape[0])) return;
     uint node = order[t];
     for (int d = 0; d < N_DIM; d++) {
         embd_rank[t * N_DIM + d] = embd[node * N_DIM + d];
@@ -760,7 +761,7 @@ fn optimise_layout_v06_mlx(
     let attr_scale = V06_SMALL_ATTRACTION_SCALE as f32;
 
     let n_entries = csr.csr_edge_idx.len();
-    let neg_period_scale = V06_NEG_PERIOD_SCALE as f32 / cfg.neg_sample_rate.max(1) as f32;
+    let neg_period_scale = neg_period_scale(cfg.neg_sample_rate) as f32;
     let epochs_per_neg: Vec<f32> = csr
         .epochs_per_sample
         .iter()
@@ -900,6 +901,7 @@ where
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
+    check_graph_size(graph.len(), n)?;
     let n_dim = embd[0].len();
     let params = params.cast::<f32>();
     let mut flat: Vec<f32> = embd
@@ -1011,6 +1013,15 @@ mod tests {
         // different negatives
         let gap = cpu_mlx_gap(1500, 500, 2);
         assert!(gap < 1e-3, "relative gap {gap}");
+    }
+
+    #[test]
+    fn test_v06_mlx_matches_cpu_partial_simd_group() {
+        // 1060 nodes leave a last SIMD group with fewer nodes than lanes
+        for range in [1060, 500] {
+            let gap = cpu_mlx_gap(530, range, 2);
+            assert!(gap < 1e-3, "range {range}: relative gap {gap}");
+        }
     }
 
     #[test]

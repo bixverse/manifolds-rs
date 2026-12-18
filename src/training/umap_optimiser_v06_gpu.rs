@@ -17,7 +17,7 @@ use cubecl_utils_rs::prelude::*;
 use rand::{rngs::SmallRng, seq::SliceRandom, SeedableRng};
 
 use crate::prelude::*;
-use crate::training::umap_csr::{negative_hash_key, UmapCsrGraph};
+use crate::training::umap_csr::{check_graph_size, negative_hash_key, UmapCsrGraph};
 use crate::training::umap_optimiser_gpu::{hash32_gpu, mul_hi, sync_client, umap_workgroup_size};
 use crate::training::umap_optimiser_v06::*;
 use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
@@ -51,17 +51,17 @@ struct V06GpuState {
     grad: GpuTensor<f32>,
     /// CSR row pointers `[n + 1]`
     offsets: GpuTensor<u32>,
-    /// Edge index per CSR entry `[2 * n_edges]`
+    /// Edge index per CSR entry `[n_entries]`
     edge_idx: GpuTensor<u32>,
-    /// Other endpoint per CSR entry `[2 * n_edges]`
+    /// Other endpoint per CSR entry `[n_entries]`
     other: GpuTensor<u32>,
     /// Sampling period per edge `[n_edges]`
     epochs_per_sample: GpuTensor<f32>,
     /// Negative-sampling period per edge `[n_edges]`
     epochs_per_neg: GpuTensor<f32>,
-    /// Next sample epoch per CSR entry `[2 * n_edges]`
+    /// Next sample epoch per CSR entry `[n_entries]`
     next_sample: GpuTensor<f32>,
-    /// Negatives drawn up to this epoch, per CSR entry `[2 * n_edges]`
+    /// Negatives drawn up to this epoch, per CSR entry `[n_entries]`
     next_neg: GpuTensor<f32>,
     /// Workgroup size of every launch
     wg: u32,
@@ -756,7 +756,7 @@ fn optimise_layout_v06_gpu(
     let hard_negatives = cfg.neg_selection_range < n;
 
     let client = device.client();
-    let neg_period_scale = V06_NEG_PERIOD_SCALE as f32 / cfg.neg_sample_rate.max(1) as f32;
+    let neg_period_scale = neg_period_scale(cfg.neg_sample_rate) as f32;
     let state = V06GpuState::upload(embd, n_dim, csr, neg_period_scale, &client)?;
     let wg = state.wg;
 
@@ -1039,6 +1039,7 @@ pub fn optimise_embedding_adam_v06_gpu(
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
+    check_graph_size(graph.len(), n)?;
     let n_dim = embd[0].len();
     let mut flat: Vec<f32> = embd.iter().flatten().copied().collect();
     let csr = UmapCsrGraph::from_entry_rows(n, |i| graph[i].iter().copied())?;

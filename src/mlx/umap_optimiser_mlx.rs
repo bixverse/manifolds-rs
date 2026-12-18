@@ -57,9 +57,10 @@ inline uint umap_hash32(uint x) {
 
 // Repulsion from the node's negatives in the target window [lo, hi): the
 // whole Weyl sequence is replayed, only the targets in the window gathered.
-template <int N_DIM>
+// `P` because MLX binds arrays of fewer than 8 elements as `constant`.
+template <int N_DIM, typename P>
 inline void umap_repulse(
-    const device float* embd, thread float* grad, thread const float* self_pos,
+    P embd, thread float* grad, thread const float* self_pos,
     uint node, uint total, uint n, uint epoch, uint key, uint lo, uint hi,
     float a, float b, float two_gamma_b, float clip_val, float rep_eps) {
     uint x = umap_hash32(umap_hash32(key ^ node) ^ epoch);
@@ -383,17 +384,20 @@ impl DensArrays {
     }
 }
 
-/// One-dimensional launch over `total` threads.
+/// One-dimensional launch over at least `total` threads, rounded up to whole
+/// threadgroups: the CSR walks stride by the SIMD width, so a partial group
+/// would skip entries. Every kernel has to return for threads past `total`.
 ///
 /// ### Params
 ///
-/// * `total` - Number of threads
+/// * `total` - Number of threads with work
 ///
 /// ### Returns
 ///
 /// `(grid, threadgroup)` for [`MetalKernel::apply`]
 pub(super) fn launch_1d(total: usize) -> ([i32; 3], [i32; 3]) {
-    ([total as i32, 1, 1], [UMAP_MLX_THREADGROUP, 1, 1])
+    let tg = UMAP_MLX_THREADGROUP as usize;
+    ([(total.div_ceil(tg) * tg) as i32, 1, 1], [tg as i32, 1, 1])
 }
 
 /// The compiled kernels plus the run constants they are launched with.
@@ -771,6 +775,7 @@ where
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
+    check_graph_size(graph.len(), n)?;
     let n_dim = embd[0].len();
     let verbosity = parse_verbosity_level(verbose);
 
@@ -1111,16 +1116,31 @@ mod tests {
 
     #[test]
     fn test_mlx_epoch_matches_cpu_reference() {
-        let csr = UmapCsrGraph::from_graph(&ring_graph(64)).unwrap();
-        let params = params();
-        let st = start_state(&csr);
-        // epoch 3: the heavier edges fire, the light ones do not
-        let (got, _) = mlx_epoch(&csr, &st, &params, 3, 42, None, None);
-        let want = cpu_epoch(&csr, &st, &params, 3, 42, None);
-        assert_close(&got.0, &want.0, 1e-4, "embd");
-        assert_close(&got.1, &want.1, 1e-4, "m");
-        assert_close(&got.2, &want.2, 1e-4, "v");
-        assert!(got.0 != st.0, "no edge fired, the test proves nothing");
+        // 65 and 70 leave a last SIMD group with fewer nodes than lanes
+        for n in [64, 65, 70] {
+            let csr = UmapCsrGraph::from_graph(&ring_graph(n)).unwrap();
+            let params = params();
+            let st = start_state(&csr);
+            // epoch 3: the heavier edges fire, the light ones do not
+            let (got, _) = mlx_epoch(&csr, &st, &params, 3, 42, None, None);
+            let want = cpu_epoch(&csr, &st, &params, 3, 42, None);
+            assert_close(&got.0, &want.0, 1e-4, "embd");
+            assert_close(&got.1, &want.1, 1e-4, "m");
+            assert_close(&got.2, &want.2, 1e-4, "v");
+            assert!(got.0 != st.0, "no edge fired, the test proves nothing");
+        }
+    }
+
+    #[test]
+    fn test_mlx_driver_runs_on_three_nodes() {
+        let graph = vec![
+            vec![(1, 1.0), (2, 1.0)],
+            vec![(0, 1.0), (2, 1.0)],
+            vec![(0, 1.0), (1, 1.0)],
+        ];
+        let mut e = vec![vec![0.0f32, 0.0], vec![1.0, 0.0], vec![0.0, 1.0]];
+        optimise_embedding_adam_mlx(&mut e, &graph, &params(), None, 42, 0).unwrap();
+        assert!(e.iter().flatten().all(|x| x.is_finite()));
     }
 
     #[test]

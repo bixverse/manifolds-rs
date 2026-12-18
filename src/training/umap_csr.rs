@@ -37,19 +37,20 @@ pub(crate) const GRAD_DIST_SQ_THRESHOLD: f64 = 1e-8;
 
 /// Host-side CSR representation of the symmetrised UMAP graph, ready to be
 /// uploaded to the device (cubecl or MLX). Each undirected edge `(i, j, w)`
-/// with `i < j` appears twice in the CSR arrays: once under node `i` and once
-/// under node `j`. Only the smaller-indexed side of an edge schedules negative
-/// samples, matching the CPU code.
+/// appears twice in the CSR arrays, once under node `i` and once under node
+/// `j`. [`UmapCsrGraph::from_graph`] gives both entries one edge index, the
+/// entry-row build gives each its own.
 pub struct UmapCsrGraph<T> {
     /// Number of nodes.
     pub n: usize,
-    /// Number of unique undirected edges.
+    /// Number of edges: undirected ones from [`UmapCsrGraph::from_graph`],
+    /// entries from the entry-row build.
     pub n_edges: usize,
     /// CSR row pointers `[n + 1]`.
     pub node_edge_offsets: Vec<u32>,
-    /// Edge index per `(node, edge)` entry `[2 * n_edges]`.
+    /// Edge index per `(node, edge)` entry `[n_entries]`.
     pub csr_edge_idx: Vec<u32>,
-    /// Other endpoint per `(node, edge)` entry `[2 * n_edges]`.
+    /// Other endpoint per `(node, edge)` entry `[n_entries]`.
     pub csr_other_node: Vec<u32>,
     /// Sampling period per edge `[n_edges]`. `max_weight / w` for
     /// non-zero-weight edges; a large sentinel value for zero-weight edges so
@@ -222,8 +223,9 @@ where
     /// `csr_edge_idx` is the identity and `n_edges` counts entries. Every
     /// per-entry quantity (rate, weight) matches `from_graph` when the graph
     /// has symmetric weights and rows sorted by column. For the optimisers that
-    /// read nothing per undirected edge: `adam_parallel`, the v06 optimisers on
-    /// every backend, their balance rescale and the recursive initialisation.
+    /// read nothing per undirected edge: the parallel CPU, GPU and MLX Adam,
+    /// the v06 optimisers and ibUMAP on the device, and the recursive
+    /// initialisation.
     ///
     /// ### Params
     ///
@@ -309,6 +311,27 @@ where
     }
 }
 
+/// Check that a graph and an embedding have the same number of nodes.
+///
+/// The entry-row build sizes the CSR from the embedding, so a graph of another
+/// length would index out of bounds, unchecked on the device.
+///
+/// ### Params
+///
+/// * `n_graph` - Rows of the adjacency list
+/// * `n_embd` - Points of the embedding
+///
+/// ### Returns
+///
+/// `Ok(())`, or `GraphSizeMismatch`.
+pub(crate) fn check_graph_size(n_graph: usize, n_embd: usize) -> Result<(), ManifoldsError> {
+    if n_graph == n_embd {
+        Ok(())
+    } else {
+        Err(ManifoldsError::GraphSizeMismatch { n_graph, n_embd })
+    }
+}
+
 /////////////////////////////
 // Stateless edge sampling //
 /////////////////////////////
@@ -338,6 +361,7 @@ pub(crate) const REP_TABLE_EXP: (u32, u32) = (87, 147);
 /// launch's gathers stay inside a cache-sized slice of the embedding (24 MiB
 /// for 2D `f32`). At or below it the negatives stay in the gradient kernel.
 /// Not tuned beyond one device.
+#[cfg(any(feature = "gpu", mlx_available))]
 pub(crate) const NEG_WINDOW_NODES: u32 = 3 << 20;
 
 /// Nodes per rayon task in the pipelined per-node passes. Each task runs its
@@ -767,10 +791,9 @@ where
     (re, phi_sum)
 }
 
-/// Host-side reference implementation of `umap_grad_accum`: the device's
-/// stateless samples and its accumulation order, so attractive-only runs
-/// match bit-for-bit; runs with negatives are FP-tolerant because `powf` and
-/// FMAs may compile differently on the GPU.
+/// Host-side reference implementation of `umap_grad_accum`: the same stateless
+/// samples, summed serially. The plane walk sums in another order, and `powf`
+/// and FMAs may compile differently on the GPU, so compare with a tolerance.
 #[cfg(all(test, any(feature = "gpu", mlx_available)))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cpu_grad_accum<T>(

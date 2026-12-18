@@ -159,9 +159,9 @@ pub(crate) fn sync_client(client: &Client) -> Result<(), ManifoldsError> {
         .map_err(|e| ManifoldsError::from(CubeclUtilsErrors::from(e)))
 }
 
-/// Plan and validate the three dispatch geometries the epoch loop uses.
+/// Plan and validate the two dispatch geometries the epoch loop uses.
 ///
-/// All three are constant across a run, so they are resolved once at upload and
+/// Both are constant across a run, so they are resolved once at upload and
 /// the per-epoch launchers stay infallible. [`grid_2d`] packs x-fast row-major,
 /// which every kernel body in this module decodes by hand as
 /// `CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X`.
@@ -233,7 +233,7 @@ where
     /// `umap_grad_accum` and read by the later `umap_neg_window` launches.
     pub neg_total: GpuTensor<u32>,
     /// Nodes per negative-sample target window, `n` split evenly into windows
-    /// of at most [`NEG_WINDOW_NODES`]. A single window (`>= n`) keeps the
+    /// of at most `NEG_WINDOW_NODES`. A single window (`>= n`) keeps the
     /// negatives in `umap_grad_accum`; otherwise each window is its own
     /// `umap_neg_window` launch.
     pub neg_window: u32,
@@ -295,8 +295,8 @@ where
     ///   row-major buffer
     /// * `csr` - Host-side CSR representation of the symmetrised UMAP graph
     /// * `params` - Adam and UMAP hyperparameters
-    /// * `dens` - densMAP state, or `None`. When `None` the four density
-    ///   buffers are allocated at length `1` rather than `n`, since the
+    /// * `dens` - densMAP state, or `None`. When `None` the density-only
+    ///   buffers (edge index and weight included) are allocated at length `1` rather than `n`, since the
     ///   gradient kernel is compiled without the code that reads them
     /// * `client` - CubeCL compute client for the target device
     ///
@@ -404,7 +404,7 @@ where
 ///
 /// * `embd` - Current embedding `[n, n_dim]`
 /// * `node_edge_offsets` - CSR row pointers `[n + 1]`
-/// * `csr_other_node` - CSR other-endpoint indices `[2 * n_edges]`
+/// * `csr_other_node` - CSR other-endpoint indices `[n_entries]`
 /// * `dens_re` - Per-node log radius output `[n]`, overwritten
 /// * `dens_phi_sum` - Per-node kernel sum output `[n]`, overwritten
 /// * `n` - Number of nodes
@@ -604,7 +604,8 @@ fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
 /// `optimise_embedding_adam_parallel`. An edge fires when the fractional part
 /// of `epoch * rate` drops below `rate`; its `k`th firing draws
 /// `neg_sample_rate` negatives (one fewer at the first), counted from the
-/// lower endpoint only, so each undirected edge draws once. Only negatives
+/// lower endpoint only, so an edge stored in both directions draws once and
+/// one stored only under its higher endpoint never does. Only negatives
 /// below `neg_hi` are gathered here (see `NEG_WINDOW_NODES`). Writes
 /// `node_grad[node]` in full, the negative count to `neg_total[node]`, and
 /// sets `has_update[node]` to `1` iff at least one edge fired. No atomics, no
@@ -615,8 +616,8 @@ fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
 /// * `embd` - Current embedding `[n, n_dim]`
 /// * `node_edge_offsets` - CSR row pointers `[n + 1]`
 /// * `csr_edge_idx` - CSR edge index per entry; densMAP only
-/// * `csr_other_node` - CSR other-endpoint indices `[2 * n_edges]`
-/// * `rates` - Fixed-point firing rate per CSR entry `[2 * n_edges]`
+/// * `csr_other_node` - CSR other-endpoint indices `[n_entries]`
+/// * `rates` - Fixed-point firing rate per CSR entry `[n_entries]`
 /// * `node_grad` - Per-node gradient output `[n, n_dim]`
 /// * `has_update` - Per-node active flag output `[n]`
 /// * `n` - Number of nodes
@@ -645,7 +646,7 @@ fn negatives_at_firing(epoch: u32, rate: u32, lo: u32, neg_rate: u32) -> u32 {
 ///   embeddings; a large `n_dim` would pay for this in code size
 /// * `dens_enabled` - Whether to add the densMAP term; comptime, so plain UMAP
 ///   compiles to a kernel with none of the density code and never touches the
-///   four dummy density bindings
+///   dummy density bindings
 /// * `plane_rows` - Walk the CSR one row per plane, lanes striding the row's
 ///   entries, so the CSR reads coalesce; comptime. Needs a fixed plane size
 ///   dividing `wg_size` and no density term
@@ -1073,8 +1074,8 @@ pub fn umap_neg_window<F: Float + CubeElement + LaunchArg>(
 ///
 /// ### Grid mapping
 ///
-/// * `ABSOLUTE_POS_X` -> flat `(node, dim)` index into the `[n * n_dim]`
-///   buffers
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> flat
+///   `(node, dim)` index into the `[n * n_dim]` buffers
 #[cube(launch_unchecked)]
 pub fn umap_adam_update<F: Float + CubeElement + LaunchArg>(
     node_grad: &Tensor<F>,
@@ -1121,13 +1122,14 @@ pub fn umap_adam_update<F: Float + CubeElement + LaunchArg>(
 /// * `epochs_per_sample` - Sampling period per edge `[n_edges]`
 /// * `epoch_of_next_sample` - Edge sampling cursors `[n_edges]`, advanced in
 ///   place for edges with `cursor <= epoch_f`
-/// * `n_edges` - Number of unique undirected edges
+/// * `n_edges` - Number of cursors, one per CSR entry for `ibumap_gpu`
 /// * `epoch_f` - Current epoch as `F`
 /// * `wg_size` - Workgroup size; comptime
 ///
 /// ### Grid mapping
 ///
-/// * `ABSOLUTE_POS_X` -> edge index
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` -> edge
+///   index
 #[cube(launch_unchecked)]
 pub fn umap_edge_schedule_update<F: Float + CubeElement + LaunchArg>(
     epochs_per_sample: &Tensor<F>,
@@ -1417,7 +1419,7 @@ pub fn launch_adam_update<T>(
 /// command queue, so this should only be called on logging epochs. Reads
 /// `state.node_grad` as populated by the most recent `umap_grad_accum`
 /// launch; the subsequent `umap_adam_update` does not touch `node_grad`, so
-/// calling this after the full per-epoch triple is fine.
+/// calling this after the full epoch is fine.
 ///
 /// ### Params
 ///
@@ -1476,6 +1478,7 @@ where
 ///   weight that differs between `(i, j)` and `(j, i)` applies as given in
 ///   each direction
 /// * `params` - Adam and UMAP hyperparameters
+/// * `dens` - Density-preserving state for densMAP, or `None` for plain UMAP
 /// * `device` - CubeCL runtime device
 /// * `seed` - Random seed for negative sampling, hashed to a `u32` key
 /// * `verbose` - `0` silent, `1` normal, `2` detailed
@@ -1484,6 +1487,7 @@ where
 ///
 /// `Ok(())` on success; the optimised embedding is written back into `embd`
 /// in place. `ManifoldsError::NoData` if `embd` is empty;
+/// `ManifoldsError::GraphSizeMismatch` if `graph` has another length;
 /// `ManifoldsError::NoGraphEdges` if the CSR graph has no surviving edges.
 pub fn optimise_embedding_adam_gpu<T>(
     embd: &mut [Vec<T>],
@@ -1502,6 +1506,7 @@ where
     if n == 0 {
         return Err(ManifoldsError::NoData);
     }
+    check_graph_size(graph.len(), n)?;
     let n_dim = embd[0].len();
     let verbosity = parse_verbosity_level(verbose);
 
