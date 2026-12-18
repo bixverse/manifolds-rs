@@ -121,30 +121,28 @@ const BLOCK_ROWS: usize = 4096;
 
 /// One connected component of a normalised graph, read off a shared CSR.
 ///
-/// `row` maps a local index to its global row, `col` a global column to its
-/// local index. On a connected graph both are the identity and compile away.
-pub(crate) struct Component<'a, T, R, C> {
-    /// Row pointers of the whole graph
+/// The CSR stores every component as one contiguous block of rows, so the
+/// component's rows are `indptr` and `sqrt_degree` sliced to it and its local
+/// indices are the global ones minus `offset`.
+pub(crate) struct Component<'a, T> {
+    /// Row pointers of the component's rows, `n + 1` long, into the shared
+    /// `indices` and `data`
     pub indptr: &'a [usize],
-    /// Global column of each edge
+    /// Global column of each edge, whole graph
     pub indices: &'a [u32],
-    /// Entries of `D^(-1/2) A D^(-1/2)`
+    /// Entries of `D^(-1/2) A D^(-1/2)`, whole graph
     pub data: &'a [T],
-    /// Square root of every vertex's degree, whole graph
+    /// Square root of the degree of each of the component's vertices
     pub sqrt_degree: &'a [f64],
     /// Vertices in the component
     pub n: usize,
-    /// Local index to global row
-    pub row: R,
-    /// Global column to local index
-    pub col: C,
+    /// Global index of the component's first vertex
+    pub offset: usize,
 }
 
-impl<T, R, C> Component<'_, T, R, C>
+impl<T> Component<'_, T>
 where
     T: ManifoldsFloat,
-    R: Fn(usize) -> usize + Sync,
-    C: Fn(usize) -> usize + Sync,
 {
     /// Edges of a vertex.
     ///
@@ -157,12 +155,11 @@ where
     /// Iterator over `(local neighbour, weight)`.
     #[inline(always)]
     fn edges(&self, a: usize) -> impl Iterator<Item = (usize, T)> + '_ {
-        let i = (self.row)(a);
-        let range = self.indptr[i]..self.indptr[i + 1];
+        let range = self.indptr[a]..self.indptr[a + 1];
         self.indices[range.clone()]
             .iter()
             .zip(&self.data[range])
-            .map(|(&j, &w)| ((self.col)(j as usize), w))
+            .map(|(&j, &w)| (j as usize - self.offset, w))
     }
 
     /// Sparse product with one vector, `y = S x`.
@@ -240,9 +237,7 @@ where
     /// `sqrt(degree)` scaled to unit norm, which has eigenvalue 1 and carries
     /// no layout information.
     fn trivial_vector(&self) -> Vec<f64> {
-        let mut v: Vec<f64> = (0..self.n)
-            .map(|a| self.sqrt_degree[(self.row)(a)])
-            .collect();
+        let mut v = self.sqrt_degree.to_vec();
         let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
         if norm > 0.0 {
             v.iter_mut().for_each(|x| *x /= norm);
@@ -267,15 +262,13 @@ where
 ///
 /// Unit-norm vectors by descending eigenvalue, at most `n_vectors`. Fewer if
 /// the operator does not have that many distinguishable directions.
-pub(crate) fn leading_eigenvectors<T, R, C>(
-    comp: &Component<T, R, C>,
+pub(crate) fn leading_eigenvectors<T>(
+    comp: &Component<T>,
     n_vectors: usize,
     seed: u64,
 ) -> Result<Vec<Vec<f64>>, ManifoldsError>
 where
     T: ManifoldsFloat,
-    R: Fn(usize) -> usize + Sync,
-    C: Fn(usize) -> usize + Sync,
 {
     if comp.n < COARSE_MIN_VERTICES {
         let params = LanczosParams::new(None, DIRECT_RESTARTS, DIRECT_TOL);
@@ -365,11 +358,9 @@ fn fill_random(block: &mut [f32], width: usize, from: usize, seed: u64) {
 ///
 /// `(label per vertex, number of aggregates)`. One extra aggregate takes the
 /// vertices no centre reaches, which only exist on a directed graph.
-fn aggregate<T, R, C>(comp: &Component<T, R, C>, n_centres: usize, seed: u64) -> (Vec<u32>, usize)
+fn aggregate<T>(comp: &Component<T>, n_centres: usize, seed: u64) -> (Vec<u32>, usize)
 where
     T: ManifoldsFloat,
-    R: Fn(usize) -> usize + Sync,
-    C: Fn(usize) -> usize + Sync,
 {
     const UNSET: u32 = u32::MAX;
 
@@ -459,16 +450,14 @@ where
 ///
 /// `(row-major n x width block, coarse eigenvalue of its last column)`.
 /// Columns the coarse graph cannot supply are random.
-fn coarse_start<T, R, C>(
-    comp: &Component<T, R, C>,
+fn coarse_start<T>(
+    comp: &Component<T>,
     trivial: &[f64],
     width: usize,
     seed: u64,
 ) -> Result<(Vec<f32>, f64), ManifoldsError>
 where
     T: ManifoldsFloat,
-    R: Fn(usize) -> usize + Sync,
-    C: Fn(usize) -> usize + Sync,
 {
     let (labels, m) = aggregate(comp, COARSE_NODES, seed);
 
@@ -620,16 +609,14 @@ fn deflate(block: &mut [f32], width: usize, trivial: &[f64]) {
 /// ### References
 ///
 /// Zhou & Saad, SIAM J. Matrix Anal. Appl., 2007
-fn chebyshev_filter<T, R, C>(
-    comp: &Component<T, R, C>,
+fn chebyshev_filter<T>(
+    comp: &Component<T>,
     mut x: Vec<f32>,
     width: usize,
     edge: f64,
 ) -> (Vec<f32>, usize)
 where
     T: ManifoldsFloat,
-    R: Fn(usize) -> usize + Sync,
-    C: Fn(usize) -> usize + Sync,
 {
     let edge = edge.clamp(FILTER_EDGE.0, FILTER_EDGE.1);
     let alpha = (2.0 / (edge + 1.0)) as f32;
@@ -690,16 +677,14 @@ fn mul(a: MatRef<f64>, b: MatRef<f64>) -> Mat<f64> {
 /// ### Returns
 ///
 /// The [`Ritz`] values and residual.
-fn rayleigh_ritz<T, R, C>(
-    comp: &Component<T, R, C>,
+fn rayleigh_ritz<T>(
+    comp: &Component<T>,
     block: &mut [f32],
     width: usize,
     n_vectors: usize,
 ) -> Result<Ritz, ManifoldsError>
 where
     T: ManifoldsFloat,
-    R: Fn(usize) -> usize + Sync,
-    C: Fn(usize) -> usize + Sync,
 {
     let g = gram(block, width, block, width);
     // the filter scales columns very differently, so compare them normalised

@@ -117,11 +117,9 @@ const SYMMETRY_TOL: f64 = 1e-5;
 
 /// Graph in CSR form for the spectral path.
 ///
-/// One copy of the edges serves the component search, every per-component
-/// solve and the matrix-vector product. Weights stay in the caller's float
-/// type and columns are `u32`, so an f32 graph costs 8 bytes per edge.
-/// [`prune_spectral_graph`] turns the weights into `D^(-1/2) A D^(-1/2)` in
-/// place.
+/// Weights stay in the caller's float type and columns are `u32`, so an f32
+/// graph costs 8 bytes per edge. [`reorder_spectral_graph`] turns the graph
+/// built for the component search into the one every solve reads.
 struct SpectralGraph<T> {
     /// Row pointers, `n + 1` long
     indptr: Vec<usize>,
@@ -130,7 +128,7 @@ struct SpectralGraph<T> {
     /// Weight of each edge
     data: Vec<T>,
     /// Square root of each vertex's degree, `0` for isolated ones. Empty until
-    /// [`prune_spectral_graph`] fills it.
+    /// [`reorder_spectral_graph`] fills it.
     sqrt_degree: Vec<f64>,
 }
 
@@ -244,15 +242,11 @@ where
 
 /// Connected-component decomposition of a graph
 ///
-/// Carries the inverse maps alongside the membership lists, so a component's
-/// operator can be applied straight off the shared CSR.
 struct Components {
     /// Vertex indices belonging to each component, in BFS order
     members: Vec<Vec<usize>>,
     /// Component label of each vertex
     labels: Vec<u32>,
-    /// Position of each vertex within its own component
-    local: Vec<u32>,
 }
 
 /// Find connected components using BFS
@@ -271,12 +265,11 @@ struct Components {
 ///
 /// ### Returns
 ///
-/// The component decomposition, including per-vertex label and local index.
+/// The component decomposition, including per-vertex label.
 fn find_connected_components<T>(graph: &SpectralGraph<T>) -> Components {
     let n = graph.indptr.len() - 1;
 
     let mut labels = vec![u32::MAX; n];
-    let mut local = vec![0u32; n];
     let mut members = Vec::new();
     let mut queue = VecDeque::new();
 
@@ -292,7 +285,6 @@ fn find_connected_components<T>(graph: &SpectralGraph<T>) -> Components {
         labels[start] = label;
 
         while let Some(node) = queue.pop_front() {
-            local[node] = component.len() as u32;
             component.push(node);
             for &neighbour in &graph.indices[graph.indptr[node]..graph.indptr[node + 1]] {
                 let neighbour = neighbour as usize;
@@ -306,68 +298,119 @@ fn find_connected_components<T>(graph: &SpectralGraph<T>) -> Components {
         members.push(component);
     }
 
-    Components {
-        members,
-        labels,
-        local,
-    }
+    Components { members, labels }
 }
 
-/// Drop the edges the operator does not use and normalise the rest
+/// Reorder the graph by component, drop the edges the operator does not use
+/// and normalise the rest
 ///
-/// The CSR is compacted in place to the off-diagonal, within-component edges,
-/// and degrees sum exactly those, so every component's operator reads only its own
-/// block and no copy of the edges is made. Cross-component edges only exist on
-/// a directed graph, where BFS reachability is asymmetric. What is left is
-/// scaled to `D^(-1/2) A D^(-1/2)`.
+/// Vertex `members[c][a]` becomes row `offset_c + a`, where `offset_c` is the
+/// size of the components before `c`. Every component is then one contiguous
+/// block, and within it the BFS order puts neighbours close together, which
+/// keeps the gathers of the sparse products in cache. The local index of a
+/// vertex is its BFS position, so the solves see the same operator, row for
+/// row, as on the unordered graph.
+///
+/// Kept are the off-diagonal, within-component edges, in their original order
+/// within each row, and degrees sum exactly those. Cross-component edges only
+/// exist on a directed graph, where BFS reachability is asymmetric. What is
+/// left is scaled to `D^(-1/2) A D^(-1/2)`.
 ///
 /// ### Params
 ///
-/// * `graph` - Graph in CSR form; compacted and normalised in place,
-///   `sqrt_degree` filled
-/// * `labels` - Component label of each vertex
-fn prune_spectral_graph<T>(graph: &mut SpectralGraph<T>, labels: &[u32])
+/// * `graph` - Graph in CSR form, as built for the component search
+/// * `comps` - Component decomposition of `graph`
+///
+/// ### Returns
+///
+/// The reordered, pruned and normalised graph, `sqrt_degree` filled.
+fn reorder_spectral_graph<T>(graph: &SpectralGraph<T>, comps: &Components) -> SpectralGraph<T>
 where
     T: ManifoldsFloat,
 {
-    let n = labels.len();
-    let mut sqrt_degree = vec![0.0f64; n];
-    let mut write = 0usize;
-    let mut row_start = 0usize;
+    let labels = &comps.labels;
+    let order: Vec<usize> = comps.members.concat();
+    let n = order.len();
+    let mut position = vec![0u32; n];
+    for (p, &i) in order.iter().enumerate() {
+        position[i] = p as u32;
+    }
+    let kept = |i: usize| {
+        let range = graph.indptr[i]..graph.indptr[i + 1];
+        graph.indices[range.clone()]
+            .iter()
+            .zip(&graph.data[range])
+            .map(|(&j, &w)| (j as usize, w.to_f64().unwrap()))
+            .filter(move |&(j, _)| j != i && labels[j] == labels[i])
+    };
 
-    for i in 0..n {
-        let row_end = graph.indptr[i + 1];
-        let mut degree = 0.0f64;
-        for idx in row_start..row_end {
-            let j = graph.indices[idx] as usize;
-            if labels[j] != labels[i] || j == i {
-                continue;
+    let (counts, sqrt_degree): (Vec<usize>, Vec<f64>) = order
+        .par_iter()
+        .map(|&i| {
+            let (count, degree) = kept(i).fold((0, 0.0f64), |(c, d), (_, w)| (c + 1, d + w));
+            (count, if degree > 1e-8 { degree.sqrt() } else { 0.0 })
+        })
+        .unzip();
+
+    let mut indptr = vec![0usize; n + 1];
+    for (p, &c) in counts.iter().enumerate() {
+        indptr[p + 1] = indptr[p] + c;
+    }
+    let mut indices = vec![0u32; indptr[n]];
+    let mut data = vec![T::zero(); indptr[n]];
+
+    // disjoint output slices per row chunk, so the chunks write in parallel
+    let mut parts = Vec::with_capacity(n.div_ceil(SPMV_ROW_CHUNK));
+    let (mut rest_i, mut rest_d) = (&mut indices[..], &mut data[..]);
+    for start in (0..n).step_by(SPMV_ROW_CHUNK) {
+        let end = (start + SPMV_ROW_CHUNK).min(n);
+        let len = indptr[end] - indptr[start];
+        let (part_i, tail_i) = std::mem::take(&mut rest_i).split_at_mut(len);
+        let (part_d, tail_d) = std::mem::take(&mut rest_d).split_at_mut(len);
+        (rest_i, rest_d) = (tail_i, tail_d);
+        parts.push((start..end, part_i, part_d));
+    }
+    parts.into_par_iter().for_each(|(rows, part_i, part_d)| {
+        let mut at = 0;
+        for p in rows {
+            for (j, w) in kept(order[p]) {
+                let q = position[j];
+                let d = sqrt_degree[p] * sqrt_degree[q as usize];
+                part_i[at] = q;
+                part_d[at] = T::from_f64(if d > 0.0 { w / d } else { 0.0 }).unwrap();
+                at += 1;
             }
-            degree += graph.data[idx].to_f64().unwrap();
-            graph.indices[write] = graph.indices[idx];
-            graph.data[write] = graph.data[idx];
-            write += 1;
         }
-        sqrt_degree[i] = if degree > 1e-8 { degree.sqrt() } else { 0.0 };
-        row_start = row_end;
-        graph.indptr[i + 1] = write;
-    }
+    });
 
-    graph.indices.truncate(write);
-    graph.data.truncate(write);
-
-    for i in 0..n {
-        for idx in graph.indptr[i]..graph.indptr[i + 1] {
-            let d = sqrt_degree[i] * sqrt_degree[graph.indices[idx] as usize];
-            let w = if d > 0.0 {
-                graph.data[idx].to_f64().unwrap() / d
-            } else {
-                0.0
-            };
-            graph.data[idx] = T::from_f64(w).unwrap();
-        }
+    SpectralGraph {
+        indptr,
+        indices,
+        data,
+        sqrt_degree,
     }
-    graph.sqrt_degree = sqrt_degree;
+}
+
+/// Place a block of rows in BFS order back at the vertices they belong to
+///
+/// ### Params
+///
+/// * `flat` - Row-major `n x n_comp` coordinates, row `p` for `order[p]`
+/// * `order` - Vertex of each row
+/// * `n_comp` - Number of embedding dimensions
+///
+/// ### Returns
+///
+/// One vector per vertex, in vertex order.
+fn unorder<T>(flat: &[T], order: &[usize], n_comp: usize) -> Vec<Vec<T>>
+where
+    T: ManifoldsFloat,
+{
+    let mut out = vec![Vec::new(); order.len()];
+    for (row, &i) in flat.chunks_exact(n_comp).zip(order) {
+        out[i] = row.to_vec();
+    }
+    out
 }
 
 /// Spectral embedding coordinates for one connected component
@@ -382,28 +425,24 @@ where
 ///
 /// ### Params
 ///
-/// * `graph` - Pruned and normalised graph in CSR form
+/// * `graph` - Graph from [`reorder_spectral_graph`]
+/// * `offset` - First row of the component
 /// * `n` - Number of vertices in the component
-/// * `row` - Local index to global row
-/// * `col` - Global column to local index
 /// * `n_comp` - Number of embedding dimensions
 /// * `seed` - Random seed
 ///
 /// ### Returns
 ///
-/// Raw coordinates, row-major `n x n_comp`.
-fn component_spectral_raw<T, R, C>(
+/// Raw coordinates, row-major `n x n_comp`, in the graph's row order.
+fn component_spectral_raw<T>(
     graph: &SpectralGraph<T>,
+    offset: usize,
     n: usize,
-    row: R,
-    col: C,
     n_comp: usize,
     seed: u64,
 ) -> Result<Vec<T>, ManifoldsError>
 where
     T: ManifoldsFloat,
-    R: Fn(usize) -> usize + Sync,
-    C: Fn(usize) -> usize + Sync,
 {
     let mut embedding = vec![T::zero(); n * n_comp];
 
@@ -416,13 +455,12 @@ where
     }
 
     let component = Component {
-        indptr: &graph.indptr,
+        indptr: &graph.indptr[offset..=offset + n],
         indices: &graph.indices,
         data: &graph.data,
-        sqrt_degree: &graph.sqrt_degree,
+        sqrt_degree: &graph.sqrt_degree[offset..offset + n],
         n,
-        row,
-        col,
+        offset,
     };
     let vectors = leading_eigenvectors(&component, n_comp, seed)?;
 
@@ -464,11 +502,11 @@ fn single_component_spectral_raw<T>(
 where
     T: ManifoldsFloat,
 {
-    let n = graph.n_samples;
-    let mut csr = spectral_graph_from_coo(graph)?;
-    prune_spectral_graph(&mut csr, &vec![0u32; n]);
-    let flat = component_spectral_raw(&csr, n, |a| a, |j| j, n_comp, seed)?;
-    Ok(flat.chunks_exact(n_comp).map(|r| r.to_vec()).collect())
+    let csr = spectral_graph_from_coo(graph)?;
+    let comps = find_connected_components(&csr);
+    let csr = reorder_spectral_graph(&csr, &comps);
+    let flat = component_spectral_raw(&csr, 0, graph.n_samples, n_comp, seed)?;
+    Ok(unorder(&flat, &comps.members.concat(), n_comp))
 }
 
 /// Initialise embedding for graphs with multiple connected components
@@ -481,8 +519,8 @@ where
 ///
 /// ### Params
 ///
-/// * `graph` - Pruned graph in CSR form
-/// * `comps` - Component decomposition of `graph`
+/// * `graph` - Graph from [`reorder_spectral_graph`]
+/// * `comps` - Component decomposition it was reordered by
 /// * `n_comp` - Number of embedding dimensions
 /// * `seed` - Random seed
 /// * `range` - Scaling range for embedding
@@ -510,7 +548,10 @@ where
     // Final scaling to `range` happens at the end.
     let meta = component_meta_layout(&comps.members, n_comp, data, seed)?;
 
+    let mut offset = 0;
     for (label, component) in comps.members.iter().enumerate() {
+        let start = offset;
+        offset += component.len();
         let centroid = &meta[label];
         let data_range = meta_data_range(&meta, label);
 
@@ -526,14 +567,8 @@ where
         }
 
         // Spectral embedding within the component, expanded to data_range
-        let sub = component_spectral_raw(
-            graph,
-            component.len(),
-            |a| component[a],
-            |j| comps.local[j] as usize,
-            n_comp,
-            seed + label as u64,
-        )?;
+        let sub =
+            component_spectral_raw(graph, start, component.len(), n_comp, seed + label as u64)?;
 
         let max_abs = sub.iter().fold(T::zero(), |acc, &x| {
             let a = x.abs();
@@ -947,9 +982,9 @@ where
 /// The eigensolver needs a symmetric operator, so a directed graph, such as a
 /// raw kNN graph or UMAP's with `mix_weight` below 1, is replaced by `A + A^T`.
 ///
-/// Peak memory beyond the caller's graph is one CSR copy of the edges (`u32`
-/// columns, weights in `T`) plus three `f32` blocks of `n` rows, 8 columns
-/// wide for up to four dimensions.
+/// Peak memory beyond the caller's graph is two CSR copies of the edges (`u32`
+/// columns, weights in `T`) while the graph is reordered, then one, plus three
+/// `f32` blocks of `n` rows, 8 columns wide for up to four dimensions.
 ///
 /// ### Params
 ///
@@ -980,16 +1015,17 @@ where
         csr = spectral_graph_from_coo(&add_reverse_edges(graph))?;
     }
     let comps = find_connected_components(&csr);
-    prune_spectral_graph(&mut csr, &comps.labels);
+    let ordered = reorder_spectral_graph(&csr, &comps);
+    drop(csr);
+    let csr = ordered;
 
     if comps.members.len() > 1 {
         return multi_component_init(&csr, &comps, n_comp, seed, range, data);
     }
 
-    let n = graph.n_samples;
-    let flat = component_spectral_raw(&csr, n, |a| a, |j| j, n_comp, seed)?;
+    let flat = component_spectral_raw(&csr, 0, graph.n_samples, n_comp, seed)?;
     drop(csr);
-    let raw = flat.chunks_exact(n_comp).map(|r| r.to_vec()).collect();
+    let raw = unorder(&flat, &comps.members[0], n_comp);
     Ok(finalise_spectral_embedding(raw, n_comp, range, seed))
 }
 
@@ -1389,7 +1425,7 @@ mod test_init {
     }
 
     #[test]
-    fn test_prune_spectral_graph_ignores_self_loops() {
+    fn test_reorder_spectral_graph_ignores_self_loops() {
         // 0 <-> 1 plus a self-loop on 0
         let graph = CoordinateList {
             row_indices: vec![0, 0, 1],
@@ -1398,9 +1434,9 @@ mod test_init {
             n_samples: 2,
         };
 
-        let mut csr = spectral_graph_from_coo(&graph).unwrap();
+        let csr = spectral_graph_from_coo(&graph).unwrap();
         let comps = find_connected_components(&csr);
-        prune_spectral_graph(&mut csr, &comps.labels);
+        let csr = reorder_spectral_graph(&csr, &comps);
 
         assert_eq!(comps.members.len(), 1);
         assert_eq!(csr.indptr, vec![0, 1, 2]);
@@ -1410,7 +1446,7 @@ mod test_init {
     }
 
     #[test]
-    fn test_prune_spectral_graph_isolated_and_cross_edges() {
+    fn test_reorder_spectral_graph_isolated_and_cross_edges() {
         // directed: BFS from 0 claims 2, so 1 -> 0 points into an already
         // labelled component and is dropped; 3 is isolated
         let graph = CoordinateList {
@@ -1420,13 +1456,15 @@ mod test_init {
             n_samples: 4,
         };
 
-        let mut csr = spectral_graph_from_coo(&graph).unwrap();
+        let csr = spectral_graph_from_coo(&graph).unwrap();
         let comps = find_connected_components(&csr);
-        prune_spectral_graph(&mut csr, &comps.labels);
+        let csr = reorder_spectral_graph(&csr, &comps);
 
+        // rows reordered to [0, 2, 1, 3]
         assert_eq!(comps.members, vec![vec![0, 2], vec![1], vec![3]]);
-        assert_eq!(csr.indices, vec![2]);
-        assert_eq!(csr.sqrt_degree[1], 0.0);
+        assert_eq!(csr.indptr, vec![0, 1, 1, 1, 1]);
+        assert_eq!(csr.indices, vec![1]);
+        assert_eq!(csr.sqrt_degree[2], 0.0);
         assert_eq!(csr.sqrt_degree[3], 0.0);
     }
 
