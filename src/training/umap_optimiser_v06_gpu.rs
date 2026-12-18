@@ -166,8 +166,7 @@ fn v06_mulmod(a: u32, b: u32, m: u32) -> u32 {
 ///
 /// Walks the node's CSR row. Every entry whose clock has come due pulls the
 /// node towards its neighbour and draws its due negatives,
-/// `order[(win_start + (p * (epoch + q + 1)) mod modulus) mod n]` for CSR
-/// position `p` and draw `q`, each repelling with the tanh soft clip. The
+/// `order[(p * (epoch + q + 1)) mod n]` for CSR position `p` and draw `q`, each repelling with the tanh soft clip. The
 /// thread owns its row's clocks, so it advances them in place. Writes the
 /// node's gradient in full.
 ///
@@ -182,7 +181,6 @@ fn v06_mulmod(a: u32, b: u32, m: u32) -> u32 {
 /// * `next_sample` - Next sample epoch per CSR entry, advanced in place
 /// * `next_neg` - Negative clock per CSR entry, advanced in place
 /// * `order` - Negative order `[n]`
-/// * `ranks` - Rank of each node in `order` `[n]`; read only when `windowed`
 /// * `grad` - Gradient output `[n * n_dim]`
 /// * `n` - Number of nodes
 /// * `epoch` - Current epoch
@@ -193,13 +191,8 @@ fn v06_mulmod(a: u32, b: u32, m: u32) -> u32 {
 /// * `gamma` - Repulsion strength
 /// * `clip` - `min(gamma, V06_REP_CLIP_MAX)`
 /// * `rep_eps` - Additive epsilon on the repulsive squared distance
-/// * `neg_scale` - Hard-negative repulsion scale
-/// * `range` - Hard-negative window
-/// * `modulus` - Hash modulus, the window or `n`
 /// * `wg_size` - Workgroup size; comptime
 /// * `n_dim_ct` - Embedding dimension; comptime, loops over it unroll
-/// * `windowed` - Whether negatives come from a window around the node's rank;
-///   comptime
 ///
 /// ### Grid mapping
 ///
@@ -216,7 +209,6 @@ fn v06_grad_accum<F: Float + CubeElement + LaunchArg>(
     next_sample: &mut Tensor<F>,
     next_neg: &mut Tensor<F>,
     order: &Tensor<u32>,
-    ranks: &Tensor<u32>,
     grad: &mut Tensor<F>,
     n: u32,
     epoch: u32,
@@ -228,12 +220,8 @@ fn v06_grad_accum<F: Float + CubeElement + LaunchArg>(
     gamma: F,
     clip: F,
     rep_eps: F,
-    neg_scale: F,
-    range: u32,
-    modulus: u32,
     #[comptime] wg_size: u32,
     #[comptime] n_dim_ct: u32,
-    #[comptime] windowed: bool,
 ) {
     let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X;
     if node >= n {
@@ -249,18 +237,6 @@ fn v06_grad_accum<F: Float + CubeElement + LaunchArg>(
     for d in 0..n_dim_ct {
         cur[d as usize] = embd[(base_self + d) as usize];
         g[d as usize] = zero;
-    }
-
-    let mut win_start = 0u32;
-    if windowed {
-        let center = ranks[node as usize];
-        let half = range / 2u32;
-        if center > half {
-            win_start = center - half;
-        }
-        if win_start + range > n {
-            win_start = n - range;
-        }
     }
 
     let start = offsets[node as usize];
@@ -295,11 +271,11 @@ fn v06_grad_accum<F: Float + CubeElement + LaunchArg>(
             if n_neg_f > zero {
                 n_neg = u32::cast_from(n_neg_f);
             }
-            let p_mod = p % modulus;
+            let p_mod = p % n;
             let mut q = 0u32;
             while q < n_neg {
-                let hash = v06_mulmod(p_mod, (epoch + q + 1u32) % modulus, modulus);
-                let base_k = order[((win_start + hash) % n) as usize] * n_dim_ct;
+                let hash = v06_mulmod(p_mod, (epoch + q + 1u32) % n, n);
+                let base_k = order[hash as usize] * n_dim_ct;
                 let mut dsq_k = zero;
                 #[unroll]
                 for d in 0..n_dim_ct {
@@ -310,7 +286,7 @@ fn v06_grad_accum<F: Float + CubeElement + LaunchArg>(
                     let coeff = two_gamma_b / ((rep_eps + dsq_k) * (a * F::powf(dsq_k, b) + one));
                     if coeff > zero {
                         let norm = coeff * F::sqrt(dsq_k);
-                        let c = neg_scale * coeff * clip * F::tanh(norm / gamma) / norm;
+                        let c = coeff * clip * F::tanh(norm / gamma) / norm;
                         #[unroll]
                         for d in 0..n_dim_ct {
                             g[d as usize] += c * (cur[d as usize] - embd[(base_k + d) as usize]);
@@ -763,7 +739,6 @@ fn optimise_layout_v06_gpu(
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut order: Vec<u32> = (0..n as u32).collect();
     let mut order_gpu = GpuTensor::from_slice(&order, vec![n], &client)?;
-    let ranks_gpu = GpuTensor::from_slice(&[0u32], vec![1], &client)?;
 
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
     let (beta1, beta2) = (V06_BETA1 as f32, V06_BETA2 as f32);
@@ -786,7 +761,6 @@ fn optimise_layout_v06_gpu(
                 state.next_sample.into_tensor_arg(),
                 state.next_neg.into_tensor_arg(),
                 order_gpu.into_tensor_arg(),
-                ranks_gpu.into_tensor_arg(),
                 state.grad.into_tensor_arg(),
                 n as u32,
                 epoch as u32,
@@ -798,12 +772,8 @@ fn optimise_layout_v06_gpu(
                 cfg.gamma,
                 clip,
                 V06_REP_EPS as f32,
-                1.0,
-                n as u32,
-                n as u32,
                 wg,
                 n_dim as u32,
-                false,
             );
         }
 

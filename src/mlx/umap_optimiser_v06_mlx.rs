@@ -22,7 +22,7 @@ use crate::training::umap_optimisers::{SplitPowLut, UmapOptimParams};
 
 /// Number of entries in the per-epoch f32 parameter buffer, see
 /// [`V06_GRAD_SOURCE`] for the layout.
-const N_V06_PARAMS: usize = 14;
+const N_V06_PARAMS: usize = 13;
 
 // The hash modulus is the node count of a small layout, so the 10-bit limb
 // split in [`V06_MULMOD_HEADER`] cannot overflow.
@@ -46,22 +46,17 @@ inline uint v06_mulmod(uint a, uint b, uint m) {
 ///
 /// Every entry whose clock has come due pulls the node towards its neighbour
 /// and draws its due negatives,
-/// `order[(win_start + (p * (epoch + q + 1)) mod modulus) mod n]` for CSR
-/// position `p` and draw `q`, each repelling with the tanh soft clip. Writes
+/// `order[(p * (epoch + q + 1)) mod n]` for CSR position `p` and draw `q`, each repelling with the tanh soft clip. Writes
 /// the node's gradient and the row's clocks in full.
 ///
-/// Template ints: `N_DIM`, `WINDOWED` (0 or 1, negatives from a window
-/// around the node's rank). `up = [n, epoch, range, modulus]`. `fp =
-/// [epoch_f, a, b, attr_coeff, two_gamma_b, gamma, clip, rep_eps, neg_scale,
-/// step, inv_bc2, beta1, beta2, eps]`, shared with the Adam kernel.
-///
+/// Template int: `N_DIM`. `up = [n, epoch]`. `fp = [epoch_f, a, b, attr_coeff,
+/// two_gamma_b, gamma, clip, rep_eps, step, inv_bc2, beta1, beta2, eps]`,
+/// shared with the Adam kernel.
 const V06_GRAD_SOURCE: &str = r#"
     uint node = thread_position_in_grid.x;
     uint n = up[0];
     if (node >= n) return;
     uint epoch = up[1];
-    uint range = up[2];
-    uint modulus = up[3];
 
     float epoch_f = fp[0];
     float a = fp[1];
@@ -71,7 +66,6 @@ const V06_GRAD_SOURCE: &str = r#"
     float gamma = fp[5];
     float clip_val = fp[6];
     float rep_eps = fp[7];
-    float neg_scale = fp[8];
 
     uint base_self = node * N_DIM;
     float cur[N_DIM];
@@ -79,14 +73,6 @@ const V06_GRAD_SOURCE: &str = r#"
     for (int d = 0; d < N_DIM; d++) {
         cur[d] = embd[base_self + d];
         g[d] = 0.0f;
-    }
-
-    uint win_start = 0;
-    if (WINDOWED) {
-        uint center = ranks[node];
-        uint half_range = range / 2;
-        if (center > half_range) win_start = center - half_range;
-        if (win_start + range > n) win_start = n - range;
     }
 
     uint start = offsets[node];
@@ -119,10 +105,10 @@ const V06_GRAD_SOURCE: &str = r#"
         float epn = epochs_per_neg[e];
         float n_neg_f = floor((epoch_f - nn) / epn);
         uint n_neg = n_neg_f > 0.0f ? (uint)n_neg_f : 0u;
-        uint p_mod = p % modulus;
+        uint p_mod = p % n;
         for (uint q = 0; q < n_neg; q++) {
-            uint hash = v06_mulmod(p_mod, (epoch + q + 1) % modulus, modulus);
-            uint base_k = order[(win_start + hash) % n] * N_DIM;
+            uint hash = v06_mulmod(p_mod, (epoch + q + 1) % n, n);
+            uint base_k = order[hash] * N_DIM;
             float dsq_k = 0.0f;
             for (int d = 0; d < N_DIM; d++) {
                 float diff = cur[d] - embd[base_k + d];
@@ -132,7 +118,7 @@ const V06_GRAD_SOURCE: &str = r#"
                 float coeff = two_gamma_b / ((rep_eps + dsq_k) * (a * pow(dsq_k, b) + 1.0f));
                 if (coeff > 0.0f) {
                     float norm = coeff * sqrt(dsq_k);
-                    float c = neg_scale * coeff * clip_val * tanh(norm / gamma) / norm;
+                    float c = coeff * clip_val * tanh(norm / gamma) / norm;
                     for (int d = 0; d < N_DIM; d++) {
                         g[d] += c * (cur[d] - embd[base_k + d]);
                     }
@@ -154,11 +140,11 @@ const V06_GRAD_SOURCE: &str = r#"
 const V06_ADAM_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
     if (i >= up[0] * N_DIM) return;
-    float step = fp[9];
-    float inv_bc2 = fp[10];
-    float beta1 = fp[11];
-    float beta2 = fp[12];
-    float eps = fp[13];
+    float step = fp[8];
+    float inv_bc2 = fp[9];
+    float beta1 = fp[10];
+    float beta2 = fp[11];
+    float eps = fp[12];
     float gi = grad[i];
     float m_old = m[i];
     float v_old = v[i];
@@ -247,7 +233,6 @@ impl V06Kernels {
                 "next_sample",
                 "next_neg",
                 "order",
-                "ranks",
                 "up",
                 "fp",
             ],
@@ -278,24 +263,18 @@ impl V06Kernels {
     /// * `st` - State of the previous epoch
     /// * `g` - Constant graph arrays
     /// * `order` - Negative order `[n]`
-    /// * `ranks` - Rank of each node in `order` `[n]`, or `[1]` when not
-    ///   `windowed`
-    /// * `windowed` - Draw negatives from a window around the node's rank
-    /// * `up` - `[n, epoch, range, modulus]`
+    /// * `up` - `[n, epoch]`
     /// * `fp` - Per-epoch f32 parameters, see [`V06_GRAD_SOURCE`]
     /// * `s` - Stream to run on
     ///
     /// ### Returns
     ///
     /// The (lazy) state of the next epoch
-    #[allow(clippy::too_many_arguments)]
     fn epoch(
         &self,
         st: &V06EpochState,
         g: &V06GraphArrays,
         order: &Array,
-        ranks: &Array,
-        windowed: bool,
         up: &Array,
         fp: &Array,
         s: &Stream,
@@ -322,14 +301,13 @@ impl V06Kernels {
                     &st.next_sample,
                     &st.next_neg,
                     order,
-                    ranks,
                     up,
                     fp,
                 ],
                 &[f32_out(&total), f32_out(&entries), f32_out(&entries)],
                 grid,
                 tg,
-                &[n_dim, ("WINDOWED", windowed as i32)],
+                &[n_dim],
                 s,
             )?
             .into_iter();
@@ -804,7 +782,6 @@ fn optimise_layout_v06_mlx(
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut order: Vec<u32> = (0..n as u32).collect();
     let mut order_arr = Array::from_u32(&order, &[n as i32]);
-    let ranks_arr = Array::from_u32(&[0u32], &[1]);
 
     let alphas = alpha_schedule(cfg.n_epochs, cfg.lr as f64, cfg.good_init);
     let mut fp = [0.0f32; N_V06_PARAMS];
@@ -815,22 +792,21 @@ fn optimise_layout_v06_mlx(
     fp[5] = cfg.gamma;
     fp[6] = cfg.gamma.min(V06_REP_CLIP_MAX as f32);
     fp[7] = V06_REP_EPS as f32;
-    fp[11] = V06_BETA1 as f32;
-    fp[12] = V06_BETA2 as f32;
-    fp[13] = V06_ADAM_EPS as f32;
+    fp[10] = V06_BETA1 as f32;
+    fp[11] = V06_BETA2 as f32;
+    fp[12] = V06_ADAM_EPS as f32;
 
     for epoch in 0..cfg.n_epochs {
         let t = (epoch + 1) as i32;
         let bc1 = 1.0 - V06_BETA1.powi(t);
         let bc2 = 1.0 - V06_BETA2.powi(t);
         fp[0] = epoch as f32;
-        fp[8] = 1.0;
-        fp[9] = (alphas[epoch] / bc1) as f32;
-        fp[10] = (1.0 / bc2) as f32;
-        let up = Array::from_u32(&[n as u32, epoch as u32, n as u32, n as u32], &[4]);
+        fp[8] = (alphas[epoch] / bc1) as f32;
+        fp[9] = (1.0 / bc2) as f32;
+        let up = Array::from_u32(&[n as u32, epoch as u32], &[2]);
         let fp_arr = Array::from_f32(&fp, &[N_V06_PARAMS as i32]);
 
-        let next = k.epoch(&st, &g, &order_arr, &ranks_arr, false, &up, &fp_arr, &s)?;
+        let next = k.epoch(&st, &g, &order_arr, &up, &fp_arr, &s)?;
         let state = [
             &next.embd,
             &next.m,
