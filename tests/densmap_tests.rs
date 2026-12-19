@@ -8,6 +8,12 @@ use manifolds_rs::prelude::*;
 use manifolds_rs::*;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
+/// How far the densMAP log-radius slope must exceed the plain UMAP one.
+///
+/// Wide enough that rounding differences between platforms cannot decide the
+/// comparison, and an inert density term fails it.
+const MIN_SLOPE_GAIN: f64 = 0.2;
+
 /////////////
 // Helpers //
 /////////////
@@ -118,24 +124,35 @@ fn original_cluster_radii(data: &Mat<f64>, labels: &[usize], n_clusters: usize) 
     radii
 }
 
-/// Pearson correlation between two equal-length vectors.
-fn pearson(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len() as f64;
-    let mean_a = a.iter().sum::<f64>() / n;
-    let mean_b = b.iter().sum::<f64>() / n;
+/// Least-squares slope of the log embedded radii on the log original radii.
+///
+/// 1 means relative cluster sizes are fully preserved, 0 that every cluster is
+/// drawn at the same size. A Pearson correlation cannot tell these apart: it
+/// ignores scale, so near-equal radii that happen to be in order score close
+/// to 1, and rounding differences between machines decide how close.
+///
+/// ### Params
+///
+/// * `orig` - Cluster radii in the input space
+/// * `embd` - Cluster radii in the embedding
+///
+/// ### Returns
+///
+/// The slope
+fn log_radius_slope(orig: &[f64], embd: &[f64]) -> f64 {
+    let n = orig.len() as f64;
+    let mean_x = orig.iter().map(|x| x.ln()).sum::<f64>() / n;
+    let mean_y = embd.iter().map(|y| y.ln()).sum::<f64>() / n;
 
     let mut cov = 0.0;
-    let mut var_a = 0.0;
-    let mut var_b = 0.0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let da = x - mean_a;
-        let db = y - mean_b;
-        cov += da * db;
-        var_a += da * da;
-        var_b += db * db;
+    let mut var_x = 0.0;
+    for (x, y) in orig.iter().zip(embd) {
+        let dx = x.ln() - mean_x;
+        cov += dx * (y.ln() - mean_y);
+        var_x += dx * dx;
     }
 
-    cov / (var_a.sqrt() * var_b.sqrt())
+    cov / var_x
 }
 
 ///////////
@@ -275,21 +292,20 @@ fn densmap_integration_03_preserves_relative_density() {
     println!("UMAP radii:     {:?}", r_plain);
     println!("densMAP radii:  {:?}", r_dens);
 
-    let log = |v: &[f64]| -> Vec<f64> { v.iter().map(|x| x.ln()).collect() };
-    let corr_plain = pearson(&log(&orig), &log(&r_plain));
-    let corr_dens = pearson(&log(&orig), &log(&r_dens));
+    let slope_plain = log_radius_slope(&orig, &r_plain);
+    let slope_dens = log_radius_slope(&orig, &r_dens);
 
-    println!("log-radius correlation, UMAP:    {:.4}", corr_plain);
-    println!("log-radius correlation, densMAP: {:.4}", corr_dens);
+    println!("log-radius slope, UMAP:    {:.4}", slope_plain);
+    println!("log-radius slope, densMAP: {:.4}", slope_dens);
 
     assert!(
-        corr_dens > corr_plain,
+        slope_dens > slope_plain + MIN_SLOPE_GAIN,
         "densMAP must track the original densities better than UMAP ({:.4} vs {:.4})",
-        corr_dens,
-        corr_plain
+        slope_dens,
+        slope_plain
     );
 
-    println!("✓ densMAP improves the density correlation");
+    println!("✓ densMAP preserves relative cluster sizes better than UMAP");
 }
 
 /// Test 4: densMAP is reproducible with the same seed
@@ -422,16 +438,7 @@ fn densmap_integration_07_precomputed_knn() {
     println!("✓ Precomputed kNN gives an identical embedding");
 }
 
-/// Correlation above which the metric in test 8 has nothing left to improve.
-///
-/// The correlation there runs over three cluster radii, and three points sit
-/// close to a line whatever you do with them, so it saturates. Above this a
-/// strict `densMAP > UMAP` compares float noise rather than density
-/// preservation: the same seed puts plain UMAP with SGD at `0.859` on macOS and
-/// `0.9993` on Windows, and nothing beats `0.9993`.
-const SATURATED_CORRELATION: f64 = 0.99;
-
-/// Test 8: All four CPU optimisers improve the density correlation
+/// Test 8: All four CPU optimisers preserve relative cluster density
 #[test]
 fn densmap_integration_08_all_optimisers_preserve_density() {
     let (data, labels) = variable_density_clusters(60, 10, &[0.2, 1.0, 4.0], 42);
@@ -439,7 +446,6 @@ fn densmap_integration_08_all_optimisers_preserve_density() {
     println!("\n=== densMAP DIAGNOSTIC 8: Density Preservation Per Optimiser ===");
 
     let orig = original_cluster_radii(&data, &labels, 3);
-    let log = |v: &[f64]| -> Vec<f64> { v.iter().map(|x| x.ln()).collect() };
 
     for optimiser in ["adam_parallel", "adam", "sgd", "sgd_parallel"] {
         let umap_params = UmapParams {
@@ -452,25 +458,24 @@ fn densmap_integration_08_all_optimisers_preserve_density() {
         let plain = umap(data.as_ref(), None, &umap_params, 42, 0).unwrap();
         let dens = densmap(data.as_ref(), None, &dens_params, 42, 0).unwrap();
 
-        let corr_plain = pearson(&log(&orig), &log(&cluster_radii(&plain, &labels, 3)));
-        let corr_dens = pearson(&log(&orig), &log(&cluster_radii(&dens, &labels, 3)));
+        let slope_plain = log_radius_slope(&orig, &cluster_radii(&plain, &labels, 3));
+        let slope_dens = log_radius_slope(&orig, &cluster_radii(&dens, &labels, 3));
 
         println!(
             "{:>14}: UMAP {:+.4} -> densMAP {:+.4}",
-            optimiser, corr_plain, corr_dens
+            optimiser, slope_plain, slope_dens
         );
 
         assert!(
-            corr_dens > corr_plain || corr_dens > SATURATED_CORRELATION,
-            "densMAP ({}) must beat UMAP, or reach {:.2} itself ({:.4} vs {:.4})",
+            slope_dens > slope_plain + MIN_SLOPE_GAIN,
+            "densMAP ({}) must track the original densities better than UMAP ({:.4} vs {:.4})",
             optimiser,
-            SATURATED_CORRELATION,
-            corr_dens,
-            corr_plain
+            slope_dens,
+            slope_plain
         );
     }
 
-    println!("✓ Every CPU optimiser improves the density correlation");
+    println!("✓ Every CPU optimiser preserves relative cluster sizes");
 }
 
 /// Test 9: densMAP refuses the umap-learn 0.6 Adam, which has no density term
