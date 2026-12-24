@@ -1,9 +1,10 @@
 //! The GPU embedding entry points.
 //!
 //! Only the neighbour search and the optimiser (UMAP's Adam, t-SNE's
-//! `"fft_3k_gpu"` or `"fft_spline_gpu"`) run on the device, plus the SVD and k-means of PHATE's spectral
-//! landmark selection; the graph construction and the initialisation stay on the
-//! CPU. That is the crate's split, not a simplification made here.
+//! `"fft_3k_gpu"` or `"fft_spline_gpu"`) run on the device, plus the SVD and
+//! k-means of PHATE's spectral landmark selection; the graph construction and
+//! the initialisation stay on the CPU. That is the crate's split,
+//! not a simplification made here.
 //!
 //! The device is pinned to wgpu: there is nothing on the Python side to choose
 //! a backend with.
