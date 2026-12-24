@@ -9,8 +9,8 @@
 //! order, vary between runs: results are not bit-reproducible, as on cubecl.
 //!
 //! MLX's own ops only do the convolution: `rfft2`, one broadcast complex
-//! multiply against the three cached kernel spectra and a batched `irfft2`.
-//! All `f32`.
+//! multiply against the two cached force spectra and a batched `irfft2`. `Z`
+//! is a sum over the charge spectrum. All `f32`.
 
 use crate::data::graph::coo_to_adjacency_list;
 use crate::data::structures::*;
@@ -64,7 +64,7 @@ inline float lagrange_basis(float t, int k) {
 /// Box id and Lagrange weights per point. A point past the grid edge between
 /// extent checks snaps to the edge instead of extrapolating the weights.
 ///
-/// Template int: `NI`. `gu = [n, nb, nf, n_groups]`, `gp = [coord_min,
+/// Template int: `NI`. `gu = [n, nb, nf, n_groups, n_zp]`, `gp = [coord_min,
 /// box_width]`.
 const PREP_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
@@ -88,7 +88,7 @@ const PREP_SOURCE: &str = r#"
 /// Rank of every point inside its box, counting the boxes as it goes. Atomic
 /// kernel, outputs zero-filled; the rank order is whatever the atomics give.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const COUNT_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
     if (i >= gu[0]) return;
@@ -100,7 +100,7 @@ const COUNT_SOURCE: &str = r#"
 /// threadgroup. Each thread sums a contiguous chunk, the chunk sums are
 /// scanned with SIMD prefix sums, then each thread writes its chunk.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const SCAN_SOURCE: &str = r#"
     uint t = thread_position_in_threadgroup.x;
     uint len = gu[1] * gu[1];
@@ -133,7 +133,7 @@ const SCAN_SOURCE: &str = r#"
 
 /// Scatter point indices into box order.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const SCATTER_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
     if (i >= gu[0]) return;
@@ -170,7 +170,7 @@ inline float tg_max(float v, threadgroup float* sh, uint sg, uint lane, uint nsg
 /// once rather than once per node, and every lane keeps all `NI^2` node sums
 /// in registers before a `simd_sum` per node.
 ///
-/// Template int: `NI`. `gu = [n, nb, nf, n_groups]`.
+/// Template int: `NI`. `gu = [n, nb, nf, n_groups, n_zp]`.
 const SPLAT_SOURCE: &str = r#"
     uint b = thread_position_in_grid.x / 32;
     uint lane = thread_index_in_simdgroup;
@@ -198,45 +198,56 @@ const SPLAT_SOURCE: &str = r#"
     }
 "#;
 
-/// Interpolate `Z_i` and the raw repulsion per point from the three
-/// convolved grids `conv = [q, q^2 dx, q^2 dy]`. Writes one partial of
-/// `sum_i (Z_i - 1)`, the self term removed, per threadgroup.
+/// Per-threadgroup partials of `Z`, self terms included, as a sum over the
+/// charge spectrum (Parseval). The half spectrum stands in for its mirror
+/// image, so every column bar the first and the Nyquist one counts twice.
 ///
-/// Template int: `NI`. `gu = [n, nb, nf, n_groups]`.
-const GATHER_SOURCE: &str = r#"
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
+const ENERGY_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
-    uint n = gu[0];
-    float zc = 0.0f;
-    if (i < n) {
-        uint nb = gu[1];
-        uint nf = gu[2];
-        uint nn = nf * nf;
-        uint m = nb * NI;
-        uint b = box_id[i];
-        uint by = b / nb;
-        uint bx = b % nb;
-        float z = 0.0f;
-        float fx = 0.0f;
-        float fy = 0.0f;
-        for (int iy = 0; iy < NI; iy++) {
-            float w_y = wy[i * NI + iy];
-            uint row = (m + by * NI + iy) * nf + m + bx * NI;
-            for (int ix = 0; ix < NI; ix++) {
-                float w = w_y * wx[i * NI + ix];
-                uint o = row + ix;
-                z += w * conv[o];
-                fx += w * conv[nn + o];
-                fy += w * conv[2 * nn + o];
-            }
-        }
-        rep[2 * i] = fx;
-        rep[2 * i + 1] = fy;
-        zc = z - 1.0f;
+    uint nf = gu[2];
+    uint nh = nf / 2 + 1;
+    float v = 0.0f;
+    if (i < nf * nh) {
+        uint c = i % nh;
+        float re = spec[i].real;
+        float im = spec[i].imag;
+        v = (c == 0 || c == nh - 1 ? 1.0f : 2.0f) * (re * re + im * im) * qspec[i].real;
     }
     threadgroup float sh[32];
-    float tot = tg_sum(zc, sh, simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
+    float tot = tg_sum(v, sh, simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
                        simdgroups_per_threadgroup);
     if (thread_position_in_threadgroup.x == 0) zp[threadgroup_position_in_grid.x] = tot;
+"#;
+
+/// Interpolate the raw repulsion per point from the two convolved grids
+/// `conv = [q^2 dx, q^2 dy]`.
+///
+/// Template int: `NI`. `gu = [n, nb, nf, n_groups, n_zp]`.
+const GATHER_SOURCE: &str = r#"
+    uint i = thread_position_in_grid.x;
+    if (i >= gu[0]) return;
+    uint nb = gu[1];
+    uint nf = gu[2];
+    uint nn = nf * nf;
+    uint m = nb * NI;
+    uint b = box_id[i];
+    uint by = b / nb;
+    uint bx = b % nb;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    for (int iy = 0; iy < NI; iy++) {
+        float w_y = wy[i * NI + iy];
+        uint row = (m + by * NI + iy) * nf + m + bx * NI;
+        for (int ix = 0; ix < NI; ix++) {
+            float w = w_y * wx[i * NI + ix];
+            uint o = row + ix;
+            fx += w * conv[o];
+            fy += w * conv[nn + o];
+        }
+    }
+    rep[2 * i] = fx;
+    rep[2 * i + 1] = fy;
 "#;
 
 /// Attraction over the CSR graph fused with the Jacobs gains, momentum, step
@@ -247,7 +258,7 @@ const GATHER_SOURCE: &str = r#"
 /// `||Y||^2` partials of the incoming positions) itself, which saves a
 /// launch, and writes one partial of the new positions for the recentring.
 ///
-/// Template int: `DREAMS` (0 or 1). `gu = [n, nb, nf, n_groups]`. `fp =
+/// Template int: `DREAMS` (0 or 1). `gu = [n, nb, nf, n_groups, n_zp]`. `fp =
 /// [exag, lr, momentum, min_gain, max_step, z_floor, inv_ref_norm,
 /// dreams_keep, dreams_coef]`.
 const UPDATE_SOURCE: &str = r#"
@@ -262,8 +273,9 @@ const UPDATE_SOURCE: &str = r#"
     threadgroup float sh[32];
 
     float zacc = 0.0f;
-    for (uint k = t; k < n_groups; k += tpg) zacc += zp[k];
-    float z_raw = tg_sum(zacc, sh, sg, lane, nsg);
+    for (uint k = t; k < gu[4]; k += tpg) zacc += zp[k];
+    // drop the self terms q_ii = 1
+    float z_raw = tg_sum(zacc, sh, sg, lane, nsg) - (float)n;
     float zz = z_raw > fp[5] ? z_raw : 1.0f;
     float alpha = 0.0f;
     if (DREAMS) {
@@ -361,7 +373,7 @@ const UPDATE_SOURCE: &str = r#"
 /// coordinate and `sum x^2 + y^2` (the DREAMS scale of the next epoch).
 /// Every threadgroup reduces the position partials itself.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const RECENTRE_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
     uint t = thread_position_in_threadgroup.x;
@@ -459,18 +471,25 @@ impl GridGeometry {
 struct Grid {
     /// Geometry the spectra were built for
     geom: GridGeometry,
-    /// `[n, nb, nf, n_groups]`
+    /// `[n, nb, nf, n_groups, n_zp]`
     gu: Array,
     /// `[coord_min, box_width]`
     gp: Array,
-    /// Half spectra of `[q, q^2 dx, q^2 dy]`, complex `[3, nf, nf / 2 + 1]`
+    /// Half spectra of `[q^2 dx, q^2 dy]`, complex `[2, nf, nf / 2 + 1]`
     kspec: Array,
+    /// Half spectrum of `q` centred on offset zero and scaled by `1 / nf^2`,
+    /// complex `[nf, nf / 2 + 1]` with a zero imaginary part
+    qspec: Array,
+    /// Threadgroups of the `Z` sum over the half spectrum
+    n_zp: usize,
 }
 
 impl Grid {
     /// Build the spatial kernels on the host and transform them on the
-    /// device. Element `(r, c)` of kernel `t` holds the kernel at offset
-    /// `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero elsewhere.
+    /// device. Element `(r, c)` of the two force kernels holds the kernel at
+    /// offset `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero
+    /// elsewhere. `q` is wrapped around offset zero at `(0, 0)` instead, which
+    /// makes its spectrum real.
     ///
     /// ### Params
     ///
@@ -487,29 +506,40 @@ impl Grid {
         let nn = nf * nf;
         let m = geom.n_boxes * ni;
         let h = geom.box_width() / ni as f64;
-        let mut k = vec![0.0f32; 3 * nn];
+        let mut k = vec![0.0f32; 2 * nn];
+        let mut k_q = vec![0.0f32; nn];
         for r in 1..2 * m {
             for c in 1..2 * m {
                 let dx = (c as f64 - m as f64) * h;
                 let dy = (r as f64 - m as f64) * h;
                 let q = 1.0 / (1.0 + dx * dx + dy * dy);
                 let o = r * nf + c;
-                k[o] = q as f32;
-                k[nn + o] = (q * q * dx) as f32;
-                k[2 * nn + o] = (q * q * dy) as f32;
+                k[o] = (q * q * dx) as f32;
+                k[nn + o] = (q * q * dy) as f32;
+                k_q[(r + nf - m) % nf * nf + (c + nf - m) % nf] = (q / nn as f64) as f32;
             }
         }
         let nfi = nf as i32;
-        let kspec = Array::from_f32(&k, &[3, nfi, nfi]).rfft2([nfi, nfi], s)?;
-        eval_all(&[&kspec], false)?;
+        let kspec = Array::from_f32(&k, &[2, nfi, nfi]).rfft2([nfi, nfi], s)?;
+        let qspec = Array::from_f32(&k_q, &[nfi, nfi]).rfft2([nfi, nfi], s)?;
+        eval_all(&[&kspec, &qspec], false)?;
+        let n_zp = n_groups(nf * (nf / 2 + 1));
         Ok(Self {
             geom,
             gu: Array::from_u32(
-                &[n as u32, geom.n_boxes as u32, nf as u32, n_groups(n) as u32],
-                &[4],
+                &[
+                    n as u32,
+                    geom.n_boxes as u32,
+                    nf as u32,
+                    n_groups(n) as u32,
+                    n_zp as u32,
+                ],
+                &[5],
             ),
             gp: Array::from_f32(&[-geom.half as f32, geom.box_width() as f32], &[2]),
             kspec,
+            qspec,
+            n_zp,
         })
     }
 }
@@ -530,6 +560,8 @@ struct Kernels {
     scatter: MetalKernel,
     /// [`SPLAT_SOURCE`]
     splat: MetalKernel,
+    /// [`ENERGY_SOURCE`]
+    energy: MetalKernel,
     /// [`GATHER_SOURCE`]
     gather: MetalKernel,
     /// [`UPDATE_SOURCE`]
@@ -580,11 +612,18 @@ impl Kernels {
                 "",
                 SPLAT_SOURCE,
             ),
+            energy: MetalKernel::new(
+                "manifolds_tsne_energy",
+                &["spec", "qspec", "gu"],
+                &["zp"],
+                REDUCE_HEADER,
+                ENERGY_SOURCE,
+            ),
             gather: MetalKernel::new(
                 "manifolds_tsne_gather",
                 &["conv", "box_id", "wx", "wy", "gu"],
-                &["rep", "zp"],
-                REDUCE_HEADER,
+                &["rep"],
+                "",
                 GATHER_SOURCE,
             ),
             update: MetalKernel::new(
@@ -718,7 +757,7 @@ struct StepState {
 /// ### Returns
 ///
 /// The (lazy) raw repulsion `sum_j q^2 (y_i - y_j)` `[n, 2]` and the
-/// per-threadgroup partials of `Z = sum_{i != j} q_ij` `[n_groups]`.
+/// partials of `Z = sum_ij q_ij`, self terms included, `[n_zp]`.
 fn repulsion(
     k: &Kernels,
     grid: &Grid,
@@ -791,11 +830,6 @@ fn repulsion(
         )?
         .pop()
         .expect("scatter has one output");
-    // Submit the bucketing as its own command buffer. Batched with the gather
-    // and update, an epoch at 1m points took 1.8x as long; a split after the
-    // splat or the FFT works too, one after the gather does not.
-    eval_all(&[&order, &box_start, &box_id, &wx, &wy], true)?;
-
     // splat, convolve, gather
     let nfi = nf as i32;
     let (g, tg) = launch_1d(32 * nb2);
@@ -811,27 +845,40 @@ fn repulsion(
         )?
         .pop()
         .expect("splat has one output");
-    let conv = charges
-        .rfft2([nfi, nfi], s)?
+    let charge_spec = charges.rfft2([nfi, nfi], s)?;
+    // Submit everything so far as its own command buffer. Batched with the
+    // gather and update, the bucketing slows an epoch down badly at large n; a
+    // split after the gather is too late.
+    eval_all(&[&charge_spec, &box_id, &wx, &wy], true)?;
+    let (zg, ztg) = launch_1d(grid.n_zp * TSNE_MLX_THREADGROUP);
+    let zp = k
+        .energy
+        .apply(
+            &[&charge_spec, &grid.qspec, &grid.gu],
+            &[spec(&[grid.n_zp as i32], MLX_FLOAT32)],
+            zg,
+            ztg,
+            &[],
+            s,
+        )?
+        .pop()
+        .expect("energy has one output");
+    let conv = charge_spec
         .multiply(&grid.kspec, s)?
         .irfft2([nfi, nfi], s)?;
-    let (g, tg) = launch_groups(n);
-    let mut gathered = k
+    let (g, tg) = launch_1d(n);
+    let rep = k
         .gather
         .apply(
             &[&conv, &box_id, &wx, &wy, &grid.gu],
-            &[
-                spec(&[nn_i, 2], MLX_FLOAT32),
-                spec(&[n_groups(n) as i32], MLX_FLOAT32),
-            ],
+            &[spec(&[nn_i, 2], MLX_FLOAT32)],
             g,
             tg,
             &ni_t,
             s,
         )?
-        .into_iter();
-    let rep = gathered.next().expect("gather has two outputs");
-    let zp = gathered.next().expect("gather has two outputs");
+        .pop()
+        .expect("gather has one output");
     Ok((rep, zp))
 }
 
@@ -1157,7 +1204,7 @@ mod tests {
             repulsion(&k, &grid, &Array::from_f32(&pos, &[n as i32, 2]), n, 3, &s).unwrap();
         eval_all(&[&rep, &zp], false).unwrap();
         let rep = rep.as_f32().unwrap();
-        let z: f64 = zp.as_f32().unwrap().iter().map(|&v| v as f64).sum();
+        let z: f64 = zp.as_f32().unwrap().iter().map(|&v| v as f64).sum::<f64>() - n as f64;
 
         let (mut z_ex, mut num, mut den) = (0.0f64, 0.0f64, 0.0f64);
         let mut f_ex = vec![(0.0f64, 0.0f64); n];
