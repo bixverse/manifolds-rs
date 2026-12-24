@@ -105,7 +105,7 @@ struct IbfftGrid<T: FftFloat> {
     level: i64,
     /// Grid at one node per box; `coord_min` is moved every epoch
     grid: FftGrid<T>,
-    /// Kernel spectra for [`IbumapField::Displacement`], `[K, K dx, K dy]`
+    /// Kernel spectra for [`IbumapField::Displacement`], `[K dx, K dy]`
     kernels: Option<FftKernels3k<T>>,
     /// Workspace of the moments path
     ws: Option<FftWorkspace<T>>,
@@ -296,9 +296,10 @@ fn update_grid<T, F>(
             }
             IbumapField::Displacement => {
                 built.kernels = Some(FftKernels3k {
+                    z_spectrum: Vec::new(),
                     spectra: kernel_spectra(&built.grid, |dx, dy| {
                         let k = kernel(dx * dx + dy * dy);
-                        [k, k * dx, k * dy]
+                        [k * dx, k * dy]
                     }),
                 });
                 built.ws3k = Some(FftWorkspace3k::new(built.grid.n_fft));
@@ -319,7 +320,7 @@ fn update_grid<T, F>(
 /// * `a`, `b`, `gamma` - Kernel parameters
 /// * `max_boxes` - Upper bound on the box count per side
 /// * `cache` - Grid reused across calls
-/// * `scratch` - Grid output, resized to `3 n`
+/// * `scratch` - Grid output of the moments path, resized to `3 n`
 /// * `out` - Field, `[fx, fy]` per point, length `2 n`
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "fft_tsne")]
@@ -342,10 +343,10 @@ fn repulsive_field<T>(
         ibfft_kernel(d2, a, b, gamma)
     });
     let c = cache.as_mut().expect("grid built by update_grid");
-    scratch.resize(3 * n, T::zero());
 
     match field {
         IbumapField::Moments => {
+            scratch.resize(3 * n, T::zero());
             let mut charges = vec![T::zero(); 3 * n];
             charges.par_chunks_mut(3).enumerate().for_each(|(i, ch)| {
                 ch[0] = T::one();
@@ -363,11 +364,7 @@ fn repulsive_field<T>(
         IbumapField::Displacement => {
             let ws = c.ws3k.as_mut().expect("displacement workspace");
             let kernels = c.kernels.as_ref().expect("displacement spectra");
-            n_body_fft_2d_3k(xs, ys, &c.grid, kernels, ws, scratch);
-            out.par_chunks_mut(2).enumerate().for_each(|(i, o)| {
-                o[0] = scratch[3 * i + 1];
-                o[1] = scratch[3 * i + 2];
-            });
+            n_body_fft_2d_3k(xs, ys, &c.grid, kernels, ws, out);
         }
     }
 }

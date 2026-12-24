@@ -218,7 +218,7 @@ pub enum TsneOpt {
     BarnesHut,
     /// FFT-accelerated version with three kernels (`q`, `q^2 dx`, `q^2 dy`)
     /// against a unit charge instead of the 4-term expansion. One forward and
-    /// three inverse transforms instead of four each. Requires `fft_tsne`.
+    /// two inverse transforms instead of four each. Requires `fft_tsne`.
     Fft3Kernel,
     /// Device-resident three-kernel FFT version. Only through `tsne_gpu`;
     /// requires `gpu` but not `fft_tsne`.
@@ -1097,7 +1097,7 @@ where
 /// Same optimiser as [`optimise_fft_tsne`], but the repulsion convolves a
 /// unit charge grid with three kernels (`q`, `q^2 dx`, `q^2 dy`) instead of
 /// four charges with `q^2`. Gives `Z` and the repulsive forces directly, with
-/// one forward and three inverse transforms per epoch instead of four each.
+/// one forward and two inverse transforms per epoch instead of four each.
 ///
 /// ### Params
 ///
@@ -1171,8 +1171,8 @@ where
     }
 
     // 4-term: potentials of charges (1, x, y, x^2 + y^2); three-kernel:
-    // (Z_i, fx_i, fy_i) directly
-    let n_terms = if three_kernel { 3 } else { 4 };
+    // (fx_i, fy_i) directly
+    let n_terms = if three_kernel { 2 } else { 4 };
 
     let initial_momentum = T::from_f64(TSNE_INITIAL_MOMENTUM).unwrap();
     let final_momentum = T::from_f64(TSNE_FINAL_MOMENTUM).unwrap();
@@ -1267,7 +1267,8 @@ where
             params.get_late_exag_factor()
         };
 
-        if three_kernel {
+        // Z in f64; subtract n to remove the diagonal q_ii = 1 contribution.
+        let sum_q = if three_kernel {
             n_body_fft_2d_3k(
                 &xs,
                 &ys,
@@ -1275,7 +1276,7 @@ where
                 kernels_3k.as_ref().unwrap(),
                 workspace_3k.as_mut().unwrap(),
                 &mut potentials,
-            );
+            )
         } else {
             // fill charges.
             charges
@@ -1303,15 +1304,7 @@ where
                 workspace.as_mut().unwrap(),
                 &mut potentials,
             );
-        }
 
-        // Z in f64; subtract n to remove the diagonal q_ii = 1 contribution.
-        let sum_q: f64 = if three_kernel {
-            (0..n)
-                .map(|i| potentials[i * n_terms].to_f64().unwrap())
-                .sum::<f64>()
-                - n as f64
-        } else {
             (0..n)
                 .map(|i| {
                     let idx = i * n_terms;
@@ -1324,8 +1317,7 @@ where
                     (1.0 + x * x + y * y) * phi1 - 2.0 * (x * phi2 + y * phi3) + phi4
                 })
                 .sum::<f64>()
-                - n as f64
-        };
+        } - n as f64;
 
         let sum_q_safe = if sum_q > TSNE_EPS { sum_q } else { 1.0 };
 
@@ -1358,8 +1350,8 @@ where
                 let pot_idx = i * n_terms;
                 let (raw_x, raw_y) = if three_kernel {
                     (
+                        potentials[pot_idx].to_f64().unwrap(),
                         potentials[pot_idx + 1].to_f64().unwrap(),
-                        potentials[pot_idx + 2].to_f64().unwrap(),
                     )
                 } else {
                     let phi1 = potentials[pot_idx].to_f64().unwrap();
