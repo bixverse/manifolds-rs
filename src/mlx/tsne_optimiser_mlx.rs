@@ -1,4 +1,5 @@
-//! Three-kernel FFT t-SNE (and DREAMS) on MLX. Same schedule, grid geometry,
+//! FFT t-SNE (and DREAMS) on MLX, three-kernel as described here or spline,
+//! see [`super::tsne_spline_mlx`]. Same schedule, grid geometry,
 //! update rule and bucketing as the cubecl version in
 //! `training::tsne_optimiser_gpu`: atomic box counting, a single-threadgroup
 //! scan and a scatter, and per-threadgroup partials for `Z`, the recentring
@@ -15,6 +16,7 @@
 use crate::data::graph::coo_to_adjacency_list;
 use crate::data::structures::*;
 use crate::mlx::ffi::*;
+use crate::mlx::tsne_spline_mlx::{spline_repulsion, SplineGrid, SplineKernels};
 use crate::prelude::*;
 use crate::training::tsne_optimiser::*;
 
@@ -24,7 +26,7 @@ use crate::training::tsne_optimiser::*;
 
 /// Threads per threadgroup for every kernel here. Not tuned on MLX. The
 /// reduction kernels assume a multiple of 32.
-const TSNE_MLX_THREADGROUP: usize = 256;
+pub(crate) const TSNE_MLX_THREADGROUP: usize = 256;
 
 /// Epochs between extent readbacks. Same as the cubecl path.
 const GRID_CHECK_INTERVAL: usize = 10;
@@ -452,19 +454,6 @@ impl GridGeometry {
     fn box_width(&self) -> f64 {
         2.0 * self.half / self.n_boxes as f64
     }
-
-    /// Whether the grid must be rebuilt, by the CPU path's rule.
-    ///
-    /// ### Params
-    ///
-    /// * `half_span` - Largest absolute coordinate of the embedding
-    ///
-    /// ### Returns
-    ///
-    /// `true` when the grid must be rebuilt.
-    fn needs_rebuild(&self, half_span: f64) -> bool {
-        fft_grid_is_stale(half_span, self.n_boxes, self.half)
-    }
 }
 
 /// Grid-dependent device state: the geometry scalars and the kernel spectra.
@@ -589,6 +578,7 @@ impl Kernels {
                 "manifolds_tsne_count",
                 &["box_id", "gu"],
                 &["box_count", "slot"],
+                "",
                 COUNT_SOURCE,
             ),
             scan: MetalKernel::new(
@@ -666,7 +656,7 @@ impl Kernels {
 /// ### Returns
 ///
 /// `ceil(n / TSNE_MLX_THREADGROUP)`
-fn n_groups(n: usize) -> usize {
+pub(crate) fn n_groups(n: usize) -> usize {
     n.div_ceil(TSNE_MLX_THREADGROUP)
 }
 
@@ -679,7 +669,7 @@ fn n_groups(n: usize) -> usize {
 /// ### Returns
 ///
 /// `(grid, threadgroup)` for [`MetalKernel::apply`]
-fn launch_1d(total: usize) -> ([i32; 3], [i32; 3]) {
+pub(crate) fn launch_1d(total: usize) -> ([i32; 3], [i32; 3]) {
     ([total as i32, 1, 1], [TSNE_MLX_THREADGROUP as i32, 1, 1])
 }
 
@@ -708,7 +698,7 @@ fn launch_groups(n: usize) -> ([i32; 3], [i32; 3]) {
 /// ### Returns
 ///
 /// The spec
-fn spec(shape: &[i32], dtype: mlx_dtype) -> OutputSpec<'_> {
+pub(crate) fn spec(shape: &[i32], dtype: mlx_dtype) -> OutputSpec<'_> {
     OutputSpec { shape, dtype }
 }
 
@@ -882,12 +872,98 @@ fn repulsion(
     Ok((rep, zp))
 }
 
+/// Repulsion variant with its grid-dependent state.
+enum Repulsion {
+    /// Three kernels, box-wise Lagrange interpolation
+    ThreeKernel(Grid),
+    /// One potential on a spline mesh
+    Spline(SplineKernels, SplineGrid),
+}
+
+impl Repulsion {
+    /// Boxes per dimension and half-width of the current grid.
+    ///
+    /// ### Returns
+    ///
+    /// `(n_boxes, half)` as [`fft_grid_is_stale`] takes them.
+    fn geometry(&self) -> (usize, f64) {
+        match self {
+            Self::ThreeKernel(grid) => (grid.geom.n_boxes, grid.geom.half),
+            Self::Spline(_, grid) => (grid.n_boxes, grid.half),
+        }
+    }
+
+    /// Replace the grid by one for a new extent.
+    ///
+    /// ### Params
+    ///
+    /// * `half_span` - Largest absolute coordinate to cover
+    /// * `n` - Number of points
+    /// * `ni` - Interpolation nodes per box of the three-kernel variant
+    /// * `s` - Stream to run on
+    fn rebuild(
+        &mut self,
+        half_span: f64,
+        n: usize,
+        ni: usize,
+        s: &Stream,
+    ) -> Result<(), ManifoldsError> {
+        match self {
+            Self::ThreeKernel(grid) => {
+                *grid = Grid::new(GridGeometry::for_extent(half_span, ni), n, ni, s)?
+            }
+            Self::Spline(_, grid) => *grid = SplineGrid::new(half_span, n, s)?,
+        }
+        Ok(())
+    }
+
+    /// Queue the repulsion for the current positions.
+    ///
+    /// ### Params
+    ///
+    /// * `k` - Shared kernel set
+    /// * `pos` - Positions `[n, 2]`
+    /// * `n` - Number of points
+    /// * `ni` - Interpolation nodes per box of the three-kernel variant
+    /// * `s` - Stream to run on
+    ///
+    /// ### Returns
+    ///
+    /// The (lazy) raw repulsion `[n, 2]` and the partials of `Z`, self terms
+    /// included.
+    fn queue(
+        &self,
+        k: &Kernels,
+        pos: &Array,
+        n: usize,
+        ni: usize,
+        s: &Stream,
+    ) -> Result<(Array, Array), ManifoldsError> {
+        match self {
+            Self::ThreeKernel(grid) => repulsion(k, grid, pos, n, ni, s),
+            Self::Spline(kernels, grid) => spline_repulsion(kernels, &k.energy, grid, pos, n, s),
+        }
+    }
+
+    /// Integer parameters of the update and recentre kernels.
+    ///
+    /// ### Returns
+    ///
+    /// `[n, _, nf, n_groups, n_zp]`
+    fn gu(&self) -> &Array {
+        match self {
+            Self::ThreeKernel(grid) => &grid.gu,
+            Self::Spline(_, grid) => &grid.gu,
+        }
+    }
+}
+
 /// Queue one full epoch: repulsion, the fused step and the recentring.
 ///
 /// ### Params
 ///
 /// * `k` - Kernel set
-/// * `grid` - Grid state
+/// * `rep` - Repulsion variant and its grid
 /// * `c` - Constant arrays
 /// * `st` - State of the previous epoch
 /// * `n` - Number of points
@@ -902,7 +978,7 @@ fn repulsion(
 #[allow(clippy::too_many_arguments)]
 fn epoch(
     k: &Kernels,
-    grid: &Grid,
+    rep: &Repulsion,
     c: &Constants,
     st: &StepState,
     n: usize,
@@ -911,7 +987,8 @@ fn epoch(
     fp: &Array,
     s: &Stream,
 ) -> Result<StepState, ManifoldsError> {
-    let (rep, zp) = repulsion(k, grid, &st.pos, n, ni, s)?;
+    let gu = rep.gu();
+    let (rep, zp) = rep.queue(k, &st.pos, n, ni, s)?;
 
     let nn_i = n as i32;
     let ng_i = n_groups(n) as i32;
@@ -930,7 +1007,7 @@ fn epoch(
                 &c.values,
                 &c.reference,
                 &st.norm,
-                &grid.gu,
+                gu,
                 fp,
             ],
             &[
@@ -952,7 +1029,7 @@ fn epoch(
     let mut out = k
         .recentre
         .apply(
-            &[&pos, &mp, &grid.gu],
+            &[&pos, &mp, gu],
             &[
                 spec(&[nn_i, 2], MLX_FLOAT32),
                 spec(&[ng_i], MLX_FLOAT32),
@@ -1008,6 +1085,68 @@ pub fn optimise_fft3k_tsne_mlx<T>(
     graph: &CoordinateList<T>,
     dreams: Option<&DreamsState<T>>,
     verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, verbose, false)
+}
+
+/// Optimise a 2D embedding with spline FFT t-SNE on MLX.
+///
+/// Same loop as [`optimise_fft3k_tsne_mlx`] with the repulsion of
+/// `optimise_fft_spline_tsne`.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters. `n_interp_points` is not used
+/// * `graph` - Symmetric t-SNE affinities
+/// * `dreams` - DREAMS regulariser state, or `None` for plain t-SNE
+/// * `verbose` - `0` silent, `1` normal, `2` detailed
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_fft3k_tsne_mlx`].
+///
+/// ### References
+///
+/// Essmann et al., Journal of Chemical Physics, 1995 (smooth particle mesh
+/// Ewald).
+pub fn optimise_fft_spline_tsne_mlx<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    dreams: Option<&DreamsState<T>>,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, verbose, true)
+}
+
+/// Shared MLX FFT t-SNE loop.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters
+/// * `graph` - Symmetric t-SNE affinities
+/// * `dreams` - DREAMS regulariser state, or `None`
+/// * `verbose` - Verbosity level
+/// * `spline` - Spline mesh instead of three kernels
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_fft3k_tsne_mlx`].
+fn optimise_fft_tsne_mlx_impl<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    dreams: Option<&DreamsState<T>>,
+    verbose: usize,
+    spline: bool,
 ) -> Result<(), ManifoldsError>
 where
     T: ManifoldsFloat,
@@ -1077,7 +1216,16 @@ where
         ext: Array::from_f32(&vec![half_span as f32; ng], &[ng as i32]),
         norm: Array::from_f32(&norm, &[ng as i32]),
     };
-    let mut grid = Grid::new(GridGeometry::for_extent(half_span, ni), n, ni, &s)?;
+    let mut repulsion = if spline {
+        Repulsion::Spline(SplineKernels::new(), SplineGrid::new(half_span, n, &s)?)
+    } else {
+        Repulsion::ThreeKernel(Grid::new(
+            GridGeometry::for_extent(half_span, ni),
+            n,
+            ni,
+            &s,
+        )?)
+    };
 
     let lr = params.get_lr(n);
     let mut fp = [0.0f32; N_STEP_PARAMS];
@@ -1099,13 +1247,17 @@ where
                 .fold(0.0f64, |a, &v| a.max(v as f64));
             let ahead = span + GRID_GROWTH_SAFETY * (span - last_span).max(0.0);
             last_span = span;
-            if grid.geom.needs_rebuild(ahead) {
-                grid = Grid::new(GridGeometry::for_extent(ahead, ni), n, ni, &s)?;
+            let (n_boxes, half) = repulsion.geometry();
+            if fft_grid_is_stale(ahead, n_boxes, half) {
+                repulsion.rebuild(ahead, n, ni, &s)?;
             }
             if verbosity.normal_verbosity() && ep % 50 == 0 {
                 println!(
                     "  Epoch {}/{} | extent = {:.1} | n_boxes = {}",
-                    ep, params.n_epochs, span, grid.geom.n_boxes
+                    ep,
+                    params.n_epochs,
+                    span,
+                    repulsion.geometry().0
                 );
             }
         }
@@ -1124,7 +1276,17 @@ where
         fp[8] = dreams.map_or(0.0, |d| f(d.step_coef(exag)));
         let fp_arr = Array::from_f32(&fp, &[N_STEP_PARAMS as i32]);
 
-        let next = epoch(&k, &grid, &c, &st, n, ni, dreams.is_some(), &fp_arr, &s)?;
+        let next = epoch(
+            &k,
+            &repulsion,
+            &c,
+            &st,
+            n,
+            ni,
+            dreams.is_some(),
+            &fp_arr,
+            &s,
+        )?;
         // stay at most one epoch ahead of the device
         eval_all(
             &[&next.pos, &next.vel, &next.gains, &next.ext, &next.norm],
@@ -1141,7 +1303,7 @@ where
         p[1] = T::from(out[2 * i + 1]).unwrap();
     }
     drop(st);
-    drop(grid);
+    drop(repulsion);
     clear_cache()
 }
 
@@ -1192,16 +1354,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_mlx_repulsion_matches_direct() {
+    /// Relative errors of `Z` and of the forces against direct sums.
+    fn repulsion_errors(spline: bool) -> (f64, f64) {
         let n = 2_000;
         let pos = clustered(n, 30.0);
         let half_span = pos.iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
         let s = Stream::default_gpu();
         let k = Kernels::new();
-        let grid = Grid::new(GridGeometry::for_extent(half_span, 3), n, 3, &s).unwrap();
-        let (rep, zp) =
-            repulsion(&k, &grid, &Array::from_f32(&pos, &[n as i32, 2]), n, 3, &s).unwrap();
+        let repulsion = if spline {
+            Repulsion::Spline(
+                SplineKernels::new(),
+                SplineGrid::new(half_span, n, &s).unwrap(),
+            )
+        } else {
+            let geom = GridGeometry::for_extent(half_span, 3);
+            Repulsion::ThreeKernel(Grid::new(geom, n, 3, &s).unwrap())
+        };
+        let (rep, zp) = repulsion
+            .queue(&k, &Array::from_f32(&pos, &[n as i32, 2]), n, 3, &s)
+            .unwrap();
         eval_all(&[&rep, &zp], false).unwrap();
         let rep = rep.as_f32().unwrap();
         let z: f64 = zp.as_f32().unwrap().iter().map(|&v| v as f64).sum::<f64>() - n as f64;
@@ -1226,10 +1397,16 @@ mod tests {
             num += (gx - rx).powi(2) + (gy - ry).powi(2);
             den += rx * rx + ry * ry;
         }
-        let z_err = (z - z_ex).abs() / z_ex;
-        let f_err = (num / den).sqrt();
-        assert!(z_err < 1e-2, "Z relative error {z_err:.3e}");
-        assert!(f_err < 0.05, "force relative RMS {f_err:.3e}");
+        ((z - z_ex).abs() / z_ex, (num / den).sqrt())
+    }
+
+    #[test]
+    fn test_mlx_repulsion_matches_direct() {
+        for (spline, z_tol, f_tol) in [(false, 1e-2, 0.05), (true, 1e-3, 1e-2)] {
+            let (z_err, f_err) = repulsion_errors(spline);
+            assert!(z_err < z_tol, "spline {spline}: Z error {z_err:.3e}");
+            assert!(f_err < f_tol, "spline {spline}: force error {f_err:.3e}");
+        }
     }
 
     #[test]

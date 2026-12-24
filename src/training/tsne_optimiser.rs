@@ -234,10 +234,16 @@ pub enum TsneOpt {
     /// Device-resident three-kernel FFT version. Only through `tsne_gpu`;
     /// requires `gpu` but not `fft_tsne`.
     Fft3KernelGpu,
+    /// Device-resident spline FFT version. Only through `tsne_gpu`; requires
+    /// `gpu` but not `fft_tsne`.
+    FftSplineGpu,
     /// Three-kernel FFT version on MLX (Apple Silicon, `mlx` feature). Works
     /// from both `tsne` and `tsne_gpu`; no den-SNE.
     #[cfg(mlx_available)]
     Fft3KernelMlx,
+    /// Spline FFT version on MLX. Same restrictions as `Fft3KernelMlx`.
+    #[cfg(mlx_available)]
+    FftSplineMlx,
     /// Quick-and-dirty Barnes-Hut (qdtsne): tree depth capped at
     /// `max_depth` plus the leaf approximation, so repulsion is computed once
     /// per leaf rather than once per point.
@@ -250,7 +256,8 @@ pub enum TsneOpt {
 ///
 /// * `s` - String defining the optimiser. Accepts `"barnes hut"`,
 ///   `"barnes_hut"`, `"barnes-hut"`, `"bh"`, `"fft"`, `"fft_3k"` /
-///   `"3-kernel"`, `"fft_spline"`, `"fft_3k_gpu"`, `"fft_3k_mlx"` (MLX builds only), or
+///   `"3-kernel"`, `"fft_spline"`, `"fft_3k_gpu"`, `"fft_spline_gpu"`,
+///   `"fft_3k_mlx"` and `"fft_spline_mlx"` (MLX builds only), or
 ///   `"bh_qd"` / `"qd"`.
 ///
 /// ### Returns
@@ -263,8 +270,11 @@ pub fn parse_tsne_optimiser(s: &str) -> Option<TsneOpt> {
         "fft_3k" | "3-kernel" => Some(TsneOpt::Fft3Kernel),
         "fft_spline" => Some(TsneOpt::FftSpline),
         "fft_3k_gpu" => Some(TsneOpt::Fft3KernelGpu),
+        "fft_spline_gpu" => Some(TsneOpt::FftSplineGpu),
         #[cfg(mlx_available)]
         "fft_3k_mlx" => Some(TsneOpt::Fft3KernelMlx),
+        #[cfg(mlx_available)]
+        "fft_spline_mlx" => Some(TsneOpt::FftSplineMlx),
         "bh_qd" | "qd" => Some(TsneOpt::BarnesHutQd),
         _ => None,
     }

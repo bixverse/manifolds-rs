@@ -1,4 +1,4 @@
-//! Spline FFT repulsion for t-SNE on the CPU, see [`crate::utils::spline`].
+//! Spline FFT repulsion for t-SNE on the CPU, see `utils::spline`.
 
 use rayon::prelude::*;
 use rustfft::num_complex::Complex;
@@ -360,7 +360,7 @@ impl<T: FftFloat> SplineMesh<T> {
             .zip(ys.par_chunks(GATHER_CHUNK))
             .map(|((out, xs), ys)| {
                 let mut z = 0.0f64;
-                for ((o, &x), &y) in out.chunks_exact_mut(2).zip(xs).zip(ys) {
+                for ((o, &x), &y) in out.chunks_mut(2).zip(xs).zip(ys) {
                     let ((cx, ux), (cy, uy)) = (self.cell(x), self.cell(y));
                     let (wx, dx) = (spline_weights(ux), spline_derivatives(ux));
                     let (wy, dy) = (spline_weights(uy), spline_derivatives(uy));

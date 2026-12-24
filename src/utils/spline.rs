@@ -68,3 +68,43 @@ pub(crate) fn spline_influence(n_fft: usize) -> Vec<f64> {
         })
         .collect()
 }
+
+/// Fixed-point scale of the charges spread on a device.
+///
+/// Devices add the weights as integers, which atomics support everywhere and
+/// which makes the sum independent of its order. The largest power of two for
+/// which all points in one cell still fit a `u32`, capped where `f32` stops
+/// resolving the scaled weight.
+///
+/// ### Params
+///
+/// * `n` - Number of points
+///
+/// ### Returns
+///
+/// The scale, a power of two.
+#[cfg(any(feature = "gpu", mlx_available))]
+pub(crate) fn spline_charge_scale(n: usize) -> f64 {
+    // a node takes at most (2 / 3)^2 of a point, below 1 / 2 with rounding
+    let fits = f64::from(u32::MAX) * 2.0 / n as f64;
+    fits.log2().floor().min(23.0).exp2()
+}
+
+///////////
+// Tests //
+///////////
+
+#[cfg(all(test, any(feature = "gpu", mlx_available)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_charge_scale_cannot_overflow() {
+        for n in [1usize, 1000, 60_000, 1_000_000, 50_000_000] {
+            let scale = spline_charge_scale(n);
+            let per_point = (scale * 4.0 / 9.0).round();
+            assert!(per_point >= 1.0);
+            assert!(per_point * n as f64 <= f64::from(u32::MAX), "{n}");
+        }
+    }
+}
