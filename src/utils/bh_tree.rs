@@ -43,6 +43,14 @@ const FA2_SIZE_FACTOR_SQ: f64 = 8.0;
 /// alone would need.
 const PACKET_LANES: usize = 8;
 
+/// Subtrees the build aims to hand out as parallel tasks. Fixed rather than
+/// taken from the thread count, with enough of them to balance uneven sizes.
+const BUILD_TASKS: usize = 128;
+
+/// Largest window worth scanning linearly for the end of a quadrant; above it
+/// a binary search touches fewer codes.
+const LINEAR_SPLIT_LEN: usize = 32;
+
 /// Spread the low 32 bits of `x` into the even bit positions (one zero gap
 /// between each), the 2D Morton building block.
 ///
@@ -139,68 +147,241 @@ impl<T> Node<T> {
     }
 }
 
-/// Emit the node over one window of the sorted codes, then its subtree.
-///
-/// Recursion depth is bounded by `BITS`, as every split consumes a level.
-/// Centres of mass and masses are left at zero for the caller to fill.
-///
-/// ### Params
-///
-/// * `sorted` - `(Morton code, point index)` in ascending order
-/// * `window` - Half-open, non-empty range of `sorted` the node covers
-/// * `max_depth` - Deepest level that may split
-/// * `level_width_sq` - Squared cell width per level
-/// * `nodes` - Node arena, appended to
-/// * `ranges` - Window of each node, appended to
-fn emit_subtree<T: Float>(
-    sorted: &[(u64, u32)],
-    window: (u32, u32),
+/// What the emission reads; shared by all build tasks.
+struct BuildInput<'a, T> {
+    /// `(Morton code, point index)` in ascending order
+    sorted: &'a [(u64, u32)],
+    /// Interleaved point coordinates
+    pos: &'a [T],
+    /// Per-point masses, `None` for unit masses
+    masses: Option<&'a [T]>,
+    /// Deepest level that may split
     max_depth: u32,
-    level_width_sq: &[T; BITS as usize],
-    nodes: &mut Vec<Node<T>>,
-    ranges: &mut Vec<(u32, u32)>,
-) {
-    let (start, end) = window;
-    let node = nodes.len();
-    nodes.push(Node {
-        com_x: T::zero(),
-        com_y: T::zero(),
-        mass: T::zero(),
-        width_sq: T::zero(),
-        next: node as u32 + 1,
-    });
-    ranges.push(window);
+    /// Squared cell width per level
+    level_width_sq: [T; BITS as usize],
+}
 
-    let xor = sorted[start as usize].0 ^ sorted[(end - 1) as usize].0;
-    if xor == 0 {
-        return;
-    }
-    let highest_diff = 63 - xor.leading_zeros();
-    let level = (BITS - 1) - highest_diff / 2;
-    if level >= max_depth {
-        return;
-    }
-    let shift = 2 * (BITS - 1 - level);
-    nodes[node].width_sq = level_width_sq[level as usize];
+/// Nodes over one window, built by one task.
+struct Subtree<T> {
+    /// Nodes in depth-first order; `next` counts from the subtree's root
+    nodes: Vec<Node<T>>,
+    /// End of each leaf's window in `sorted`, in node order. Leaves cover the
+    /// window without gaps, so each starts where the last one ended.
+    leaf_ends: Vec<u32>,
+}
 
-    let mut child_start = start;
-    while child_start < end {
-        let group = (sorted[child_start as usize].0 >> shift) & 0b11;
-        let mut child_end = child_start + 1;
-        while child_end < end && (sorted[child_end as usize].0 >> shift) & 0b11 == group {
-            child_end += 1;
+/// One entry of the depth-first order above the parallel subtrees.
+enum TopItem<T> {
+    /// A split node
+    Split {
+        /// Squared cell width
+        width_sq: T,
+        /// Index of the first item after this node's subtree
+        next: usize,
+    },
+    /// The subtree a task builds over this window
+    Subtree(usize, usize),
+}
+
+impl<T: Float> BuildInput<'_, T> {
+    /// Level at which a window splits into quadrants.
+    ///
+    /// ### Params
+    ///
+    /// * `start` - Window start in `sorted`
+    /// * `end` - Window end, past `start`
+    ///
+    /// ### Returns
+    ///
+    /// The level, or `None` if the window is a leaf.
+    #[inline]
+    fn split_level(&self, start: usize, end: usize) -> Option<u32> {
+        let xor = self.sorted[start].0 ^ self.sorted[end - 1].0;
+        if xor == 0 {
+            return None;
         }
-        emit_subtree(
-            sorted,
-            (child_start, child_end),
-            max_depth,
-            level_width_sq,
-            nodes,
-            ranges,
-        );
-        child_start = child_end;
+        let level = (BITS - 1) - (63 - xor.leading_zeros()) / 2;
+        (level < self.max_depth).then_some(level)
     }
-    nodes[node].next = nodes.len() as u32;
+
+    /// End of the quadrant that begins at `start`.
+    ///
+    /// ### Params
+    ///
+    /// * `start` - First slot of the quadrant
+    /// * `end` - End of the window being split
+    /// * `level` - Level of the split
+    ///
+    /// ### Returns
+    ///
+    /// The first slot past `start` in another quadrant, or `end`.
+    #[inline]
+    fn quadrant_end(&self, start: usize, end: usize, level: u32) -> usize {
+        let shift = 2 * (BITS - 1 - level);
+        let group = self.sorted[start].0 >> shift;
+        let rest = &self.sorted[start..end];
+        start
+            + if rest.len() > LINEAR_SPLIT_LEN {
+                rest.partition_point(|v| v.0 >> shift == group)
+            } else {
+                rest.iter()
+                    .position(|v| v.0 >> shift != group)
+                    .unwrap_or(rest.len())
+            }
+    }
+
+    /// Mass and centre of mass of a leaf.
+    ///
+    /// ### Params
+    ///
+    /// * `start` - Window start in `sorted`
+    /// * `end` - Window end, past `start`
+    ///
+    /// ### Returns
+    ///
+    /// `(mass, com_x, com_y)`
+    #[inline]
+    fn leaf_moments(&self, start: usize, end: usize) -> (T, T, T) {
+        // offsets from the first point keep the centre of mass exact for
+        // single-point and coincident leaves; `m x / m` does not round back to
+        // `x`, and the self-exclusion test needs it to
+        let anchor = self.sorted[start].1 as usize;
+        let (ax, ay) = (self.pos[2 * anchor], self.pos[2 * anchor + 1]);
+        let mut sum_m = T::zero();
+        let mut sum_x = T::zero();
+        let mut sum_y = T::zero();
+        for &(_, i) in &self.sorted[start..end] {
+            let i = i as usize;
+            let m = self.masses.map_or(T::one(), |w| w[i]);
+            sum_m = sum_m + m;
+            sum_x = sum_x + m * (self.pos[2 * i] - ax);
+            sum_y = sum_y + m * (self.pos[2 * i + 1] - ay);
+        }
+        let inv = sum_m.recip();
+        (sum_m, ax + sum_x * inv, ay + sum_y * inv)
+    }
+
+    /// Emit the node over one window, then its subtree.
+    ///
+    /// Recursion depth is bounded by `BITS`, as every split consumes a level.
+    ///
+    /// ### Params
+    ///
+    /// * `start` - Window start in `sorted`
+    /// * `end` - Window end, past `start`
+    /// * `out` - Subtree, appended to
+    ///
+    /// ### Returns
+    ///
+    /// `(mass, com_x, com_y)` of the node
+    fn emit(&self, start: usize, end: usize, out: &mut Subtree<T>) -> (T, T, T) {
+        let at = out.nodes.len();
+        let level = self.split_level(start, end);
+        out.nodes.push(Node {
+            com_x: T::zero(),
+            com_y: T::zero(),
+            mass: T::zero(),
+            width_sq: level.map_or(T::zero(), |l| self.level_width_sq[l as usize]),
+            next: 0,
+        });
+
+        let (mass, com_x, com_y) = if let Some(level) = level {
+            let mut moments = Moments::zero();
+            let mut child = start;
+            while child < end {
+                let child_end = self.quadrant_end(child, end, level);
+                moments.add(self.emit(child, child_end, out));
+                child = child_end;
+            }
+            moments.centre()
+        } else {
+            out.leaf_ends.push(end as u32);
+            self.leaf_moments(start, end)
+        };
+
+        let next = out.nodes.len() as u32;
+        let node = &mut out.nodes[at];
+        node.next = next;
+        (node.mass, node.com_x, node.com_y) = (mass, com_x, com_y);
+        (mass, com_x, com_y)
+    }
+
+    /// Split the top of the tree until windows are small enough for one task.
+    ///
+    /// ### Params
+    ///
+    /// * `start` - Window start in `sorted`
+    /// * `end` - Window end, past `start`
+    /// * `grain` - Largest window left to a task
+    /// * `items` - Depth-first order of the top, appended to
+    fn plan_top(&self, start: usize, end: usize, grain: usize, items: &mut Vec<TopItem<T>>) {
+        let level = match self.split_level(start, end) {
+            Some(level) if end - start > grain => level,
+            _ => {
+                items.push(TopItem::Subtree(start, end));
+                return;
+            }
+        };
+        let at = items.len();
+        items.push(TopItem::Split {
+            width_sq: self.level_width_sq[level as usize],
+            next: 0,
+        });
+        let mut child = start;
+        while child < end {
+            let child_end = self.quadrant_end(child, end, level);
+            self.plan_top(child, child_end, grain, items);
+            child = child_end;
+        }
+        let after = items.len();
+        if let TopItem::Split { next, .. } = &mut items[at] {
+            *next = after;
+        }
+    }
+}
+
+/// Running mass and first moments of a node's children.
+struct Moments<T> {
+    /// Sum of masses
+    mass: T,
+    /// Sum of mass times x
+    x: T,
+    /// Sum of mass times y
+    y: T,
+}
+
+impl<T: Float> Moments<T> {
+    /// The empty sum.
+    fn zero() -> Self {
+        Self {
+            mass: T::zero(),
+            x: T::zero(),
+            y: T::zero(),
+        }
+    }
+
+    /// Add one child.
+    ///
+    /// ### Params
+    ///
+    /// * `child` - `(mass, com_x, com_y)`
+    #[inline]
+    fn add(&mut self, (mass, com_x, com_y): (T, T, T)) {
+        self.mass = self.mass + mass;
+        self.x = self.x + com_x * mass;
+        self.y = self.y + com_y * mass;
+    }
+
+    /// Mass and centre of mass of the children together.
+    ///
+    /// ### Returns
+    ///
+    /// `(mass, com_x, com_y)`
+    #[inline]
+    fn centre(&self) -> (T, T, T) {
+        let inv = self.mass.recip();
+        (self.mass, self.x * inv, self.y * inv)
+    }
 }
 
 ///////////////////
@@ -215,8 +396,8 @@ fn emit_subtree<T: Float>(
 pub struct BarnesHutTree<T> {
     /// Flat arena of nodes in depth-first order
     pub nodes: Vec<Node<T>>,
-    /// Build scratch: each node's half-open window in `sorted`
-    ranges: Vec<(u32, u32)>,
+    /// Build scratch: the subtrees built in parallel, before stitching
+    subtrees: Vec<Subtree<T>>,
     /// The `(Morton code, point index)` permutation
     sorted: Vec<(u64, u32)>,
     /// Deepest level that may split; cells at this depth stay leaves even
@@ -238,7 +419,7 @@ where
     pub fn empty() -> Self {
         Self {
             nodes: Vec::new(),
-            ranges: Vec::new(),
+            subtrees: Vec::new(),
             sorted: Vec::new(),
             max_depth: None,
             leaf_of: Vec::new(),
@@ -301,12 +482,11 @@ where
             assert_eq!(w.len(), n, "masses must have one entry per point");
         }
 
-        self.nodes.clear();
-        self.ranges.clear();
         self.sorted.clear();
         self.leaf_of.clear();
 
         if n == 0 {
+            self.nodes.clear();
             return;
         }
 
@@ -378,96 +558,116 @@ where
         // the index breaks ties, so the order never depends on the thread count
         self.sorted.par_sort_unstable();
 
-        let max_depth = self.max_depth.unwrap_or(BITS);
-        let sorted = &self.sorted;
-        let nodes = &mut self.nodes;
-        let ranges = &mut self.ranges;
+        let input = BuildInput {
+            sorted: &self.sorted,
+            pos,
+            masses,
+            max_depth: self.max_depth.unwrap_or(BITS),
+            level_width_sq,
+        };
+        let mut items = Vec::new();
+        input.plan_top(0, n, (n / BUILD_TASKS).max(PAR_MIN_LEN), &mut items);
 
-        nodes.reserve(2 * n - 1);
-        ranges.reserve(2 * n - 1);
-        emit_subtree(
-            sorted,
-            (0, n as u32),
-            max_depth,
-            &level_width_sq,
-            nodes,
-            ranges,
-        );
-
-        nodes
+        let windows: Vec<(usize, usize)> = items
+            .iter()
+            .filter_map(|item| match *item {
+                TopItem::Subtree(start, end) => Some((start, end)),
+                TopItem::Split { .. } => None,
+            })
+            .collect();
+        self.subtrees.resize_with(windows.len(), || Subtree {
+            nodes: Vec::new(),
+            leaf_ends: Vec::new(),
+        });
+        self.subtrees
             .par_iter_mut()
-            .zip(ranges.par_iter())
-            .enumerate()
-            .with_min_len(PAR_MIN_LEN)
-            .filter(|(i, (node, _))| node.is_leaf(*i))
-            .for_each(|(_, (node, &(start, end)))| {
-                // offsets from the first point keep the centre of mass exact
-                // for single-point and coincident leaves; `m x / m` does not
-                // round back to `x`, and the self-exclusion test needs it to
-                let anchor = sorted[start as usize].1 as usize;
-                let (ax, ay) = (pos[2 * anchor], pos[2 * anchor + 1]);
-                let mut sum_m = T::zero();
-                let mut sum_x = T::zero();
-                let mut sum_y = T::zero();
-                for slot in start..end {
-                    let idx = sorted[slot as usize].1 as usize;
-                    let m = masses.map_or(T::one(), |w| w[idx]);
-                    sum_m = sum_m + m;
-                    sum_x = sum_x + m * (pos[2 * idx] - ax);
-                    sum_y = sum_y + m * (pos[2 * idx + 1] - ay);
-                }
-                let inv = sum_m.recip();
-                node.mass = sum_m;
-                node.com_x = ax + sum_x * inv;
-                node.com_y = ay + sum_y * inv;
+            .zip(&windows)
+            .with_max_len(1)
+            .for_each(|(subtree, &(start, end))| {
+                subtree.nodes.clear();
+                subtree.leaf_ends.clear();
+                input.emit(start, end, subtree);
             });
 
-        for i in (0..nodes.len()).rev() {
-            if nodes[i].is_leaf(i) {
-                continue;
+        // arena index of every item, and one past the last
+        let mut first = Vec::with_capacity(items.len() + 1);
+        let mut subtrees = self.subtrees.iter();
+        let mut total = 0;
+        for item in &items {
+            first.push(total);
+            total += match item {
+                TopItem::Split { .. } => 1,
+                TopItem::Subtree(..) => subtrees.next().expect("one per window").nodes.len(),
+            };
+        }
+        first.push(total);
+
+        // not cleared first: every entry is overwritten below
+        self.nodes.resize(
+            total,
+            Node {
+                com_x: T::zero(),
+                com_y: T::zero(),
+                mass: T::zero(),
+                width_sq: T::zero(),
+                next: 0,
+            },
+        );
+        let mut rest = self.nodes.as_mut_slice();
+        let mut targets = Vec::with_capacity(windows.len());
+        for (item, bounds) in items.iter().zip(first.windows(2)) {
+            let (slots, tail) = rest.split_at_mut(bounds[1] - bounds[0]);
+            rest = tail;
+            if let TopItem::Subtree(..) = item {
+                targets.push((bounds[0] as u32, slots));
             }
-            let end = nodes[i].next as usize;
-            let mut sum_m = T::zero();
-            let mut sum_x = T::zero();
-            let mut sum_y = T::zero();
-            let mut c = i + 1;
-            while c < end {
-                let child = &nodes[c];
-                sum_m = sum_m + child.mass;
-                sum_x = sum_x + child.com_x * child.mass;
-                sum_y = sum_y + child.com_y * child.mass;
-                c = child.next as usize;
+        }
+        targets
+            .into_par_iter()
+            .zip(&self.subtrees)
+            .for_each(|((offset, slots), subtree)| {
+                for (slot, node) in slots.iter_mut().zip(&subtree.nodes) {
+                    *slot = node.clone();
+                    slot.next += offset;
+                }
+            });
+
+        // children come after their parent, so backwards is bottom-up
+        for (item, &at) in items.iter().zip(&first).rev() {
+            if let TopItem::Split { width_sq, next } = *item {
+                let end = first[next];
+                let mut moments = Moments::zero();
+                let mut c = at + 1;
+                while c < end {
+                    let child = &self.nodes[c];
+                    moments.add((child.mass, child.com_x, child.com_y));
+                    c = child.next as usize;
+                }
+                let (mass, com_x, com_y) = moments.centre();
+                self.nodes[at] = Node {
+                    com_x,
+                    com_y,
+                    mass,
+                    width_sq,
+                    next: end as u32,
+                };
             }
-            let inv = sum_m.recip();
-            nodes[i].mass = sum_m;
-            nodes[i].com_x = sum_x * inv;
-            nodes[i].com_y = sum_y * inv;
         }
 
         // sequential on purpose: scattered writes keyed by point index, O(n)
         // against the O(n log n) force pass
         if self.max_depth.is_some() {
             self.leaf_of.resize(n, 0);
-            for (ni, (node, &(start, end))) in nodes.iter().zip(ranges.iter()).enumerate() {
-                if node.is_leaf(ni) {
-                    for slot in start..end {
-                        self.leaf_of[sorted[slot as usize].1 as usize] = ni as u32;
-                    }
+            let leaf_ends = self.subtrees.iter().flat_map(|s| &s.leaf_ends);
+            let leaves = (0..total).filter(|&i| self.nodes[i].is_leaf(i));
+            let mut start = 0;
+            for (leaf, &end) in leaves.zip(leaf_ends) {
+                for &(_, i) in &self.sorted[start..end as usize] {
+                    self.leaf_of[i as usize] = leaf as u32;
                 }
+                start = end as usize;
             }
         }
-
-        debug_assert_eq!(
-            nodes
-                .iter()
-                .zip(ranges.iter())
-                .enumerate()
-                .filter(|(i, (node, _))| node.is_leaf(*i))
-                .map(|(_, (_, &(start, end)))| (end - start) as u64)
-                .sum::<u64>(),
-            n as u64,
-            "tree lost or invented points"
-        );
     }
 
     /// Compute repulsive forces on a point using Barnes-Hut approximation.
