@@ -109,7 +109,7 @@ impl<T: FftFloat> FftPlans<T> {
     /// ### Returns
     ///
     /// Number of complex values.
-    fn scratch_len(&self) -> usize {
+    pub(crate) fn scratch_len(&self) -> usize {
         self.r2c
             .get_scratch_len()
             .max(self.c2r.get_scratch_len())
@@ -126,7 +126,12 @@ impl<T: FftFloat> FftPlans<T> {
     /// * `output` - Half spectrum, length `n_fft / 2 + 1`
     /// * `scratch` - At least [`FftPlans::scratch_len`]
     #[inline]
-    fn r2c(&self, input: &mut [T], output: &mut [Complex<T>], scratch: &mut [Complex<T>]) {
+    pub(crate) fn r2c(
+        &self,
+        input: &mut [T],
+        output: &mut [Complex<T>],
+        scratch: &mut [Complex<T>],
+    ) {
         self.r2c
             .process_with_scratch(input, output, scratch)
             .expect("r2c buffer lengths fixed at lane creation");
@@ -144,7 +149,12 @@ impl<T: FftFloat> FftPlans<T> {
     /// * `output` - Real row, length `n_fft`
     /// * `scratch` - At least [`FftPlans::scratch_len`]
     #[inline]
-    fn c2r(&self, input: &mut [Complex<T>], output: &mut [T], scratch: &mut [Complex<T>]) {
+    pub(crate) fn c2r(
+        &self,
+        input: &mut [Complex<T>],
+        output: &mut [T],
+        scratch: &mut [Complex<T>],
+    ) {
         let last = input.len() - 1;
         input[0].im = T::zero();
         input[last].im = T::zero();
@@ -170,7 +180,7 @@ impl<T: FftFloat> FftPlans<T> {
 ///
 /// Spectrum in column-major `[k][u]` layout, `k < n_fft / 2 + 1`,
 /// `u < n_fft`, multiplied by `norm`.
-fn r2c_2d_transposed<T: FftFloat>(
+pub(crate) fn r2c_2d_transposed<T: FftFloat>(
     real: &[T],
     n_fft: usize,
     plans: &FftPlans<T>,

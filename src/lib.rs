@@ -1264,6 +1264,23 @@ where
                 verbose,
             )?;
         }
+        #[cfg(feature = "fft_tsne")]
+        TsneOpt::FftSpline => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dens_state.as_ref(),
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
         TsneOpt::Fft3KernelGpu => {
             return Err(ManifoldsError::TsneOptimiserNeedsGpu {
                 name: approx_type.to_string(),
@@ -1584,7 +1601,7 @@ where
             );
         }
         #[cfg(not(feature = "fft_tsne"))]
-        TsneOpt::Fft | TsneOpt::Fft3Kernel => {
+        TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline => {
             return Err(ManifoldsError::TsneOptimiserNeedsFft {
                 name: approx_type.to_string(),
             });
@@ -6743,6 +6760,22 @@ where
                 verbose,
             )?;
         }
+        TsneOpt::FftSpline => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                None,
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
         TsneOpt::Fft3KernelGpu => {
             if verbosity.normal_verbosity() {
                 println!(
@@ -7072,7 +7105,7 @@ where
                 verbose,
             );
         }
-        TsneOpt::Fft | TsneOpt::Fft3Kernel => {
+        TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline => {
             return Err(ManifoldsError::TsneOptimiserNeedsFft {
                 name: approx_type.to_string(),
             });

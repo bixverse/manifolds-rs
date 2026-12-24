@@ -12,11 +12,15 @@ pub mod math;
 pub mod potentials;
 pub(crate) mod prefetch;
 pub mod sparse_ops;
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+pub(crate) mod spline;
 pub mod traits;
 
 #[cfg(feature = "fft_tsne")]
 pub mod fft;
 #[cfg(feature = "gpu")]
 pub mod fft2d_gpu;
+#[cfg(feature = "fft_tsne")]
+pub mod fft_spline;
 #[cfg(feature = "gpu")]
 pub mod sparse_svd_gpu;

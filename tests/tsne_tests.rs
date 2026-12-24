@@ -1259,11 +1259,86 @@ fn tsne_integration_fft_without_feature_is_an_error() {
     let (data, _) = create_diagnostic_data(30, 10, 42);
     let params = TsneParams::<f64>::new_default_2d(Some(10.0));
 
-    for approx in ["fft", "fft_3k"] {
+    for approx in ["fft", "fft_3k", "fft_spline"] {
         let res = tsne(data.as_ref(), None, &params, approx, 42, 0);
         assert!(matches!(
             res,
             Err(ManifoldsError::TsneOptimiserNeedsFft { .. })
         ));
     }
+}
+
+/// Test 21: Spline FFT t-SNE - optimisation quality
+#[cfg(feature = "fft_tsne")]
+#[test]
+fn tsne_integration_21_fft_spline_optimisation_quality() {
+    let (data, labels) = create_diagnostic_data(100, 10, 123);
+
+    println!("\n=== t-SNE DIAGNOSTIC 21: Spline FFT Optimisation Quality ===");
+
+    let mut params = TsneParams {
+        perplexity: 20.0,
+        ..Default::default()
+    };
+    params.init_range = Some(1e-4);
+    params.optim_params.lr = Some(100.0);
+    params.optim_params.n_epochs = 500;
+
+    let embedding = tsne(data.as_ref(), None, &params, "fft_spline", 42, 0).unwrap();
+
+    assert!(embedding[0]
+        .iter()
+        .chain(&embedding[1])
+        .all(|x| x.is_finite()));
+
+    let all_coords: Vec<f64> = embedding.iter().flat_map(|d| d.iter().copied()).collect();
+    let min_c = all_coords.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_c = all_coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let range = max_c - min_c;
+    println!("Coordinate span: {:.2}", range);
+    assert!(range < 1000.0, "Embedding exploded! Range = {}", range);
+    assert!(range > 1.0, "Embedding collapsed! Range = {}", range);
+
+    let sep = separation(&embedding, &labels);
+    println!("Separation ratio: {:.2}", sep);
+    assert!(
+        sep > 1.0,
+        "Clusters should be well separated, got ratio {:.2}",
+        sep
+    );
+    println!("✓ Spline FFT clusters are well separated");
+}
+
+/// Test 22: Spline FFT t-SNE reproducibility
+#[cfg(feature = "fft_tsne")]
+#[test]
+fn tsne_integration_22_fft_spline_reproducibility() {
+    let (data, _) = create_diagnostic_data(100, 10, 42);
+
+    println!("\n=== t-SNE DIAGNOSTIC 22: Spline FFT Reproducibility ===");
+
+    let mut params = TsneParams {
+        perplexity: 20.0,
+        ..Default::default()
+    };
+    params.init_range = Some(1e-4);
+    params.optim_params.lr = Some(200.0);
+    params.optim_params.n_epochs = 200;
+
+    let embd1 = tsne(data.as_ref(), None, &params, "fft_spline", 123, 0).unwrap();
+    let embd2 = tsne(data.as_ref(), None, &params, "fft_spline", 123, 0).unwrap();
+
+    let mut max_diff: f64 = 0.0;
+    for i in 0..embd1[0].len() {
+        for dim in 0..2 {
+            max_diff = max_diff.max((embd1[dim][i] - embd2[dim][i]).abs());
+        }
+    }
+    println!("Max coordinate difference: {:.10}", max_diff);
+    assert!(
+        max_diff < 1e-6,
+        "Spline FFT t-SNE should be reproducible with same seed, got diff = {}",
+        max_diff
+    );
+    println!("✓ Spline FFT t-SNE is reproducible");
 }
