@@ -144,7 +144,7 @@ def test_sgd_parallel_runs(cls: type[BaseEmbedding], X: np.ndarray) -> None:
 
 
 @pytest.mark.parametrize("cls", [mf.TSNE, mf.DensNE, mf.DREAMS])
-@pytest.mark.parametrize("approx", ["fft", "fft_3k"])
+@pytest.mark.parametrize("approx", ["fft", "fft_3k", "fft_spline"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_cpu_fft_tsne_runs(
     cls: type[BaseEmbedding], approx: str, dtype: type, X: np.ndarray

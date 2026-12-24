@@ -264,10 +264,11 @@ class TSNE(BaseEmbedding):
         approx: Repulsion approximation. ``"barnes_hut"``, ``"qd"`` for the
             quick-and-dirty Barnes-Hut of qdtsne (tree depth capped at
             `TsneOptim.max_depth`, repulsion computed once per leaf; faster,
-            slightly coarser), or ``"fft"`` / ``"fft_3k"`` for FIt-SNE style
-            FFT-interpolated repulsion with four terms or three kernels. The
-            FFT variants scale best to large N. See `TSNEGpu` for
-            ``"fft_3k_gpu"``.
+            slightly coarser), ``"fft"`` / ``"fft_3k"`` for FIt-SNE style
+            FFT-interpolated repulsion with four terms or three kernels, or
+            ``"fft_spline"`` for a smooth B-spline mesh, the most accurate of
+            the three. The FFT variants scale best to large N. See `TSNEGpu`
+            for ``"fft_3k_gpu"`` and ``"fft_spline_gpu"``.
         randomised: Use randomised SVD for the PCA initialisation.
         init_range: Scale of the initial coordinates.
         seed: Fixes the initialisation.
