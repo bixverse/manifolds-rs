@@ -952,7 +952,7 @@ impl GridGeometry {
     ///
     /// The geometry.
     fn for_extent(half_span: f64, ni: usize) -> Self {
-        let (n_boxes, _, half) = fft_grid_geometry(half_span, TSNE_FFT_MIN_INTERVALS);
+        let (n_boxes, half) = fft_grid_geometry(half_span);
         Self {
             n_fft: (2 * ni * n_boxes).next_power_of_two().max(FFT2D_MIN_N),
             n_boxes,
@@ -965,21 +965,17 @@ impl GridGeometry {
         2.0 * self.half / self.n_boxes as f64
     }
 
-    /// Whether the grid must be rebuilt, by the CPU path's rule: the box
-    /// count for the new extent changed, or the embedding came within one
-    /// box of the edge.
+    /// Whether the grid must be rebuilt, by the CPU path's rule.
     ///
     /// ### Params
     ///
     /// * `half_span` - Largest absolute coordinate of the embedding
-    /// * `ni` - Interpolation nodes per box
     ///
     /// ### Returns
     ///
     /// `true` when the grid must be rebuilt.
-    fn needs_rebuild(&self, half_span: f64, ni: usize) -> bool {
-        Self::for_extent(half_span, ni).n_boxes != self.n_boxes
-            || half_span >= self.half - self.box_width()
+    fn needs_rebuild(&self, half_span: f64) -> bool {
+        fft_grid_is_stale(half_span, self.n_boxes, self.half)
     }
 }
 
@@ -1638,7 +1634,7 @@ where
             let span = ext.iter().fold(0.0f64, |a, v| a.max(v.to_f64().unwrap()));
             let ahead = span + GRID_GROWTH_SAFETY * (span - last_span).max(0.0);
             last_span = span;
-            if grid.geom.needs_rebuild(ahead, ni) {
+            if grid.geom.needs_rebuild(ahead) {
                 grid = GridBuffers::new(
                     GridGeometry::for_extent(ahead, ni),
                     ni,
@@ -1733,19 +1729,15 @@ mod tests {
     fn test_grid_geometry_mirrors_cpu() {
         for half_span in [0.5, 12.0, 40.0, 69.0, 150.0] {
             let g = GridGeometry::for_extent(half_span, 3);
-            let (nb, bw, half) = fft_grid_geometry(half_span, TSNE_FFT_MIN_INTERVALS);
+            let (nb, half) = fft_grid_geometry(half_span);
             assert_eq!(g.n_boxes, nb);
             assert!((g.half - half).abs() < 1e-12);
-            assert!((g.box_width() - bw).abs() < 1e-12);
             assert!(g.n_fft.is_power_of_two() && g.n_fft >= 2 * 3 * nb);
             assert!(
-                !g.needs_rebuild(half_span, 3),
+                !g.needs_rebuild(half_span),
                 "fresh grid should fit {half_span}"
             );
-            assert!(
-                g.needs_rebuild(g.half, 3),
-                "extent at the edge must rebuild"
-            );
+            assert!(g.needs_rebuild(g.half), "extent at the edge must rebuild");
         }
     }
 

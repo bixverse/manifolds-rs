@@ -11,8 +11,6 @@ use crate::prelude::*;
 use crate::utils::bh_tree::*;
 use crate::utils::density::*;
 use crate::utils::dreams::*;
-#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-use crate::utils::math::choose_grid_size;
 use crate::utils::prefetch::prefetch_read;
 
 #[cfg(feature = "fft_tsne")]
@@ -65,25 +63,37 @@ const ATTR_PREFETCH_DIST: usize = 8;
 /// qdtsne recommends 7 to 10. A shallower tree is faster and coarser.
 pub(crate) const TSNE_QD_MAX_DEPTH: usize = 7;
 
-/// Cap on `n_boxes` per dimension in the FFT grid. FFT cost per epoch is
-/// O(n_boxes^2 log n_boxes); without a cap, n_boxes grows with the embedding
-/// span and per-epoch cost blows up. Box width adapts upward once this cap
-/// binds, keeping the grid covering the embedding.
+/// Box counts per dimension the FFT grid may use. FFT cost grows with the
+/// square of the box count; the last entry caps it, and boxes widen beyond.
+///
+/// All odd, so the origin sits mid-box. The interpolant jumps at box edges, and
+/// an edge through the centre can trap an embedding initialised much smaller
+/// than one box. With three interpolation points these are the largest odd
+/// counts whose zero-padded length fits 384, 512, 768 and 1024, so hardly any
+/// of the transform is spent on padding.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_MAX_BOXES: usize = 140;
+const TSNE_FFT_BOXES: [usize; 4] = [63, 85, 127, 169];
 
-/// Lower bound on the FFT box width (the original fixed value).
+/// Box width the grid aims for (FIt-SNE default). Interpolation error grows
+/// quickly once boxes are wider than the kernel.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_MIN_BOX_WIDTH: f64 = 1.0;
+const TSNE_FFT_BOX_WIDTH: f64 = 1.0;
 
-/// Minimum number of FFT boxes per dimension (FIt-SNE default).
+/// Smallest half-width of the grid. Fitting tighter gains no accuracy worth
+/// having, while an embedding expanding out of early exaggeration would outrun
+/// the grid between the extent checks of the device optimisers.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_MIN_INTERVALS: usize = 50;
+const TSNE_FFT_MIN_HALF: f64 = 8.0;
 
-/// Headroom added to the grid bounds once the box-cap regime is active, so
-/// the embedding can move between rebuilds.
+/// Headroom of the grid over the embedding, relative to its extent, so the
+/// embedding can grow between kernel rebuilds.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_GRID_MARGIN: f64 = 0.3;
+const TSNE_FFT_GRID_MARGIN: f64 = 0.1;
+
+/// Rebuild once a fresh grid would be narrower than this fraction of the
+/// current one. Well below one, so a fluctuating extent does not trigger it.
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+const TSNE_FFT_SHRINK: f64 = 0.7;
 
 ////////////////
 // Structures //
@@ -993,37 +1003,48 @@ where
 
 /// Compute FFT grid geometry for a given embedding half-span.
 ///
-/// Below the box cap, `box_width` is fixed at `TSNE_FFT_MIN_BOX_WIDTH` and
-/// `n_boxes` grows with the embedding span. Once `n_boxes` would exceed
-/// `TSNE_FFT_MAX_BOXES`, the box count is clamped and `box_width` grows
-/// instead, keeping the grid covering the embedding plus
-/// `TSNE_FFT_GRID_MARGIN` headroom.
+/// The square grid is fitted to the embedding plus `TSNE_FFT_GRID_MARGIN`, no
+/// narrower than `TSNE_FFT_MIN_HALF`, and uses the smallest entry of
+/// `TSNE_FFT_BOXES` that keeps boxes within `TSNE_FFT_BOX_WIDTH`. Past the last
+/// entry the boxes widen instead.
 ///
 /// ### Params
 ///
 /// * `half_span` - Half the current embedding extent (max absolute coordinate
 ///   across both axes).
-/// * `min_intervals` - Minimum number of boxes per dimension.
 ///
 /// ### Returns
 ///
-/// `(n_boxes, box_width, grid_half)` where `grid_half` is the half-width of
-/// the square grid in embedding coordinates.
+/// `(n_boxes, grid_half)` where `grid_half` is the half-width of the square
+/// grid in embedding coordinates.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) fn fft_grid_geometry(half_span: f64, min_intervals: usize) -> (usize, f64, f64) {
-    let span = 2.0 * half_span * 1.05;
+pub(crate) fn fft_grid_geometry(half_span: f64) -> (usize, f64) {
+    let half = (half_span * (1.0 + TSNE_FFT_GRID_MARGIN)).max(TSNE_FFT_MIN_HALF);
+    let [.., cap] = TSNE_FFT_BOXES;
+    let n_boxes = TSNE_FFT_BOXES
+        .into_iter()
+        .find(|&nb| 2.0 * half <= nb as f64 * TSNE_FFT_BOX_WIDTH)
+        .unwrap_or(cap);
+    (n_boxes, half)
+}
 
-    let n_boxes_unconstrained = choose_grid_size(0.0, span, TSNE_FFT_MIN_BOX_WIDTH, min_intervals);
-
-    if n_boxes_unconstrained <= TSNE_FFT_MAX_BOXES {
-        let half = n_boxes_unconstrained as f64 * TSNE_FFT_MIN_BOX_WIDTH / 2.0;
-        (n_boxes_unconstrained, TSNE_FFT_MIN_BOX_WIDTH, half)
-    } else {
-        let grown_half = half_span * (1.05 + TSNE_FFT_GRID_MARGIN);
-        let bw = (grown_half * 2.0 / TSNE_FFT_MAX_BOXES as f64).max(TSNE_FFT_MIN_BOX_WIDTH);
-        let half = TSNE_FFT_MAX_BOXES as f64 * bw / 2.0;
-        (TSNE_FFT_MAX_BOXES, bw, half)
-    }
+/// Whether an FFT grid no longer suits the embedding.
+///
+/// ### Params
+///
+/// * `half_span` - Max absolute coordinate of the embedding
+/// * `n_boxes` - Boxes per dimension of the current grid
+/// * `grid_half` - Half-width of the current grid
+///
+/// ### Returns
+///
+/// `true` if the embedding came within one box of the edge, or shrank so far
+/// that a fresh grid would be much finer.
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+pub(crate) fn fft_grid_is_stale(half_span: f64, n_boxes: usize, grid_half: f64) -> bool {
+    let box_width = 2.0 * grid_half / n_boxes as f64;
+    half_span >= grid_half - box_width
+        || fft_grid_geometry(half_span).1 < TSNE_FFT_SHRINK * grid_half
 }
 
 /// Optimise a 2D embedding using FFT-accelerated t-SNE.
@@ -1175,8 +1196,8 @@ where
     let mut attr = vec![T::zero(); n * n_dim];
     let mut dens_scratch = dens.map(|_| DensScratch::<T>::new(n));
 
-    let min_intervals = TSNE_FFT_MIN_INTERVALS;
-    let mut cached_n_boxes: usize = 0;
+    // (n_boxes, half-width) of `grid`
+    let mut geom: Option<(usize, f64)> = None;
     let mut grid: Option<FftGrid<T>> = None;
     let mut workspace: Option<FftWorkspace<T>> = None;
     let mut kernels_3k: Option<FftKernels3k<T>> = None;
@@ -1212,22 +1233,9 @@ where
             .abs()
             .max(max_val.to_f64().unwrap().abs());
 
-        let (n_boxes, _box_width, grid_half) = fft_grid_geometry(half_span, min_intervals);
-
-        let needs_rebuild = match grid.as_ref() {
-            None => true,
-            Some(_) if cached_n_boxes != n_boxes => true,
-            Some(g) => {
-                let coord_max =
-                    g.coord_min + g.box_width * T::from_usize(g.n_boxes_per_dim).unwrap();
-                let safe_max = coord_max - g.box_width;
-                let safe_min = g.coord_min + g.box_width;
-                let max_abs = T::from_f64(half_span).unwrap();
-                max_abs >= safe_max || -max_abs <= safe_min
-            }
-        };
-
-        if needs_rebuild {
+        if geom.is_none_or(|(nb, half)| fft_grid_is_stale(half_span, nb, half)) {
+            let (n_boxes, grid_half) = fft_grid_geometry(half_span);
+            let resized = geom.is_none_or(|(nb, _)| nb != n_boxes);
             let half = T::from_f64(grid_half).unwrap();
             let new_grid = if three_kernel {
                 FftGrid::new_geometry(-half, half, n_boxes, params.n_interp_points)
@@ -1236,14 +1244,14 @@ where
             };
             if three_kernel {
                 kernels_3k = Some(FftKernels3k::new(&new_grid));
-                if cached_n_boxes != n_boxes {
+                if resized {
                     workspace_3k = Some(FftWorkspace3k::new(new_grid.n_fft));
                 }
-            } else if cached_n_boxes != n_boxes {
+            } else if resized {
                 workspace = Some(FftWorkspace::new(new_grid.n_fft));
             }
             grid = Some(new_grid);
-            cached_n_boxes = n_boxes;
+            geom = Some((n_boxes, grid_half));
         }
 
         let grid_ref = grid.as_ref().unwrap();
@@ -1410,7 +1418,7 @@ where
                 epoch + 1,
                 params.n_epochs,
                 (sum_q.round() as i64).separate_with_underscores(),
-                n_boxes,
+                grid_ref.n_boxes_per_dim,
             );
         }
     }
@@ -1481,6 +1489,23 @@ mod test_tsne_optimiser {
         // At a large lr, the cap scales with it.
         let cap_large: f64 = step_cap_from_lr(40_000.0);
         assert_relative_eq!(cap_large, 40_000.0 * TSNE_MAX_STEP_FRACTION);
+    }
+
+    #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+    #[test]
+    fn test_fft_grid_fits_and_goes_stale() {
+        for half_span in [0.0, 1e-4, 5.0, 28.0, 40.0, 60.0, 200.0] {
+            let (nb, half) = fft_grid_geometry(half_span);
+            assert!(TSNE_FFT_BOXES.contains(&nb) && nb % 2 == 1);
+            assert!(half >= TSNE_FFT_MIN_HALF && half > half_span);
+            let width = 2.0 * half / nb as f64;
+            assert!(width <= TSNE_FFT_BOX_WIDTH || nb == 169, "width {width}");
+            assert!(!fft_grid_is_stale(half_span, nb, half), "fresh {half_span}");
+            assert!(fft_grid_is_stale(half, nb, half), "outgrown {half_span}");
+        }
+        let (nb, half) = fft_grid_geometry(60.0);
+        assert!(!fft_grid_is_stale(55.0, nb, half));
+        assert!(fft_grid_is_stale(20.0, nb, half));
     }
 
     #[test]

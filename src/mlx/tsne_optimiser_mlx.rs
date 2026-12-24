@@ -428,7 +428,7 @@ impl GridGeometry {
     ///
     /// The geometry.
     fn for_extent(half_span: f64, ni: usize) -> Self {
-        let (n_boxes, _, half) = fft_grid_geometry(half_span, TSNE_FFT_MIN_INTERVALS);
+        let (n_boxes, half) = fft_grid_geometry(half_span);
         Self {
             n_fft: (2 * ni * n_boxes).next_power_of_two(),
             n_boxes,
@@ -441,20 +441,17 @@ impl GridGeometry {
         2.0 * self.half / self.n_boxes as f64
     }
 
-    /// Whether the grid must be rebuilt: the box count for the new extent
-    /// changed, or the embedding came within one box of the edge.
+    /// Whether the grid must be rebuilt, by the CPU path's rule.
     ///
     /// ### Params
     ///
     /// * `half_span` - Largest absolute coordinate of the embedding
-    /// * `ni` - Interpolation nodes per box
     ///
     /// ### Returns
     ///
     /// `true` when the grid must be rebuilt.
-    fn needs_rebuild(&self, half_span: f64, ni: usize) -> bool {
-        Self::for_extent(half_span, ni).n_boxes != self.n_boxes
-            || half_span >= self.half - self.box_width()
+    fn needs_rebuild(&self, half_span: f64) -> bool {
+        fft_grid_is_stale(half_span, self.n_boxes, self.half)
     }
 }
 
@@ -1055,7 +1052,7 @@ where
                 .fold(0.0f64, |a, &v| a.max(v as f64));
             let ahead = span + GRID_GROWTH_SAFETY * (span - last_span).max(0.0);
             last_span = span;
-            if grid.geom.needs_rebuild(ahead, ni) {
+            if grid.geom.needs_rebuild(ahead) {
                 grid = Grid::new(GridGeometry::for_extent(ahead, ni), n, ni, &s)?;
             }
             if verbosity.normal_verbosity() && ep % 50 == 0 {
