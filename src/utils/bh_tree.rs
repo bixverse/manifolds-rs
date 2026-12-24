@@ -3,10 +3,11 @@
 //!
 //! The build quantises the embedding into per-axis 32-bit integer buckets,
 //! interleaves them into 64-bit Morton codes, sorts a `(code, index)`
-//! permutation, and walks the sorted codes breadth-first to emit nodes whose
-//! children occupy a contiguous arena range. Nodes store only what the force
-//! traversal reads (centre of mass, mass, level); raw coordinates are never
-//! stored. Points carry unit mass (tSNE) or caller-supplied masses (FA2).
+//! permutation, and emits the nodes depth-first, each with the index of the
+//! first node after its subtree. A traversal is then one forward loop: step to
+//! the next node to open a cell, jump to `next` to skip it. Nodes store only
+//! what the traversal reads; raw coordinates are never stored. Points carry
+//! unit mass (tSNE) or caller-supplied masses (FA2).
 
 use num_traits::{Float, FromPrimitive};
 use rayon::prelude::*;
@@ -15,8 +16,8 @@ use rayon::prelude::*;
 // Helpers //
 /////////////
 
-/// `first_child` value marking a leaf.
-const SENTINEL: u32 = u32::MAX;
+/// Node index that no tree reaches; passed as `skip` to skip nothing.
+const SKIP_NONE: usize = usize::MAX;
 
 /// Bits per axis in the Morton code. 32 bits is lossless for `f32` coords; for
 /// `f64` quantisation only decides tree topology, never force arithmetic
@@ -37,10 +38,10 @@ const MIN_DIST_SQ: f64 = 1e-12;
 /// can only be summarised for `theta > 2`, as in Gephi.
 const FA2_SIZE_FACTOR_SQ: f64 = 8.0;
 
-/// Initial capacity of the per-thread traversal stack. A traversal holds at
-/// most `3 * depth + 1` entries, so this covers trees up to depth 42 without
-/// reallocating.
-const TRAVERSAL_STACK_CAPACITY: usize = 128;
+/// Points sharing one traversal in the all-points repulsion pass. Wider packets
+/// amortise the node loads over more points but open more cells than each point
+/// alone would need.
+const PACKET_LANES: usize = 8;
 
 /// Spread the low 32 bits of `x` into the even bit positions (one zero gap
 /// between each), the 2D Morton building block.
@@ -105,13 +106,9 @@ fn quantise<T: Float>(v: T, min: T, inv_scale: T) -> u32 {
 
 /// A node in the flat quad-tree arena.
 ///
-/// The force traversal reads `com_x`, `com_y`, `mass`, and `level` (which
-/// sizes the cell through the per-tree width table), and follows
-/// `first_child` for the `child_count` children stored contiguously. A leaf
-/// is marked by `first_child == SENTINEL`.
-///
-/// Only non-empty quadrants are emitted as children, stored back to back,
-/// rather than four fixed slots.
+/// Nodes are stored in depth-first order, so the first child of an internal
+/// node directly follows it and the next sibling sits at the child's `next`.
+/// Only non-empty quadrants are emitted.
 #[derive(Debug, Clone)]
 pub struct Node<T> {
     /// Centre of mass (X)
@@ -120,12 +117,90 @@ pub struct Node<T> {
     pub com_y: T,
     /// Total mass of the subtree; the point count under unit masses
     pub mass: T,
-    /// Arena index of the first child; `SENTINEL` for leaves
-    pub first_child: u32,
-    /// Number of contiguous children (at most 4)
-    pub child_count: u8,
-    /// Tree level, indexing the squared-width table for the theta test
-    pub level: u8,
+    /// Squared full cell width for the theta test; zero for leaves
+    pub width_sq: T,
+    /// Arena index of the first node after this node's subtree
+    pub next: u32,
+}
+
+impl<T> Node<T> {
+    /// Whether the node at arena index `i` is a leaf.
+    ///
+    /// ### Params
+    ///
+    /// * `i` - This node's own arena index
+    ///
+    /// ### Returns
+    ///
+    /// `true` if the subtree is the node alone
+    #[inline(always)]
+    pub fn is_leaf(&self, i: usize) -> bool {
+        self.next as usize == i + 1
+    }
+}
+
+/// Emit the node over one window of the sorted codes, then its subtree.
+///
+/// Recursion depth is bounded by `BITS`, as every split consumes a level.
+/// Centres of mass and masses are left at zero for the caller to fill.
+///
+/// ### Params
+///
+/// * `sorted` - `(Morton code, point index)` in ascending order
+/// * `window` - Half-open, non-empty range of `sorted` the node covers
+/// * `max_depth` - Deepest level that may split
+/// * `level_width_sq` - Squared cell width per level
+/// * `nodes` - Node arena, appended to
+/// * `ranges` - Window of each node, appended to
+fn emit_subtree<T: Float>(
+    sorted: &[(u64, u32)],
+    window: (u32, u32),
+    max_depth: u32,
+    level_width_sq: &[T; BITS as usize],
+    nodes: &mut Vec<Node<T>>,
+    ranges: &mut Vec<(u32, u32)>,
+) {
+    let (start, end) = window;
+    let node = nodes.len();
+    nodes.push(Node {
+        com_x: T::zero(),
+        com_y: T::zero(),
+        mass: T::zero(),
+        width_sq: T::zero(),
+        next: node as u32 + 1,
+    });
+    ranges.push(window);
+
+    let xor = sorted[start as usize].0 ^ sorted[(end - 1) as usize].0;
+    if xor == 0 {
+        return;
+    }
+    let highest_diff = 63 - xor.leading_zeros();
+    let level = (BITS - 1) - highest_diff / 2;
+    if level >= max_depth {
+        return;
+    }
+    let shift = 2 * (BITS - 1 - level);
+    nodes[node].width_sq = level_width_sq[level as usize];
+
+    let mut child_start = start;
+    while child_start < end {
+        let group = (sorted[child_start as usize].0 >> shift) & 0b11;
+        let mut child_end = child_start + 1;
+        while child_end < end && (sorted[child_end as usize].0 >> shift) & 0b11 == group {
+            child_end += 1;
+        }
+        emit_subtree(
+            sorted,
+            (child_start, child_end),
+            max_depth,
+            level_width_sq,
+            nodes,
+            ranges,
+        );
+        child_start = child_end;
+    }
+    nodes[node].next = nodes.len() as u32;
 }
 
 ///////////////////
@@ -138,20 +213,20 @@ pub struct Node<T> {
 /// calls [`BarnesHutTree::rebuild`] each epoch, reusing allocations instead
 /// of reallocating.
 pub struct BarnesHutTree<T> {
-    /// Flat arena of nodes; children always follow their parent
+    /// Flat arena of nodes in depth-first order
     pub nodes: Vec<Node<T>>,
     /// Build scratch: each node's half-open window in `sorted`
     ranges: Vec<(u32, u32)>,
     /// The `(Morton code, point index)` permutation
     sorted: Vec<(u64, u32)>,
-    /// Squared full cell width per level for the theta test.
-    level_width_sq: Vec<T>,
     /// Deepest level that may split; cells at this depth stay leaves even
     /// when they hold distinct points. `None` means uncapped.
     max_depth: Option<u32>,
     /// Point index to its leaf node. Only filled for capped trees, where a
     /// leaf can hold several distinct points.
     leaf_of: Vec<u32>,
+    /// Scratch of the all-points pass: forces in Morton order
+    packed: Vec<(T, T, T)>,
 }
 
 impl<T> BarnesHutTree<T>
@@ -165,9 +240,9 @@ where
             nodes: Vec::new(),
             ranges: Vec::new(),
             sorted: Vec::new(),
-            level_width_sq: Vec::new(),
             max_depth: None,
             leaf_of: Vec::new(),
+            packed: Vec::new(),
         }
     }
 
@@ -232,7 +307,6 @@ where
         self.leaf_of.clear();
 
         if n == 0 {
-            self.level_width_sq.clear();
             return;
         }
 
@@ -284,11 +358,10 @@ where
         };
 
         let max_extent = extent_x.max(extent_y);
-        self.level_width_sq.clear();
-        for level in 0..=BITS {
+        let level_width_sq: [T; BITS as usize] = std::array::from_fn(|level| {
             let width = max_extent / T::from_u64(1u64 << level).unwrap();
-            self.level_width_sq.push(width * width);
-        }
+            width * width
+        });
 
         self.sorted.par_extend(
             pos.par_chunks_exact(2)
@@ -302,7 +375,8 @@ where
                     (code, i as u32)
                 }),
         );
-        self.sorted.par_sort_unstable_by_key(|&(code, _)| code);
+        // the index breaks ties, so the order never depends on the thread count
+        self.sorted.par_sort_unstable();
 
         let max_depth = self.max_depth.unwrap_or(BITS);
         let sorted = &self.sorted;
@@ -311,66 +385,22 @@ where
 
         nodes.reserve(2 * n - 1);
         ranges.reserve(2 * n - 1);
-        nodes.push(Node {
-            com_x: T::zero(),
-            com_y: T::zero(),
-            mass: T::zero(),
-            first_child: SENTINEL,
-            child_count: 0,
-            level: BITS as u8,
-        });
-        ranges.push((0, n as u32));
-
-        let mut node = 0usize;
-        while node < nodes.len() {
-            let (start, end) = ranges[node];
-            if end - start <= 1 || sorted[start as usize].0 == sorted[(end - 1) as usize].0 {
-                node += 1;
-                continue;
-            }
-
-            let xor = sorted[start as usize].0 ^ sorted[(end - 1) as usize].0;
-            let highest_diff = 63 - xor.leading_zeros();
-            let level = (BITS - 1) - highest_diff / 2;
-            if level >= max_depth {
-                node += 1;
-                continue;
-            }
-            let shift = 2 * (BITS - 1 - level);
-            nodes[node].level = level as u8;
-
-            let first_child = nodes.len() as u32;
-            let mut child_count: u8 = 0;
-            let mut child_start = start;
-            while child_start < end {
-                let group = (sorted[child_start as usize].0 >> shift) & 0b11;
-                let mut child_end = child_start + 1;
-                while child_end < end && (sorted[child_end as usize].0 >> shift) & 0b11 == group {
-                    child_end += 1;
-                }
-                nodes.push(Node {
-                    com_x: T::zero(),
-                    com_y: T::zero(),
-                    mass: T::zero(),
-                    first_child: SENTINEL,
-                    child_count: 0,
-                    level: BITS as u8,
-                });
-                ranges.push((child_start, child_end));
-                child_count += 1;
-                child_start = child_end;
-            }
-            nodes[node].first_child = first_child;
-            nodes[node].child_count = child_count;
-            node += 1;
-        }
+        emit_subtree(
+            sorted,
+            (0, n as u32),
+            max_depth,
+            &level_width_sq,
+            nodes,
+            ranges,
+        );
 
         nodes
             .par_iter_mut()
             .zip(ranges.par_iter())
+            .enumerate()
             .with_min_len(PAR_MIN_LEN)
-            .filter(|(node, _)| node.first_child == SENTINEL)
-            .for_each(|(node, &(start, end))| {
+            .filter(|(i, (node, _))| node.is_leaf(*i))
+            .for_each(|(_, (node, &(start, end)))| {
                 // offsets from the first point keep the centre of mass exact
                 // for single-point and coincident leaves; `m x / m` does not
                 // round back to `x`, and the self-exclusion test needs it to
@@ -393,18 +423,20 @@ where
             });
 
         for i in (0..nodes.len()).rev() {
-            if nodes[i].first_child == SENTINEL {
+            if nodes[i].is_leaf(i) {
                 continue;
             }
-            let first = nodes[i].first_child as usize;
-            let last = first + nodes[i].child_count as usize;
+            let end = nodes[i].next as usize;
             let mut sum_m = T::zero();
             let mut sum_x = T::zero();
             let mut sum_y = T::zero();
-            for child in &nodes[first..last] {
+            let mut c = i + 1;
+            while c < end {
+                let child = &nodes[c];
                 sum_m = sum_m + child.mass;
                 sum_x = sum_x + child.com_x * child.mass;
                 sum_y = sum_y + child.com_y * child.mass;
+                c = child.next as usize;
             }
             let inv = sum_m.recip();
             nodes[i].mass = sum_m;
@@ -417,7 +449,7 @@ where
         if self.max_depth.is_some() {
             self.leaf_of.resize(n, 0);
             for (ni, (node, &(start, end))) in nodes.iter().zip(ranges.iter()).enumerate() {
-                if node.first_child == SENTINEL {
+                if node.is_leaf(ni) {
                     for slot in start..end {
                         self.leaf_of[sorted[slot as usize].1 as usize] = ni as u32;
                     }
@@ -429,8 +461,9 @@ where
             nodes
                 .iter()
                 .zip(ranges.iter())
-                .filter(|(node, _)| node.first_child == SENTINEL)
-                .map(|(_, &(start, end))| (end - start) as u64)
+                .enumerate()
+                .filter(|(i, (node, _))| node.is_leaf(*i))
+                .map(|(_, (_, &(start, end)))| (end - start) as u64)
                 .sum::<u64>(),
             n as u64,
             "tree lost or invented points"
@@ -439,101 +472,152 @@ where
 
     /// Compute repulsive forces on a point using Barnes-Hut approximation.
     ///
-    /// Traverses the arena with an explicit reusable stack. A node is
-    /// summarised by its centre of mass when it is a leaf or passes the theta
-    /// opening criterion; otherwise its children are pushed.
+    /// A node is summarised by its centre of mass when it is a leaf or passes
+    /// the theta opening criterion; otherwise its children are visited. For
+    /// every point of the tree at once, use
+    /// [`BarnesHutTree::compute_all_repulsive_forces`].
     ///
     /// ### Params
     ///
     /// * `p_x` - X coordinate of the query point
     /// * `p_y` - Y coordinate of the query point
     /// * `theta` - Barnes-Hut opening parameter (typically 0.5)
-    /// * `stack` - Reusable traversal scratch (cleared here, capacity kept)
     ///
     /// ### Returns
     ///
     /// Tuple `(force_x, force_y, sum_q)` where `sum_q` is the sum of
     /// unnormalised Student-t affinities (for computing Z)
-    pub fn compute_repulsive_force(
-        &self,
-        p_x: T,
-        p_y: T,
-        theta: T,
-        stack: &mut Vec<u32>,
-    ) -> (T, T, T) {
-        if self.nodes.is_empty() {
-            return (T::zero(), T::zero(), T::zero());
-        }
-        self.traverse_repulsive(p_x, p_y, theta * theta, SENTINEL, stack)
+    pub fn compute_repulsive_force(&self, p_x: T, p_y: T, theta: T) -> (T, T, T) {
+        let (fx, fy, z) = self.traverse_repulsive(&[p_x], &[p_y], theta * theta, SKIP_NONE);
+        (fx[0], fy[0], z[0])
     }
 
-    /// Shared tSNE repulsion traversal.
+    /// Repulsive forces on every point the tree was built from.
     ///
-    /// Traverses the arena with an explicit reusable stack. A node is
-    /// summarised by its centre of mass when it is a leaf or passes the theta
-    /// opening criterion; otherwise its children are pushed. Leaves at or
-    /// within `MIN_DIST_SQ` of the query (self, coincident points) are skipped.
+    /// Points are visited along the tree's Morton curve, so consecutive
+    /// traversals touch nearly the same nodes, and in packets of
+    /// `PACKET_LANES` that share one traversal. A cell is opened if any point
+    /// of the packet needs it open, so forces are at least as finely resolved
+    /// as from [`BarnesHutTree::compute_repulsive_force`]. The result does not
+    /// depend on the number of threads.
     ///
     /// ### Params
     ///
-    /// * `p_x` - X coordinate of the query point
-    /// * `p_y` - Y coordinate of the query point
+    /// * `pos` - The coordinates the tree was built from
+    /// * `theta` - Barnes-Hut opening parameter (typically 0.5)
+    /// * `out` - Output, `(force_x, force_y, sum_q)` per point
+    ///
+    /// ### Panics
+    ///
+    /// If `pos` or `out` does not match the number of points in the tree.
+    pub fn compute_all_repulsive_forces(&mut self, pos: &[T], theta: T, out: &mut [(T, T, T)]) {
+        let n = self.sorted.len();
+        assert_eq!(pos.len(), 2 * n, "pos must be what the tree was built from");
+        assert_eq!(out.len(), n, "out must have one entry per point");
+
+        let theta_sq = theta * theta;
+        let mut packed = std::mem::take(&mut self.packed);
+        packed.resize(n, (T::zero(), T::zero(), T::zero()));
+
+        packed
+            .par_chunks_mut(PACKET_LANES)
+            .zip(self.sorted.par_chunks(PACKET_LANES))
+            .for_each(|(forces, points)| {
+                // a short last packet repeats its final point
+                let lane = |l: usize| points[l.min(points.len() - 1)].1 as usize;
+                let p_x: [T; PACKET_LANES] = std::array::from_fn(|l| pos[2 * lane(l)]);
+                let p_y: [T; PACKET_LANES] = std::array::from_fn(|l| pos[2 * lane(l) + 1]);
+                let (fx, fy, z) = self.traverse_repulsive(&p_x, &p_y, theta_sq, SKIP_NONE);
+                for (l, f) in forces.iter_mut().enumerate() {
+                    *f = (fx[l], fy[l], z[l]);
+                }
+            });
+
+        // sequential on purpose: scattered writes keyed by point index, O(n)
+        // against the O(n log n) force pass
+        for (&f, &(_, i)) in packed.iter().zip(&self.sorted) {
+            out[i as usize] = f;
+        }
+        self.packed = packed;
+    }
+
+    /// Shared tSNE repulsion traversal for a packet of `L` points.
+    ///
+    /// A node is summarised by its centre of mass when it is a leaf or passes
+    /// the theta opening criterion for every point; otherwise its children are
+    /// visited. Leaves at or within `MIN_DIST_SQ` of a point (self, coincident
+    /// points) add nothing to that point.
+    ///
+    /// ### Params
+    ///
+    /// * `p_x` - X coordinates of the query points
+    /// * `p_y` - Y coordinates of the query points
     /// * `theta_sq` - Squared Barnes-Hut opening parameter
-    /// * `skip` - Node index to leave out entirely (the query's own leaf in
-    ///   the leaf approximation); `SENTINEL` skips nothing
-    /// * `stack` - Reusable traversal scratch (cleared here, capacity kept)
+    /// * `skip` - Leaf index to leave out entirely (the query's own leaf in
+    ///   the leaf approximation); `SKIP_NONE` skips nothing
     ///
     /// ### Returns
     ///
-    /// Tuple `(force_x, force_y, sum_q)`
-    #[inline]
-    fn traverse_repulsive(
+    /// Tuple `(force_x, force_y, sum_q)` per point
+    // Out of line on purpose: inlined into the rayon closure, LLVM no longer
+    // vectorises the lane loops.
+    #[inline(never)]
+    fn traverse_repulsive<const L: usize>(
         &self,
-        p_x: T,
-        p_y: T,
+        p_x: &[T; L],
+        p_y: &[T; L],
         theta_sq: T,
-        skip: u32,
-        stack: &mut Vec<u32>,
-    ) -> (T, T, T) {
-        let mut force_x = T::zero();
-        let mut force_y = T::zero();
-        let mut sum_q = T::zero();
+        skip: usize,
+    ) -> ([T; L], [T; L], [T; L]) {
+        let mut force_x = [T::zero(); L];
+        let mut force_y = [T::zero(); L];
+        let mut sum_q = [T::zero(); L];
 
         let min_dist_sq = T::from_f64(MIN_DIST_SQ).unwrap();
 
-        stack.clear();
-        stack.push(0);
+        let mut i = 0;
+        while i < self.nodes.len() {
+            let node = &self.nodes[i];
 
-        while let Some(ni) = stack.pop() {
-            if ni == skip {
-                continue;
+            let mut dx = [T::zero(); L];
+            let mut dy = [T::zero(); L];
+            let mut dist_sq = [T::zero(); L];
+            for l in 0..L {
+                dx[l] = p_x[l] - node.com_x;
+                dy[l] = p_y[l] - node.com_y;
+                dist_sq[l] = dx[l] * dx[l] + dy[l] * dy[l];
             }
-            let node = &self.nodes[ni as usize];
 
-            let dx = p_x - node.com_x;
-            let dy = p_y - node.com_y;
-            let dist_sq = dx * dx + dy * dy;
-
-            if node.first_child == SENTINEL {
-                // Self / coincident exclusion.
-                if dist_sq <= min_dist_sq {
+            let mut mass = [node.mass; L];
+            if node.is_leaf(i) {
+                if i == skip {
+                    i += 1;
                     continue;
                 }
-            } else if self.level_width_sq[node.level as usize] >= theta_sq * dist_sq {
-                // Cell subtends too large an angle: descend.
-                for child in 0..node.child_count as u32 {
-                    stack.push(node.first_child + child);
+                for l in 0..L {
+                    if dist_sq[l] <= min_dist_sq {
+                        mass[l] = T::zero();
+                    }
                 }
-                continue;
+            } else {
+                let mut nearest = T::infinity();
+                for &d in &dist_sq {
+                    nearest = if d < nearest { d } else { nearest };
+                }
+                if node.width_sq >= theta_sq * nearest {
+                    i += 1;
+                    continue;
+                }
             }
 
-            // Summarise the cell by its centre of mass.
-            let q = (T::one() + dist_sq).recip();
-            let mass_q = node.mass * q;
-            sum_q = sum_q + mass_q;
-            let mult = mass_q * q;
-            force_x = force_x + mult * dx;
-            force_y = force_y + mult * dy;
+            for l in 0..L {
+                let q = T::one() / (T::one() + dist_sq[l]);
+                let mass_q = mass[l] * q;
+                sum_q[l] = sum_q[l] + mass_q;
+                force_x[l] = force_x[l] + mass_q * q * dx[l];
+                force_y[l] = force_y[l] + mass_q * q * dy[l];
+            }
+            i = node.next as usize;
         }
 
         (force_x, force_y, sum_q)
@@ -561,15 +645,13 @@ where
 
         out.par_iter_mut()
             .enumerate()
-            .filter(|(li, _)| self.nodes[*li].first_child == SENTINEL)
-            .for_each_init(
-                || Vec::with_capacity(TRAVERSAL_STACK_CAPACITY),
-                |stack, (li, slot)| {
-                    let leaf = &self.nodes[li];
-                    *slot =
-                        self.traverse_repulsive(leaf.com_x, leaf.com_y, theta_sq, li as u32, stack);
-                },
-            );
+            .filter(|(li, _)| self.nodes[*li].is_leaf(*li))
+            .for_each(|(li, slot)| {
+                let leaf = &self.nodes[li];
+                let (fx, fy, z) =
+                    self.traverse_repulsive(&[leaf.com_x], &[leaf.com_y], theta_sq, li);
+                *slot = (fx[0], fy[0], z[0]);
+            });
     }
 
     /// Repulsive force on point `i` from its leaf's precomputed force plus
@@ -631,7 +713,6 @@ where
     /// * `p_x` - X coordinate of the query point
     /// * `p_y` - Y coordinate of the query point
     /// * `theta` - Barnes-Hut opening parameter
-    /// * `stack` - Reusable traversal scratch (cleared here, capacity kept)
     ///
     /// ### Returns
     ///
@@ -640,41 +721,35 @@ where
     /// ### References
     ///
     /// Jacomy et al., PLoS ONE, 2014 (ForceAtlas2)
-    pub fn compute_fa2_repulsion(&self, p_x: T, p_y: T, theta: T, stack: &mut Vec<u32>) -> (T, T) {
+    pub fn compute_fa2_repulsion(&self, p_x: T, p_y: T, theta: T) -> (T, T) {
         let mut force_x = T::zero();
         let mut force_y = T::zero();
-
-        if self.nodes.is_empty() {
-            return (force_x, force_y);
-        }
 
         let theta_sq = theta * theta / T::from_f64(FA2_SIZE_FACTOR_SQ).unwrap();
         let min_dist_sq = T::from_f64(MIN_DIST_SQ).unwrap();
 
-        stack.clear();
-        stack.push(0);
-
-        while let Some(ni) = stack.pop() {
-            let node = &self.nodes[ni as usize];
+        let mut i = 0;
+        while i < self.nodes.len() {
+            let node = &self.nodes[i];
 
             let dx = p_x - node.com_x;
             let dy = p_y - node.com_y;
             let dist_sq = dx * dx + dy * dy;
 
-            if node.first_child == SENTINEL {
+            if node.is_leaf(i) {
                 if dist_sq <= min_dist_sq {
+                    i += 1;
                     continue;
                 }
-            } else if self.level_width_sq[node.level as usize] >= theta_sq * dist_sq {
-                for child in 0..node.child_count as u32 {
-                    stack.push(node.first_child + child);
-                }
+            } else if node.width_sq >= theta_sq * dist_sq {
+                i += 1;
                 continue;
             }
 
             let factor = node.mass / dist_sq;
             force_x = force_x + factor * dx;
             force_y = force_y + factor * dy;
+            i = node.next as usize;
         }
 
         (force_x, force_y)
@@ -735,7 +810,7 @@ mod tests {
         assert_relative_eq!(root.com_x, 1.0);
         assert_relative_eq!(root.com_y, 2.0);
         assert_relative_eq!(root.mass, 1.0);
-        assert_eq!(root.first_child, SENTINEL);
+        assert!(root.is_leaf(0));
     }
 
     #[test]
@@ -745,8 +820,8 @@ mod tests {
         assert_relative_eq!(root.mass, 2.0);
         assert_relative_eq!(root.com_x, 5.0);
         assert_relative_eq!(root.com_y, 5.0);
-        assert_ne!(root.first_child, SENTINEL);
-        assert_eq!(root.child_count, 2);
+        assert_eq!(root.next, 3);
+        assert!(tree.nodes[1].is_leaf(1) && tree.nodes[2].is_leaf(2));
     }
 
     #[test]
@@ -755,7 +830,7 @@ mod tests {
         let tree = BarnesHutTree::new(&pos);
         assert_eq!(tree.nodes.len(), 1);
         assert_relative_eq!(tree.nodes[0].mass, 500.0);
-        assert_eq!(tree.nodes[0].first_child, SENTINEL);
+        assert!(tree.nodes[0].is_leaf(0));
     }
 
     #[test]
@@ -766,8 +841,9 @@ mod tests {
         let leaf_sum: f64 = tree
             .nodes
             .iter()
-            .filter(|n| n.first_child == SENTINEL)
-            .map(|n| n.mass)
+            .enumerate()
+            .filter(|(i, n)| n.is_leaf(*i))
+            .map(|(_, n)| n.mass)
             .sum();
         assert_relative_eq!(leaf_sum, 2_000.0);
     }
@@ -789,10 +865,9 @@ mod tests {
     fn test_no_self_interaction() {
         // A single point and a coincident cluster both yield zero force and
         // zero sum_q for a query at their position.
-        let mut stack = Vec::new();
         for pos in [vec![0.0f64, 0.0], vec![5.0f64; 8]] {
             let tree = BarnesHutTree::new(&pos);
-            let (fx, fy, sq) = tree.compute_repulsive_force(pos[0], pos[1], 0.5, &mut stack);
+            let (fx, fy, sq) = tree.compute_repulsive_force(pos[0], pos[1], 0.5);
             assert_relative_eq!(fx, 0.0);
             assert_relative_eq!(fy, 0.0);
             assert_relative_eq!(sq, 0.0);
@@ -802,9 +877,8 @@ mod tests {
     #[test]
     fn test_force_symmetry_two_points() {
         let tree = BarnesHutTree::new(&pos_from_tuples(&[(0.0, 0.0), (2.0, 0.0)]));
-        let mut stack = Vec::new();
-        let (fx0, fy0, _) = tree.compute_repulsive_force(0.0, 0.0, 0.5, &mut stack);
-        let (fx1, fy1, _) = tree.compute_repulsive_force(2.0, 0.0, 0.5, &mut stack);
+        let (fx0, fy0, _) = tree.compute_repulsive_force(0.0, 0.0, 0.5);
+        let (fx1, fy1, _) = tree.compute_repulsive_force(2.0, 0.0, 0.5);
         assert_relative_eq!(fx0, -fx1, epsilon = 1e-10);
         assert_relative_eq!(fy0, -fy1, epsilon = 1e-10);
         assert!(fx0 < 0.0, "Point 0 should be pushed left");
@@ -815,9 +889,8 @@ mod tests {
     fn test_force_magnitude_decreases_with_distance() {
         let close = BarnesHutTree::new(&pos_from_tuples(&[(0.0, 0.0), (1.0, 0.0)]));
         let far = BarnesHutTree::new(&pos_from_tuples(&[(0.0, 0.0), (10.0, 0.0)]));
-        let mut stack = Vec::new();
-        let (fx_close, _, _) = close.compute_repulsive_force(0.0, 0.0, 0.5, &mut stack);
-        let (fx_far, _, _) = far.compute_repulsive_force(0.0, 0.0, 0.5, &mut stack);
+        let (fx_close, _, _) = close.compute_repulsive_force(0.0, 0.0, 0.5);
+        let (fx_far, _, _) = far.compute_repulsive_force(0.0, 0.0, 0.5);
         assert!(fx_close.abs() > fx_far.abs());
     }
 
@@ -825,10 +898,8 @@ mod tests {
     fn test_theta_zero_matches_brute_force() {
         let pos = lcg_cloud(400, 23);
         let tree = BarnesHutTree::new(&pos);
-        let mut stack = Vec::new();
         for i in 0..400 {
-            let (fx, fy, sq) =
-                tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.0, &mut stack);
+            let (fx, fy, sq) = tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.0);
             let (bx, by, bq) = brute_force(&pos, i);
             assert_relative_eq!(fx, bx, epsilon = 1e-9);
             assert_relative_eq!(fy, by, epsilon = 1e-9);
@@ -837,15 +908,56 @@ mod tests {
     }
 
     #[test]
+    fn test_all_forces_theta_zero_matches_brute_force() {
+        // 403 leaves a short last packet
+        let pos = lcg_cloud(403, 23);
+        let mut tree = BarnesHutTree::new(&pos);
+        let mut out = vec![(0.0, 0.0, 0.0); 403];
+        tree.compute_all_repulsive_forces(&pos, 0.0, &mut out);
+        for (i, &(fx, fy, sq)) in out.iter().enumerate() {
+            let (bx, by, bq) = brute_force(&pos, i);
+            assert_relative_eq!(fx, bx, epsilon = 1e-9);
+            assert_relative_eq!(fy, by, epsilon = 1e-9);
+            assert_relative_eq!(sq, bq, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_all_forces_no_worse_than_single() {
+        let n = 2_000;
+        let pos: Vec<f64> = lcg_cloud(n, 11).iter().map(|v| v * 50.0).collect();
+        let mut tree = BarnesHutTree::new(&pos);
+        let mut out = vec![(0.0, 0.0, 0.0); n];
+        tree.compute_all_repulsive_forces(&pos, 0.5, &mut out);
+        let (mut err_all, mut err_one) = (0.0, 0.0);
+        for (i, all) in out.iter().enumerate() {
+            let one = tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.5);
+            let (bx, by, _) = brute_force(&pos, i);
+            err_all += (all.0 - bx).powi(2) + (all.1 - by).powi(2);
+            err_one += (one.0 - bx).powi(2) + (one.1 - by).powi(2);
+        }
+        assert!(
+            err_all <= err_one,
+            "packets {err_all:.3e}, single {err_one:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_all_forces_coincident_points() {
+        let pos = vec![5.0f64; 20];
+        let mut tree = BarnesHutTree::new(&pos);
+        let mut out = vec![(1.0, 1.0, 1.0); 10];
+        tree.compute_all_repulsive_forces(&pos, 0.5, &mut out);
+        assert!(out.iter().all(|&f| f == (0.0, 0.0, 0.0)));
+    }
+
+    #[test]
     fn test_barnes_hut_approximation_reasonable() {
         let pos = lcg_cloud(1_000, 42);
         let tree = BarnesHutTree::new(&pos);
-        let mut stack = Vec::new();
         for i in (0..1_000).step_by(97) {
-            let (_, _, sq_exact) =
-                tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.0, &mut stack);
-            let (_, _, sq_approx) =
-                tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.5, &mut stack);
+            let (_, _, sq_exact) = tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.0);
+            let (_, _, sq_approx) = tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.5);
             assert!((sq_approx / sq_exact - 1.0).abs() < 0.05);
         }
     }
@@ -858,13 +970,11 @@ mod tests {
             vec![(0.0, 0.0), (1e-8, 1e-8), (100.0, 100.0)],
             vec![(1e6, 1e6), (1e6 + 1.0, 1e6)],
         ];
-        let mut stack = Vec::new();
         for pts in &configs {
             let pos = pos_from_tuples(pts);
             let tree = BarnesHutTree::new(&pos);
             for i in 0..pts.len() {
-                let (fx, fy, sq) =
-                    tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.5, &mut stack);
+                let (fx, fy, sq) = tree.compute_repulsive_force(pos[2 * i], pos[2 * i + 1], 0.5);
                 assert!(fx.is_finite() && fy.is_finite() && sq.is_finite());
                 assert!(sq >= 0.0);
             }
@@ -874,8 +984,7 @@ mod tests {
     #[test]
     fn test_empty_input() {
         let tree = BarnesHutTree::<f64>::new(&[]);
-        let mut stack = Vec::new();
-        let (fx, fy, sq) = tree.compute_repulsive_force(0.0, 0.0, 0.5, &mut stack);
+        let (fx, fy, sq) = tree.compute_repulsive_force(0.0, 0.0, 0.5);
         assert_eq!((fx, fy, sq), (0.0, 0.0, 0.0));
     }
 
@@ -886,10 +995,9 @@ mod tests {
         let mut reused = BarnesHutTree::new(&a);
         reused.rebuild(&b, None);
         let fresh = BarnesHutTree::new(&b);
-        let mut stack = Vec::new();
         for i in (0..800).step_by(53) {
-            let r = reused.compute_repulsive_force(b[2 * i], b[2 * i + 1], 0.5, &mut stack);
-            let f = fresh.compute_repulsive_force(b[2 * i], b[2 * i + 1], 0.5, &mut stack);
+            let r = reused.compute_repulsive_force(b[2 * i], b[2 * i + 1], 0.5);
+            let f = fresh.compute_repulsive_force(b[2 * i], b[2 * i + 1], 0.5);
             assert_eq!(r, f);
         }
     }
@@ -900,9 +1008,8 @@ mod tests {
         let masses: Vec<f64> = (0..400).map(|i| 1.0 + (i % 7) as f64).collect();
         let mut tree = BarnesHutTree::empty();
         tree.rebuild(&pos, Some(&masses));
-        let mut stack = Vec::new();
         for i in 0..400 {
-            let (fx, fy) = tree.compute_fa2_repulsion(pos[2 * i], pos[2 * i + 1], 0.0, &mut stack);
+            let (fx, fy) = tree.compute_fa2_repulsion(pos[2 * i], pos[2 * i + 1], 0.0);
             let (mut bx, mut by) = (0.0, 0.0);
             for j in 0..400 {
                 let dx = pos[2 * i] - pos[2 * j];
@@ -936,11 +1043,10 @@ mod tests {
         let masses: Vec<f64> = (0..n).map(|i| 1.0 + (i % 11) as f64).collect();
         let mut tree = BarnesHutTree::empty();
         tree.rebuild(&pos, Some(&masses));
-        let mut stack = Vec::new();
         let (mut num, mut den) = (0.0, 0.0);
         for i in 0..n {
-            let (ex, ey) = tree.compute_fa2_repulsion(pos[2 * i], pos[2 * i + 1], 0.0, &mut stack);
-            let (ax, ay) = tree.compute_fa2_repulsion(pos[2 * i], pos[2 * i + 1], 1.2, &mut stack);
+            let (ex, ey) = tree.compute_fa2_repulsion(pos[2 * i], pos[2 * i + 1], 0.0);
+            let (ax, ay) = tree.compute_fa2_repulsion(pos[2 * i], pos[2 * i + 1], 1.2);
             num += (ax - ex).powi(2) + (ay - ey).powi(2);
             den += ex * ex + ey * ey;
         }
@@ -983,7 +1089,7 @@ mod tests {
         tree.compute_leaf_forces(0.0, &mut leaf_forces);
 
         let leaves: Vec<usize> = (0..tree.nodes.len())
-            .filter(|&li| tree.nodes[li].first_child == SENTINEL)
+            .filter(|&li| tree.nodes[li].is_leaf(li))
             .collect();
         assert!(leaves.iter().all(|&li| tree.nodes[li].mass > 1.0));
 

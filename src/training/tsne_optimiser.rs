@@ -791,17 +791,7 @@ fn optimise_bh_tsne_impl<T>(
                 *slot = bh_tree.point_force_from_leaf(i, pos[2 * i], pos[2 * i + 1], &leaf_forces);
             });
         } else {
-            rep_forces.par_iter_mut().enumerate().for_each_init(
-                || Vec::with_capacity(128),
-                |stack, (i, slot)| {
-                    *slot = bh_tree.compute_repulsive_force(
-                        pos[2 * i],
-                        pos[2 * i + 1],
-                        params.theta,
-                        stack,
-                    );
-                },
-            );
+            bh_tree.compute_all_repulsive_forces(&pos, params.theta, &mut rep_forces);
         }
 
         // global normalisation constant, accumulated in f64 (to avoid weirdness)

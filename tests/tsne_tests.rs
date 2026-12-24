@@ -350,11 +350,8 @@ fn tsne_integration_04_barnes_hut_tree() {
     let mut nan_count = 0;
     let mut inf_count = 0;
 
-    let mut stack: Vec<u32> = Vec::with_capacity(128);
-
     for i in 0..n {
-        let (fx, fy, sum_q) =
-            tree.compute_repulsive_force(embd[2 * i], embd[2 * i + 1], 0.5, &mut stack);
+        let (fx, fy, sum_q) = tree.compute_repulsive_force(embd[2 * i], embd[2 * i + 1], 0.5);
 
         if fx.is_nan() || fy.is_nan() || sum_q.is_nan() {
             nan_count += 1;
@@ -374,10 +371,8 @@ fn tsne_integration_04_barnes_hut_tree() {
     assert!(total_sum_q > 0.0, "Total sum_q should be positive");
 
     // Compare exact vs approximate for point 0
-    let (fx_exact, fy_exact, sq_exact) =
-        tree.compute_repulsive_force(embd[0], embd[1], 0.0, &mut stack);
-    let (fx_approx, fy_approx, sq_approx) =
-        tree.compute_repulsive_force(embd[0], embd[1], 0.5, &mut stack);
+    let (fx_exact, fy_exact, sq_exact) = tree.compute_repulsive_force(embd[0], embd[1], 0.0);
+    let (fx_approx, fy_approx, sq_approx) = tree.compute_repulsive_force(embd[0], embd[1], 0.5);
 
     println!("\nPoint 0 forces:");
     println!(

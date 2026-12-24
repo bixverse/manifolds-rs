@@ -429,58 +429,55 @@ where
 
         tree.rebuild(&pos, Some(&masses));
 
-        force.par_chunks_mut(2).enumerate().for_each_init(
-            || Vec::with_capacity(128),
-            |stack, (i, f)| {
-                let px = pos[2 * i];
-                let py = pos[2 * i + 1];
-                let m = masses[i];
+        force.par_chunks_mut(2).enumerate().for_each(|(i, f)| {
+            let px = pos[2 * i];
+            let py = pos[2 * i + 1];
+            let m = masses[i];
 
-                let (rx, ry) = tree.compute_fa2_repulsion(px, py, theta, stack);
-                let mut fx = kr * m * rx;
-                let mut fy = kr * m * ry;
+            let (rx, ry) = tree.compute_fa2_repulsion(px, py, theta);
+            let mut fx = kr * m * rx;
+            let mut fy = kr * m * ry;
 
-                if params.strong_gravity {
-                    let g = kr * m * gravity;
+            if params.strong_gravity {
+                let g = kr * m * gravity;
+                fx -= px * g;
+                fy -= py * g;
+            } else {
+                let d = (px * px + py * py).sqrt();
+                if d > T::zero() {
+                    let g = m * gravity / d;
                     fx -= px * g;
                     fy -= py * g;
-                } else {
-                    let d = (px * px + py * py).sqrt();
+                }
+            }
+
+            let att_scale = if params.dissuade_hubs {
+                -att_coef / m
+            } else {
+                -att_coef
+            };
+            let mut ax = T::zero();
+            let mut ay = T::zero();
+            for &(j, e) in &adj[i] {
+                let dx = px - pos[2 * j];
+                let dy = py - pos[2 * j + 1];
+                let w = if params.lin_log {
+                    let d = (dx * dx + dy * dy).sqrt();
                     if d > T::zero() {
-                        let g = m * gravity / d;
-                        fx -= px * g;
-                        fy -= py * g;
-                    }
-                }
-
-                let att_scale = if params.dissuade_hubs {
-                    -att_coef / m
-                } else {
-                    -att_coef
-                };
-                let mut ax = T::zero();
-                let mut ay = T::zero();
-                for &(j, e) in &adj[i] {
-                    let dx = px - pos[2 * j];
-                    let dy = py - pos[2 * j + 1];
-                    let w = if params.lin_log {
-                        let d = (dx * dx + dy * dy).sqrt();
-                        if d > T::zero() {
-                            e * d.ln_1p() / d
-                        } else {
-                            T::zero()
-                        }
+                        e * d.ln_1p() / d
                     } else {
-                        e
-                    };
-                    ax += dx * w;
-                    ay += dy * w;
-                }
+                        T::zero()
+                    }
+                } else {
+                    e
+                };
+                ax += dx * w;
+                ay += dy * w;
+            }
 
-                f[0] = fx + ax * att_scale;
-                f[1] = fy + ay * att_scale;
-            },
-        );
+            f[0] = fx + ax * att_scale;
+            f[1] = fy + ay * att_scale;
+        });
 
         // parallel fill, sequential sum: a rayon float reduce is not
         // reproducible across runs.
