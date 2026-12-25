@@ -10,6 +10,10 @@
 
 ::: manifolds_rs.DREAMS
 
+::: manifolds_rs.AnchorTSNE
+
+::: manifolds_rs.AnchorUMAP
+
 ::: manifolds_rs.PHATE
 
 ::: manifolds_rs.PaCMAP

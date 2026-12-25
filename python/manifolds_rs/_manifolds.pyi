@@ -112,6 +112,25 @@ def dreams(
     seed: int = ...,
     verbose: int = ...,
 ) -> np.ndarray: ...
+def anchor_tsne(
+    x: np.ndarray,
+    params: dict[str, Any],
+    *,
+    approx: str = ...,
+    knn_indices: np.ndarray | None = ...,
+    knn_distances: np.ndarray | None = ...,
+    seed: int = ...,
+    verbose: int = ...,
+) -> np.ndarray: ...
+def anchor_umap(
+    x: np.ndarray,
+    params: dict[str, Any],
+    *,
+    knn_indices: np.ndarray | None = ...,
+    knn_distances: np.ndarray | None = ...,
+    seed: int = ...,
+    verbose: int = ...,
+) -> np.ndarray: ...
 def phate(
     x: np.ndarray,
     params: dict[str, Any],

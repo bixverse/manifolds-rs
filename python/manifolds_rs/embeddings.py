@@ -19,6 +19,8 @@ from beartype import beartype
 from . import _manifolds as _core
 from ._base import BaseEmbedding, ReferenceEmbedding
 from ._params import (
+    ANCHOR_TSNE_APPROX,
+    ANCHOR_UMAP_OPTIMISERS,
     ANN_CPU,
     FA2_APPROX,
     INITS,
@@ -37,6 +39,7 @@ from ._params import (
     UMAP_OPTIMISERS,
     DensParams,
     Fa2Optim,
+    LmcParams,
     NcvisOptim,
     NeighbourParams,
     PacmapOptim,
@@ -279,6 +282,7 @@ class TSNE(BaseEmbedding):
 
     _FN: ClassVar[Callable[..., Any]] = _core.tsne
     _EXTRA: ClassVar[tuple[str, ...]] = ("approx",)
+    _APPROX: ClassVar[frozenset[str]] = TSNE_APPROX
 
     @beartype
     def __init__(
@@ -314,7 +318,7 @@ class TSNE(BaseEmbedding):
         self.optim_params = optim_params
 
     def _params(self, n_samples: int) -> dict[str, Any]:
-        check_choice(self.approx, TSNE_APPROX, name="approx")
+        check_choice(self.approx, self._APPROX, name="approx")
         return {
             "n_dim": self.n_components,
             "perplexity": float(self.perplexity),
@@ -467,6 +471,156 @@ class DREAMS(ReferenceEmbedding):
             "optim_params": merge(
                 self.optim_params, n_epochs=self.n_epochs, lr=self.learning_rate
             ),
+        }
+
+
+class AnchorTSNE(TSNE):
+    """t-SNE that also preserves the order of large distances.
+
+    Plain t-SNE is free to place clusters anywhere. This adds a term that
+    raises the correlation between embedding distances and the ranks of the
+    data distances, measured from every point to a small set of random
+    landmarks, so clusters that are close in the data tend to be close in the
+    embedding. Unlike `DREAMS` it pulls towards no particular layout. The data
+    distances carry batch effects like any other distance in that space.
+
+    Args:
+        weight: Weight of the distance-correlation term. Larger values buy
+            global structure with local structure. ``0`` is plain t-SNE at this
+            class's learning rate.
+        learning_rate: ``None`` applies ``max(N, 200)``, higher than in `TSNE`:
+            the map stays too small for the term otherwise.
+        approx: ``"fft_spline"``, ``"fft"`` or ``"fft_3k"``. The Barnes-Hut
+            optimisers do not have the term.
+        metric: As `TSNE`. The term ranks cosine distances under ``"cosine"``
+            and Euclidean ones under anything else.
+        lmc_params: Remaining knobs of the term. See `LmcParams`.
+
+    Everything else is as `TSNE`.
+    """
+
+    _FN: ClassVar[Callable[..., Any]] = _core.anchor_tsne
+    _APPROX: ClassVar[frozenset[str]] = ANCHOR_TSNE_APPROX
+
+    @beartype
+    def __init__(
+        self,
+        n_components: int = 2,
+        perplexity: int | float = 30.0,
+        metric: str = "euclidean",
+        weight: int | float = 0.01,
+        n_epochs: int = 1000,
+        learning_rate: int | float | None = None,
+        init: str = "pca",
+        ann: str = "ivf",
+        approx: str = "fft_spline",
+        randomised: bool = True,
+        init_range: int | float | None = None,
+        seed: int = 42,
+        verbose: int = 0,
+        nn_params: NeighbourParams | None = None,
+        optim_params: TsneOptim | None = None,
+        lmc_params: LmcParams | None = None,
+    ) -> None:
+        super().__init__(
+            n_components=n_components,
+            perplexity=perplexity,
+            metric=metric,
+            n_epochs=n_epochs,
+            learning_rate=learning_rate,
+            init=init,
+            ann=ann,
+            approx=approx,
+            randomised=randomised,
+            init_range=init_range,
+            seed=seed,
+            verbose=verbose,
+            nn_params=nn_params,
+            optim_params=optim_params,
+        )
+        self.weight = weight
+        self.lmc_params = lmc_params
+
+    def _params(self, n_samples: int) -> dict[str, Any]:
+        return {
+            **super()._params(n_samples),
+            "weight": self.weight,
+            "lmc_params": merge(self.lmc_params),
+        }
+
+
+class AnchorUMAP(UMAP):
+    """UMAP that also preserves the order of large distances.
+
+    The same term as `AnchorTSNE`, applied to UMAP. It acts early in the run
+    only and then leaves plain UMAP to separate the clusters, so it is a milder
+    correction: prefer `AnchorTSNE` when global distances matter most. 2D only.
+
+    Args:
+        weight: Weight of the distance-correlation term. Not on the scale of
+            the `AnchorTSNE` one. ``0`` is plain UMAP with the same optimiser.
+        optimiser: ``"ibumap"``, ``"ibumap_moments"`` or ``"adam_parallel"``.
+            The others do not have the term.
+        metric: As `UMAP`. The term ranks cosine distances under ``"cosine"``
+            and Euclidean ones under anything else.
+        lmc_params: Remaining knobs of the term. See `LmcParams`.
+
+    Everything else is as `UMAP`.
+    """
+
+    _FN: ClassVar[Callable[..., Any]] = _core.anchor_umap
+    _OPTIMISERS: ClassVar[frozenset[str]] = ANCHOR_UMAP_OPTIMISERS
+
+    @beartype
+    def __init__(
+        self,
+        n_components: int = 2,
+        n_neighbors: int = 15,
+        metric: str = "euclidean",
+        min_dist: int | float = 0.5,
+        spread: int | float = 1.0,
+        weight: int | float = 0.2,
+        n_epochs: int | None = None,
+        learning_rate: int | float = 1.0,
+        init: str = "spectral",
+        ann: str = "nndescent",
+        optimiser: str = "ibumap",
+        randomised: bool = False,
+        init_range: int | float | None = None,
+        seed: int = 42,
+        verbose: int = 0,
+        nn_params: NeighbourParams | None = None,
+        graph_params: UmapGraph | None = None,
+        optim_params: UmapOptim | None = None,
+        lmc_params: LmcParams | None = None,
+    ) -> None:
+        super().__init__(
+            n_components=n_components,
+            n_neighbors=n_neighbors,
+            metric=metric,
+            min_dist=min_dist,
+            spread=spread,
+            n_epochs=n_epochs,
+            learning_rate=learning_rate,
+            init=init,
+            ann=ann,
+            optimiser=optimiser,
+            randomised=randomised,
+            init_range=init_range,
+            seed=seed,
+            verbose=verbose,
+            nn_params=nn_params,
+            graph_params=graph_params,
+            optim_params=optim_params,
+        )
+        self.weight = weight
+        self.lmc_params = lmc_params
+
+    def _params(self, n_samples: int) -> dict[str, Any]:
+        return {
+            **super()._params(n_samples),
+            "weight": self.weight,
+            "lmc_params": merge(self.lmc_params),
         }
 
 

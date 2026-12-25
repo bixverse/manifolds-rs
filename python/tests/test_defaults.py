@@ -27,6 +27,8 @@ CASES = [
     ("TSNE", mf.TSNE, core.tsne),
     ("DensNE", mf.DensNE, core.densne),
     ("DREAMS", mf.DREAMS, core.dreams),
+    ("AnchorTSNE", mf.AnchorTSNE, core.anchor_tsne),
+    ("AnchorUMAP", mf.AnchorUMAP, core.anchor_umap),
     ("PHATE", mf.PHATE, core.phate),
     ("PaCMAP", mf.PaCMAP, core.pacmap),
     ("LocalMAP", mf.LocalMAP, core.localmap),

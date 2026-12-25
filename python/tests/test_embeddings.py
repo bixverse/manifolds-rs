@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 from conftest import cpu_estimators, fast, reproducible
@@ -232,3 +234,54 @@ def test_int_perplexity_matches_float(cls: type[BaseEmbedding], X: np.ndarray) -
     as_int = fast(cls, perplexity=20).fit_transform(X)
     as_float = fast(cls, perplexity=20.0).fit_transform(X)
     assert np.array_equal(as_int, as_float)
+
+
+def anchor_run(cls: type[BaseEmbedding], X: np.ndarray, **kwargs: Any) -> np.ndarray:
+    """An anchor run in which the term is live from the first epoch."""
+    if cls is mf.AnchorTSNE:
+        kwargs.setdefault("optim_params", mf.TsneOptim(early_exag_iter=0))
+    return fast(cls, **kwargs).fit_transform(X)
+
+
+@pytest.mark.parametrize("cls", [mf.AnchorTSNE, mf.AnchorUMAP])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"weight": 0.0},
+        {"lmc_params": mf.LmcParams(end=0.1)},
+        {"lmc_params": mf.LmcParams(fade=0.0)},
+        {"lmc_params": mf.LmcParams(n_landmarks=8)},
+        {"lmc_params": mf.LmcParams(refresh=1)},
+    ],
+)
+def test_anchor_knobs_reach_the_core(
+    cls: type[BaseEmbedding], kwargs: dict[str, Any], X: np.ndarray
+) -> None:
+    assert not np.array_equal(anchor_run(cls, X), anchor_run(cls, X, **kwargs))
+
+
+def test_anchor_weight_zero_recovers_the_plain_optimiser(X: np.ndarray) -> None:
+    tsne = fast(mf.TSNE, approx="fft_spline", learning_rate=X.shape[0])
+    umap = fast(mf.UMAP, optimiser="ibumap")
+    assert np.array_equal(anchor_run(mf.AnchorUMAP, X, weight=0), umap.fit_transform(X))
+    assert np.array_equal(
+        fast(mf.AnchorTSNE, weight=0).fit_transform(X), tsne.fit_transform(X)
+    )
+
+
+@pytest.mark.parametrize(
+    ("cls", "kwargs"),
+    [
+        (mf.AnchorTSNE, {"approx": "barnes_hut"}),
+        (mf.AnchorTSNE, {"weight": -1.0}),
+        (mf.AnchorTSNE, {"lmc_params": mf.LmcParams(end=2.0)}),
+        (mf.AnchorUMAP, {"optimiser": "sgd"}),
+        (mf.AnchorUMAP, {"n_components": 3}),
+        (mf.AnchorUMAP, {"lmc_params": mf.LmcParams(n_landmarks=0)}),
+    ],
+)
+def test_anchor_refuses_unsupported_input(
+    cls: type[BaseEmbedding], kwargs: dict[str, Any], X: np.ndarray
+) -> None:
+    with pytest.raises(ValueError):
+        fast(cls, **kwargs).fit_transform(X)

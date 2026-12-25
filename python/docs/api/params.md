@@ -21,4 +21,6 @@ at `None` is not sent, and the crate's default applies.
 
 ::: manifolds_rs.DensParams
 
+::: manifolds_rs.LmcParams
+
 ::: manifolds_rs.PhateDiffusion

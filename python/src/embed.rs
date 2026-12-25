@@ -225,6 +225,91 @@ pub fn dreams<'py>(
     )
 }
 
+/// t-SNE with a landmark distance-correlation term.
+///
+/// ### Params
+///
+/// * `x` - Samples by features, C-contiguous float32 or float64.
+/// * `params` - Parameters, as built by the Python layer. See
+///   [`crate::params::anchor_tsne`].
+/// * `approx` - Repulsive-force approximation: `"fft"`, `"fft_3k"` or
+///   `"fft_spline"`. See [`tsne`].
+/// * `knn_indices` - Optional `(n, k)` precomputed neighbour indices.
+/// * `knn_distances` - Optional `(n, k)` distances, same dtype as `x`.
+/// * `seed` - Fixes the initialisation and the landmarks.
+/// * `verbose` - `0` silent, `1` normal, `2` detailed.
+///
+/// ### Returns
+///
+/// The embedding as an `(n_samples, 2)` array of the input's float type.
+#[pyfunction]
+#[pyo3(signature = (x, params, *, approx = "fft_spline", knn_indices = None, knn_distances = None, seed = 42, verbose = 0))]
+#[allow(clippy::too_many_arguments)]
+pub fn anchor_tsne<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    params: &Bound<'py, PyDict>,
+    approx: &str,
+    knn_indices: Option<&Bound<'py, PyAny>>,
+    knn_distances: Option<&Bound<'py, PyAny>>,
+    seed: usize,
+    verbose: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    embed_dispatch!(
+        py,
+        x,
+        params,
+        knn_indices,
+        knn_distances,
+        anchor_tsne,
+        |data, n, dim, p, knn| manifolds_rs::anchor_tsne(
+            (data, n, dim),
+            knn,
+            p,
+            approx,
+            seed,
+            verbose
+        )
+    )
+}
+
+/// UMAP with a landmark distance-correlation term.
+///
+/// ### Params
+///
+/// * `x` - Samples by features, C-contiguous float32 or float64.
+/// * `params` - Parameters, as built by the Python layer. See
+///   [`crate::params::anchor_umap`].
+/// * `knn_indices` - Optional `(n, k)` precomputed neighbour indices.
+/// * `knn_distances` - Optional `(n, k)` distances, same dtype as `x`.
+/// * `seed` - Fixes the initialisation, the landmarks and the negative sampling.
+/// * `verbose` - `0` silent, `1` normal, `2` detailed.
+///
+/// ### Returns
+///
+/// The embedding as an `(n_samples, 2)` array of the input's float type.
+#[pyfunction]
+#[pyo3(signature = (x, params, *, knn_indices = None, knn_distances = None, seed = 42, verbose = 0))]
+pub fn anchor_umap<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    params: &Bound<'py, PyDict>,
+    knn_indices: Option<&Bound<'py, PyAny>>,
+    knn_distances: Option<&Bound<'py, PyAny>>,
+    seed: usize,
+    verbose: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    embed_dispatch!(
+        py,
+        x,
+        params,
+        knn_indices,
+        knn_distances,
+        anchor_umap,
+        |data, n, dim, p, knn| manifolds_rs::anchor_umap((data, n, dim), knn, p, seed, verbose)
+    )
+}
+
 /// Potential of heat diffusion for affinity-based transition embedding.
 ///
 /// ### Params

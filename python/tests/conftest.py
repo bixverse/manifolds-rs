@@ -54,6 +54,8 @@ def cpu_estimators() -> list[tuple[str, type[BaseEmbedding]]]:
         ("DensMAP", mf.DensMAP),
         ("TSNE", mf.TSNE),
         ("DensNE", mf.DensNE),
+        ("AnchorTSNE", mf.AnchorTSNE),
+        ("AnchorUMAP", mf.AnchorUMAP),
         ("PHATE", mf.PHATE),
         ("PaCMAP", mf.PaCMAP),
         ("LocalMAP", mf.LocalMAP),

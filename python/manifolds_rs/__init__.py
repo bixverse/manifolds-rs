@@ -1,9 +1,9 @@
 """Dimensionality reduction for single-cell and computational biology, in Rust.
 
-UMAP, densMAP, t-SNE, den-SNE, DREAMS, PHATE, PaCMAP, LocalMAP, diffusion maps,
-ForceAtlas2 and NCVis behind one estimator surface. UMAP, densMAP, t-SNE, DREAMS
-and PHATE have GPU variants, where the neighbour search and parts of the
-optimiser move to the device.
+UMAP, densMAP, anchor UMAP, t-SNE, den-SNE, DREAMS, anchor t-SNE, PHATE, PaCMAP,
+LocalMAP, diffusion maps, ForceAtlas2 and NCVis behind one estimator surface.
+UMAP, densMAP, t-SNE, DREAMS and PHATE have GPU variants, where the neighbour
+search and parts of the optimiser move to the device.
 
     >>> import manifolds_rs as mf
     >>> X, labels = mf.datasets.clustered(20_000, dim=50, n_clusters=12)
@@ -56,6 +56,7 @@ from ._manifolds import (
 from ._params import (
     DensParams,
     Fa2Optim,
+    LmcParams,
     NcvisOptim,
     NeighbourParams,
     NeighbourParamsGpu,
@@ -70,6 +71,8 @@ from .embeddings import (
     PHATE,
     TSNE,
     UMAP,
+    AnchorTSNE,
+    AnchorUMAP,
     DensMAP,
     DensNE,
     DiffusionMaps,
@@ -85,6 +88,8 @@ __all__ = [
     "PHATE",
     "TSNE",
     "UMAP",
+    "AnchorTSNE",
+    "AnchorUMAP",
     "BaseEmbedding",
     "ConvergenceError",
     "DensMAP",
@@ -93,6 +98,7 @@ __all__ = [
     "DiffusionMaps",
     "Fa2Optim",
     "ForceAtlas2",
+    "LmcParams",
     "LocalMAP",
     "ManifoldsRsError",
     "NCVis",
