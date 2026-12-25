@@ -168,7 +168,7 @@ panels(
 # ## The repulsion approximations
 #
 # The attractive forces only run over the kNN graph and are cheap. The
-# repulsion runs over all pairs and is where the time goes. Four ways to
+# repulsion runs over all pairs and is where the time goes. Five ways to
 # approximate it, picked with `approx`:
 #
 # - `"barnes_hut"` (default, alias `"bh"`): a quadtree, `O(N log N)`.
@@ -184,16 +184,21 @@ panels(
 #   convolve it with three kernels (`q`, `q^2 dx` and `q^2 dy`), which hands
 #   you the normalisation and the forces directly. One forward and three
 #   inverse transforms per epoch instead of four and four.
+# - `"fft_spline"`: the one to pick on larger data. Unit charges again, spread
+#   with cubic B-splines. One convolution gives you the potential and the
+#   forces are its gradient, read off the same splines. Splines are smooth
+#   across grid cells where the interpolation above has kinks, and the KL
+#   divergence ends up level with Barnes-Hut.
 
 # %%
 approx = {
     name: mf.TSNE(perplexity=30.0, approx=name).fit_transform(X_clust)
-    for name in ("barnes_hut", "bh_qd", "fft", "fft_3k")
+    for name in ("barnes_hut", "bh_qd", "fft", "fft_3k", "fft_spline")
 }
 panels(approx, y_clust)
 
 # %% [markdown]
-# Same picture four times. On large data you may see the clusters stop being
+# Same picture five times. On large data you may see the clusters stop being
 # islands and relax into a gapless disc, tiled into Voronoi-like cells. That is
 # not a convergence failure. The main phase runs at an exaggeration of 1, and
 # at high point density the equilibrium of that setting is space filling. Set
@@ -442,13 +447,14 @@ bench(mf.datasets.clustered(5_000)[0], ["barnes_hut", "bh_qd"], ["bh"])
 # %%
 bench(
     mf.datasets.clustered(75_000)[0],
-    ["barnes_hut", "bh_qd", "fft", "fft_3k"],
+    ["barnes_hut", "bh_qd", "fft", "fft_3k", "fft_spline"],
     ["fft"],
 )
 
 # %% [markdown]
-# On 5k points Barnes-Hut is close to an order of magnitude ahead of openTSNE.
+# On 5k points Barnes-Hut is more than an order of magnitude ahead of openTSNE.
 # The neighbour search, the affinities and the optimisation all run in Rust,
-# with no round trips through Python. At 75k plain Barnes-Hut starts to hurt,
-# and the quick-and-dirty tree keeps up with both FFT versions. If you like
+# with no round trips through Python. At 75k plain Barnes-Hut takes twice as
+# long as `"fft_spline"`, and only the quick-and-dirty tree keeps up with the
+# splines, at a worse KL divergence. If you like
 # t-SNE but thought it was too slow, this is for you.

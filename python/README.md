@@ -51,7 +51,7 @@ requirement.
 | --- | --- |
 | `UMAP` | The default choice. Local structure, decent global structure from the spectral init. |
 | `DensMAP` | UMAP with relative density preserved, so a dense region stays dense. |
-| `TSNE` | Local structure above all else. Barnes-Hut, the faster quick-and-dirty `approx="qd"`, or FFT-interpolated `approx="fft"` / `"fft_3k"` for large N. 2-D only. |
+| `TSNE` | Local structure above all else. Barnes-Hut, the faster quick-and-dirty `approx="qd"`, or `approx="fft_spline"`, an FFT repulsion and the one to pick from 10k points (`"fft_3k"` and `"fft"` are the older ones). 2-D only. |
 | `DensNE` | t-SNE with the same density correction. |
 | `DREAMS` | t-SNE pulled towards a global reference (PCA, or any layout you pass), so the clusters keep a sensible arrangement. |
 | `PHATE` | Continuous structure. Trajectories and branch points survive this. |
@@ -60,7 +60,7 @@ requirement.
 | `DiffusionMaps` | The spectral embedding PHATE is built on. |
 | `ForceAtlas2` | Gephi's force-directed layout on the kNN graph, as in scanpy's `draw_graph`. 2-D only. |
 | `NCVis` | Noise-contrastive layout on the unweighted kNN graph from a PCA start (`init="ncvis"` for the original one). t-SNE-like clusters, cheap, keeps the PCA arrangement. Hogwild, so reproducible only on one thread. |
-| `UMAPGpu`, `DensMAPGpu`, `TSNEGpu`, `DREAMSGpu`, `PHATEGpu` | The same, with the neighbour search on the device. `TSNEGpu(approx="fft_3k_gpu")` runs the optimiser there too, `PHATEGpu` the spectral landmark selection. |
+| `UMAPGpu`, `DensMAPGpu`, `TSNEGpu`, `DREAMSGpu`, `PHATEGpu` | The same, with the neighbour search on the device. `TSNEGpu(approx="fft_spline_gpu")` runs the optimiser there too, `PHATEGpu` the spectral landmark selection. |
 
 ## AnnData
 
@@ -127,8 +127,8 @@ operation the old ones went through.
 float32 in, float32 out; float64 in, float64 out. Anything else is promoted to
 float64 rather than narrowed. The neighbour search runs in float32 on every backend
 bar `"exhaustive"`, while PCA initialisation and the randomised SVDs always run in
-float64. The GPU estimators cast to float32 at any size, and the `"fft_3k_mlx"`
-t-SNE optimiser runs in float32 on the device.
+float64. The GPU estimators cast to float32 at any size, and the MLX
+t-SNE optimisers run in float32 on the device.
 
 ## What is not in the wheel
 

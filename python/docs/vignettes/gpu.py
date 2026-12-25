@@ -71,9 +71,11 @@ mf.gpu_available()
 #   correlation statistics can accumulate in float64. Neither the 0.6 Adam nor
 #   ibUMAP has a density term, so `DensMAPGpu` refuses all their names.
 # - `TSNEGpu` and `DREAMSGpu`: the neighbour search always. With
-#   `approx="fft_3k_gpu"` the whole optimisation stays on the device too: the
-#   three-kernel FFT repulsion, with the embedding resident between epochs. The
-#   other `approx` values run on the CPU after the GPU search.
+#   `approx="fft_spline_gpu"` or `"fft_3k_gpu"` the whole optimisation stays on
+#   the device too, with the embedding resident between epochs. The spline
+#   version is the more accurate one and the pick up to about 200k points,
+#   beyond that `"fft_3k_gpu"` is faster. The other `approx` values run on the
+#   CPU after the GPU search.
 # - `PHATEGpu`: the neighbour search and, with spectral landmarks, the
 #   randomised SVD and k-means of the landmark selection. Diffusion time,
 #   powering, MDS and interpolation stay on the CPU.
@@ -100,9 +102,12 @@ panels(
 # %%
 panels(
     {
-        "TSNE fft_3k": mf.TSNE(approx="fft_3k").fit_transform(X),
+        "TSNE fft_spline": mf.TSNE(approx="fft_spline").fit_transform(X),
+        "TSNEGpu fft_spline_gpu": mf.TSNEGpu(approx="fft_spline_gpu").fit_transform(X),
         "TSNEGpu fft_3k_gpu": mf.TSNEGpu(approx="fft_3k_gpu").fit_transform(X),
-        "DREAMSGpu fft_3k_gpu": mf.DREAMSGpu(approx="fft_3k_gpu").fit_transform(X),
+        "DREAMSGpu fft_spline_gpu": mf.DREAMSGpu(approx="fft_spline_gpu").fit_transform(
+            X
+        ),
     },
     y,
 )
@@ -138,7 +143,10 @@ runs = {
     "UMAPGpu ibumap_gpu": lambda: mf.UMAPGpu(optimiser="ibumap_gpu").fit_transform(
         X_big32
     ),
-    "TSNE fft_3k": lambda: mf.TSNE(approx="fft_3k").fit_transform(X_big32),
+    "TSNE fft_spline": lambda: mf.TSNE(approx="fft_spline").fit_transform(X_big32),
+    "TSNEGpu fft_spline_gpu": lambda: mf.TSNEGpu(approx="fft_spline_gpu").fit_transform(
+        X_big32
+    ),
     "TSNEGpu fft_3k_gpu": lambda: mf.TSNEGpu(approx="fft_3k_gpu").fit_transform(
         X_big32
     ),
@@ -151,9 +159,9 @@ pl.DataFrame(
 
 # %% [markdown]
 # Both sides get float32 input, so the CPU side is not paying for float64. On
-# the M1 Max these notebooks were executed on, the GPU is about three
-# times faster for t-SNE, 1.7 times for UMAP and 1.5 times for PHATE, whose
-# diffusion and MDS stay on the CPU. `"ibumap_gpu"` runs level with
+# the M1 Max these notebooks were executed on, the GPU is a bit more
+# than twice as fast for t-SNE, 1.6 times for UMAP and 1.5 times for PHATE, whose
+# diffusion and MDS stay on the CPU. `"ibumap_gpu"` runs just behind
 # `"adam_gpu"` at this size. Measure on your own data and hardware before
 # switching.
 
@@ -260,15 +268,15 @@ panels(
 # mf.UMAP(optimiser="adam_v06_mlx", init="recursive").fit_transform(X)
 # mf.UMAP(optimiser="ibumap_mlx").fit_transform(X)
 # mf.DensMAP(optimiser="adam_mlx").fit_transform(X)
-# mf.TSNE(ann="nndescent_mlx", approx="fft_3k_mlx").fit_transform(X)
-# mf.DREAMS(approx="fft_3k_mlx").fit_transform(X)
+# mf.TSNE(ann="nndescent_mlx", approx="fft_spline_mlx").fit_transform(X)
+# mf.DREAMS(approx="fft_spline_mlx").fit_transform(X)
 # mf.PHATE(ann="nndescent_mlx", landmark_method="spectral_mlx").fit_transform(X)
 # mf.knn_graph(X, k=15, ann="ivf_mlx")
 # ```
 #
 # The neighbour backends are `"exhaustive_mlx"`, `"ivf_mlx"`,
-# `"nndescent_mlx"` and `"pipnn_mlx"`. `TSNEGpu` and `DREAMSGpu` take `approx="fft_3k_mlx"` as
-# well, with the search on wgpu and the optimiser on MLX. `PHATEGpu` takes
+# `"nndescent_mlx"` and `"pipnn_mlx"`. `TSNEGpu` and `DREAMSGpu` take
+# `approx="fft_spline_mlx"` and `"fft_3k_mlx"` as well, with the search on wgpu and the optimiser on MLX. `PHATEGpu` takes
 # `landmark_method="spectral_mlx"` the same way. den-SNE has no MLX path, and
 # `DiffusionMaps` keeps its landmark selection on the CPU. Everything MLX runs
 # in float32. In a build without MLX these names are refused with a pointer to

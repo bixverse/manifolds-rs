@@ -124,7 +124,7 @@ let embedding = tsne(
     data.as_ref(),
     None,        // precomputed kNN (None = compute internally)
     &params,
-    "bh",        // "bh", "qd", "fft" | "fft_3k" (fft_tsne), "fft_3k_mlx" (mlx)
+    "bh",        // "bh", "qd", "fft_spline" | "fft_3k" | "fft" (fft_tsne), "fft_spline_mlx" | "fft_3k_mlx" (mlx)
     42,          // seed
     1,           // verbose -> light levels of verbosity
 )
@@ -161,7 +161,7 @@ let embedding = densne(
     data.as_ref(),
     None,        // precomputed kNN (None = compute internally)
     &params,
-    "bh",        // approximation: "barnes_hut" | "bh", "qd" | "bh_qd", or "fft" | "fft_3k" (fft_tsne feature)
+    "bh",        // approximation: "barnes_hut" | "bh", "qd" | "bh_qd", or "fft_spline" | "fft_3k" | "fft" (fft_tsne feature)
     42,          // seed
     1,           // verbose -> light levels of verbosity
 )
@@ -204,7 +204,7 @@ let embedding = dreams(
 ```
 
 `dreams_gpu` with `DreamsParamsGpu` runs the regulariser inside the
-`"fft_3k_gpu"` optimiser as well.
+`"fft_spline_gpu"` and `"fft_3k_gpu"` optimisers as well.
 
 ## Precomputed kNN
 
@@ -291,7 +291,7 @@ let embedding = umap_gpu::<f32>(
 ```
 
 GPU t-SNE works analogously. With `"bh"` only the kNN search runs on the GPU;
-`"fft_3k_gpu"` moves the optimiser there as well:
+`"fft_spline_gpu"` and `"fft_3k_gpu"` move the optimiser there as well:
 
 ```rust
 use manifolds_rs::prelude::*;
@@ -311,7 +311,7 @@ let embedding = tsne_gpu::<f32>(
     data.as_ref(),
     None,
     &params,
-    "fft_3k_gpu", // or "bh", "qd"; "fft_3k_mlx" with the mlx feature
+    "fft_spline_gpu", // or "fft_3k_gpu", "bh", "qd"; "fft_spline_mlx" | "fft_3k_mlx" with mlx
     device,
     42,
     1,           // verbose -> light levels of verbosity
@@ -679,7 +679,7 @@ let embedding = umap(data.as_ref(), None, &params, 42, 1).unwrap();
 
 let mut params = TsneParams::new_default_2d(Some(30.0));
 params.ann_type = "nndescent_mlx".into();
-let embedding = tsne(data.as_ref(), None, &params, "fft_3k_mlx", 42, 1).unwrap();
+let embedding = tsne(data.as_ref(), None, &params, "fft_spline_mlx", 42, 1).unwrap();
 ```
 
 `"nndescent_mlx"` splits data too large for the device into overlapping
@@ -690,6 +690,7 @@ less device memory, set `params.nn_params.nnd_n_clusters = Some(4)` (on
 
 `umap` also takes `"adam_v06_mlx"`, the umap-learn 0.6 Adam on MLX, and
 `"ibumap_mlx"`.
-`densmap` takes `"adam_mlx"` too, `dreams` takes `"fft_3k_mlx"`. den-SNE has
+`densmap` takes `"adam_mlx"` too, `tsne` and `dreams` take
+`"fft_3k_mlx"` as well. den-SNE has
 no MLX path and returns `ManifoldsError::DensityNotSupported`.
 

@@ -96,8 +96,10 @@ Rough ordering on the same data, dominated by different things:
 - `TSNE`, `DensNE` and `ForceAtlas2` pay for the Barnes-Hut tree every epoch.
   For the first two, `approx="qd"` caps the tree depth and computes repulsion
   once per leaf instead of once per point; on 20k points that halved the
-  optimiser time. `approx="fft"` and `"fft_3k"` swap the tree for an FFT on
-  an interpolation grid, linear in the number of points.
+  optimiser time. `approx="fft_spline"`, `"fft_3k"` and `"fft"` swap the
+  tree for an FFT on a grid, linear in the number of points. Take
+  `"fft_spline"`: the fastest of the three on the CPU and the closest to the
+  exact forces.
 - `UMAP`, `DensMAP`, `PaCMAP` and `LocalMAP` pay for the neighbour search and then a cheap
   per-edge update. The parallel Adam optimiser is the default.
   `optimiser="sgd_parallel"` runs the reference SGD lock-free over all

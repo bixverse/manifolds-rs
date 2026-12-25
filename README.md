@@ -40,7 +40,7 @@ Optimisers and approximations are picked by string:
 | What | Options |
 |---|---|
 | UMAP optimiser | `"adam_parallel"` (default), `"adam"`, `"adam_v06"`, `"sgd"`, `"sgd_parallel"`, `"adam_gpu"`, `"adam_v06_gpu"`, `"adam_mlx"`, `"adam_v06_mlx"`, `"ibumap"`, `"ibumap_moments"`, `"ibumap_gpu"`, `"ibumap_mlx"` |
-| t-SNE repulsion | `"bh"`, `"qd"`, `"fft"`, `"fft_3k"`, `"fft_3k_gpu"`, `"fft_3k_mlx"` |
+| t-SNE repulsion | `"bh"`, `"qd"`, `"fft_spline"`, `"fft_3k"`, `"fft"`, `"fft_spline_gpu"`, `"fft_3k_gpu"`, `"fft_spline_mlx"`, `"fft_3k_mlx"` |
 | PHATE landmarks | `"spectral"` (default), `"random"`, `"density"`, `"spectral_mlx"` |
 | kNN, CPU | `"nndescent"` (default), `"ivf"` (default for the t-SNE family), `"kmknn"`, `"exhaustive"`, `"hnsw"`, `"pipnn"`, `"annoy"`, `"balltree"` |
 | kNN, wgpu | `"nndescent_gpu"` (default), `"ivf_gpu"` (default for t-SNE), `"pipnn_gpu"`, `"exhaustive_gpu"` |
@@ -52,6 +52,11 @@ device's buffers into overlapping k-means clusters, build them one at a time
 and merge the subgraphs. `n_clusters` on `NearestNeighbourParamsGpu`
 (`nnd_n_clusters` on `NearestNeighbourParams`) forces the split to save device
 memory; `Some(1)` turns it off.
+
+Which t-SNE repulsion? On the CPU take `"fft_spline"`: from 10k to 200k points it
+is the fastest of the lot and its KL divergence is level with Barnes-Hut or
+better. On the device `"fft_spline_gpu"` and `"fft_spline_mlx"` are the pick up to
+about 200k points. Beyond that the `"fft_3k"` versions are faster.
 
 Distances: Euclidean and cosine. The `"nndescent"`, `"hnsw"` and `"exhaustive"` CPU
 searches also take Manhattan, which PHATE and landmark diffusion maps do not
@@ -70,9 +75,9 @@ Optional features:
 
 - `gpu`: wgpu (Metal, Vulkan, DX12) or CUDA via
   [CubeCL](https://github.com/tracel-ai/cubecl). GPU kNN, GPU Adam for
-  UMAP/densMAP, ibUMAP and a device-resident three-kernel FFT t-SNE. `f32` only.
+  UMAP/densMAP, ibUMAP and a device-resident FFT t-SNE. `f32` only.
 - `mlx`: Apple Silicon only, experimental. MLX kNN and optimisers. See below.
-- `fft_tsne`: CPU FFT t-SNE (`"fft"`, `"fft_3k"`) and CPU ibUMAP via
+- `fft_tsne`: CPU FFT t-SNE (`"fft_spline"`, `"fft_3k"`, `"fft"`) and CPU ibUMAP via
   [`rustfft`](https://crates.io/crates/rustfft) and
   [`realfft`](https://crates.io/crates/realfft). Pure Rust, MIT/Apache, no
   system libraries.
@@ -118,7 +123,7 @@ The `gpu` feature runs on CubeCL with the wgpu backend by default, so the same
 kernels run on Metal, Vulkan and DX12; pass a `cubecl::Device::Cuda` for CUDA. The
 `*_gpu` entry points move the kNN search to the device, and UMAP's
 `"adam_gpu"` (default), `"adam_v06_gpu"` and `"ibumap_gpu"`, and t-SNE's
-`"fft_3k_gpu"`, move the optimiser too.
+`"fft_spline_gpu"` and `"fft_3k_gpu"`, move the optimiser too.
 `phate_gpu` also moves the randomised SVD and the k-means of spectral landmark
 selection; the diffusion time, the powering and the MDS stay on the CPU. Device
 limits are queried at runtime, never assumed.
@@ -133,7 +138,7 @@ the kNN search there runs in `f32` too, on every backend bar `"exhaustive"`.
 Apple Silicon only. The `mlx` feature drives Metal through
 [mlx-c](https://github.com/ml-explore/mlx-c) instead of wgpu: MLX ops plus
 hand-written Metal kernels for the UMAP/densMAP Adam update, ibUMAP and the
-three-kernel FFT t-SNE, and the MLX kNN indices from ann-search-rs.
+FFT t-SNE, and the MLX kNN indices from ann-search-rs.
 
 On an M1 Max the MLX kNN search beats wgpu at equal recall: 1.2x to 3.4x for
 exhaustive and IVF, up to 1.5x for NN-Descent, which is level at 32 dimensions.
@@ -163,7 +168,8 @@ let embedding = umap(data.as_ref(), None, &params, 42, 0)?;
 ```
 
 `umap` and `umap_gpu` also take `"adam_v06_mlx"`, the umap-learn 0.6 Adam on
-MLX, and `"ibumap_mlx"`, ibUMAP on MLX. `tsne` and `dreams` take `"fft_3k_mlx"`, as do `tsne_gpu` and `dreams_gpu`
+MLX, and `"ibumap_mlx"`, ibUMAP on MLX. `tsne` and `dreams` take
+`"fft_spline_mlx"` and `"fft_3k_mlx"`, as do `tsne_gpu` and `dreams_gpu`
 (search on wgpu, optimiser on MLX). `phate` takes `landmark_method =
 "spectral_mlx"` for the SVD and k-means of the landmark selection, and so does
 `phate_gpu` (search on wgpu, landmark selection on MLX). den-SNE has no MLX path,

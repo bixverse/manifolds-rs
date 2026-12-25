@@ -25,7 +25,7 @@ Four exceptions:
   result back. The float32 factorisations break down at about 520k samples.
 - The GPU estimators cast to float32 at any size. That is the only silent
   narrowing of your input in the package.
-- `approx="fft_3k_mlx"` optimises in float32 on the device, whatever you pass.
+- `approx="fft_spline_mlx"` and `"fft_3k_mlx"` optimise in float32 on the device, whatever you pass.
 
 ## Distances
 
