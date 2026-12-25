@@ -235,6 +235,25 @@ pub enum ManifoldsError {
         context: &'static str,
     },
 
+    // -- distance correlation --
+    /// Error if a knob of the distance-correlation term is out of range
+    #[error("Distance correlation: weight = {weight} must be finite and >= 0, fade = {fade} in [0, 1], n_landmarks = {n_landmarks} and refresh = {refresh} positive")]
+    LmcInvalidParams {
+        /// The provided weight
+        weight: f64,
+        /// The provided fade fraction
+        fade: f64,
+        /// The provided number of landmarks
+        n_landmarks: usize,
+        /// The provided number of epochs per landmark set
+        refresh: usize,
+    },
+
+    /// Error if the points are all equally far apart, which leaves the
+    /// distance correlation undefined
+    #[error("Distance correlation: the distances in the data do not vary")]
+    LmcDegenerateDistances,
+
     // -- DREAMS --
     /// Error if the DREAMS regularisation strength is outside `[0, 1]`
     #[error("DREAMS: lambda = {lambda} is invalid, it must lie in [0, 1]")]

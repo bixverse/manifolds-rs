@@ -11,6 +11,8 @@ use crate::prelude::*;
 use crate::utils::bh_tree::*;
 use crate::utils::density::*;
 use crate::utils::dreams::*;
+#[cfg(feature = "fft_tsne")]
+use crate::utils::lmc::*;
 use crate::utils::prefetch::prefetch_read;
 
 #[cfg(feature = "fft_tsne")]
@@ -1117,6 +1119,7 @@ where
         graph,
         dens,
         dreams,
+        None,
         verbose,
         FftRepulsion::FourTerm,
     )
@@ -1162,6 +1165,7 @@ where
         graph,
         dens,
         dreams,
+        None,
         verbose,
         FftRepulsion::ThreeKernel,
     )
@@ -1213,8 +1217,66 @@ where
         graph,
         dens,
         dreams,
+        None,
         verbose,
         FftRepulsion::Spline,
+    )
+}
+
+/// Optimise a 2D embedding using FFT-accelerated t-SNE with the landmark
+/// distance-correlation term.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding coordinates, shape `[n_samples][2]`; updated
+///   in place.
+/// * `params` - Optimisation hyperparameters
+/// * `graph` - Sparse high-dimensional affinities (P matrix in COO format)
+/// * `lmc` - Distance-correlation state. Active once early exaggeration is
+///   over.
+/// * `opt` - Which of the CPU FFT variants to run
+/// * `verbose` - Verbosity level: `0` silent, `1` normal, `2` detailed.
+///
+/// ### Returns
+///
+/// `Ok(())` on success, `IncorrectDim` if the embedding is not 2D,
+/// `UnsupportedCombination` for any other optimiser.
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026.
+#[cfg(feature = "fft_tsne")]
+pub fn optimise_anchor_tsne<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    lmc: &mut LmcState<T>,
+    opt: &TsneOpt,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: FftFloat + ManifoldsFloat,
+{
+    let repulsion = match opt {
+        TsneOpt::Fft => FftRepulsion::FourTerm,
+        TsneOpt::Fft3Kernel => FftRepulsion::ThreeKernel,
+        TsneOpt::FftSpline => FftRepulsion::Spline,
+        _ => {
+            return Err(ManifoldsError::UnsupportedCombination {
+                feature: "anchor t-SNE",
+                context: "a t-SNE optimiser other than \"fft\", \"fft_3k\" and \"fft_spline\"",
+            })
+        }
+    };
+    optimise_fft_tsne_impl(
+        embd,
+        params,
+        graph,
+        None,
+        None,
+        Some(lmc),
+        verbose,
+        repulsion,
     )
 }
 
@@ -1240,6 +1302,8 @@ enum FftRepulsion {
 /// * `dens` - Density-preserving state, or `None`
 /// * `dreams` - DREAMS regulariser state, or `None` for plain tSNE. When set,
 ///   active in every epoch, early exaggeration included.
+/// * `lmc` - Distance-correlation state, or `None` for plain tSNE. Active once
+///   early exaggeration is over.
 /// * `verbose` - Verbosity level
 /// * `repulsion` - Repulsion variant
 ///
@@ -1254,6 +1318,7 @@ fn optimise_fft_tsne_impl<T>(
     graph: &CoordinateList<T>,
     dens: Option<&DensState<T>>,
     dreams: Option<&DreamsState<T>>,
+    mut lmc: Option<&mut LmcState<T>>,
     verbose: usize,
     repulsion: FftRepulsion,
 ) -> Result<(), ManifoldsError>
@@ -1447,6 +1512,13 @@ where
         // DREAMS scale for this epoch, from the positions before the update.
         let dreams_ctx = dreams.map(|state| (state, state.epoch_consts(&pos, exag_factor)));
 
+        // distance correlation, once early exaggeration is over
+        let lmc_ctx = lmc.as_deref_mut().and_then(|state| {
+            let at = |i: usize| [pos[2 * i], pos[2 * i + 1]];
+            let ep = state.begin_epoch(at, epoch, params.early_exag_iter, params.n_epochs)?;
+            Some((&*state, ep))
+        });
+
         embd.par_iter_mut()
             .zip(uy.par_chunks_mut(n_dim))
             .zip(gains.par_chunks_mut(n_dim))
@@ -1510,6 +1582,11 @@ where
                 if let Some((state, ep)) = &dreams_ctx {
                     state.apply_step(i, point, u_i, x, y, ep);
                 }
+                if let Some((state, ep)) = &lmc_ctx {
+                    let step = state.step(i, [x, y], ep);
+                    point[0] += step[0];
+                    point[1] += step[1];
+                }
             });
 
         recentre_embedding(embd);
@@ -1522,6 +1599,12 @@ where
                 (sum_q.round() as i64).separate_with_underscores(),
                 geom.unwrap().0,
             );
+            if let Some((_, ep)) = &lmc_ctx {
+                println!(
+                    "    distance correlation {:.4} | RMS radius {:.2}",
+                    ep.corr, ep.radius
+                );
+            }
         }
     }
 
@@ -1882,5 +1965,55 @@ mod test_tsne_optimiser {
             res,
             Err(ManifoldsError::IncorrectDim { n_dim: 3 })
         ));
+    }
+
+    /// Ring graph over data on a line, with a scattered start.
+    #[cfg(feature = "fft_tsne")]
+    fn anchor_setup(n: usize) -> (faer::Mat<f64>, CoordinateList<f64>, Vec<Vec<f64>>) {
+        let data = faer::Mat::from_fn(n, 3, |i, k| ((i * (k + 1)) as f64 * 0.01).sin() + i as f64);
+        let edges: Vec<_> = (0..n)
+            .flat_map(|i| [(i, (i + 1) % n), ((i + 1) % n, i)])
+            .map(|(i, j)| (i, j, 0.5 / n as f64))
+            .collect();
+        let embd = (0..n)
+            .map(|i| vec![(i as f64 * 1.7).sin() * 1e-2, (i as f64 * 2.3).cos() * 1e-2])
+            .collect();
+        (data, create_coo_graph(n, &edges), embd)
+    }
+
+    #[test]
+    #[cfg(feature = "fft_tsne")]
+    fn test_anchor_tsne_weight_zero_is_plain_tsne() {
+        let (data, graph, start) = anchor_setup(300);
+        let params = TsneOptimParams {
+            n_epochs: 60,
+            early_exag_iter: 20,
+            ..TsneOptimParams::default()
+        };
+        let run = |weight: f64, threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let p = LmcParams {
+                    weight,
+                    fade: 0.2,
+                    n_landmarks: 16,
+                    refresh: 4,
+                };
+                let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", 1).unwrap();
+                let mut embd = start.clone();
+                let opt = TsneOpt::FftSpline;
+                optimise_anchor_tsne(&mut embd, &params, &graph, &mut lmc, &opt, 0).unwrap();
+                embd
+            })
+        };
+        let mut plain = start.clone();
+        optimise_fft_spline_tsne(&mut plain, &params, &graph, None, None, 0).unwrap();
+        assert_eq!(run(0.0, 4), plain);
+        let on = run(0.1, 4);
+        assert_ne!(on, plain);
+        assert_eq!(on, run(0.1, 1));
     }
 }
