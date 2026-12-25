@@ -57,7 +57,7 @@ const TSNE_LR_FLOOR: f64 = 200.0;
 /// As `TSNE_LR_DIVISOR`, for anchor t-SNE. The global term holds the embedding
 /// together, and only a high rate lets the local structure recover once the
 /// term fades.
-#[cfg(feature = "fft_tsne")]
+#[cfg(any(feature = "fft_tsne", feature = "gpu"))]
 const ANCHOR_TSNE_LR_DIVISOR: f64 = 1.0;
 
 /// How many neighbours ahead the den-SNE attraction sweep prefetches.
@@ -189,6 +189,31 @@ where
         self.lr.unwrap_or_else(|| {
             T::from_f64((n_samples as f64 / TSNE_LR_DIVISOR).max(TSNE_LR_FLOOR)).unwrap()
         })
+    }
+
+    /// These parameters with the learning rate of anchor t-SNE filled in,
+    /// unless one is set.
+    ///
+    /// ### Params
+    ///
+    /// * `n_samples` - Number of points
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    #[cfg(any(feature = "fft_tsne", feature = "gpu"))]
+    pub(crate) fn with_anchor_lr(&self, n_samples: usize) -> Self
+    where
+        T: Clone,
+    {
+        let lr = self.lr.unwrap_or_else(|| {
+            let lr = (n_samples as f64 / ANCHOR_TSNE_LR_DIVISOR).max(TSNE_LR_FLOOR);
+            T::from_f64(lr).unwrap()
+        });
+        Self {
+            lr: Some(lr),
+            ..self.clone()
+        }
     }
 
     /// Late exaggeration factor (defaults to 1.0 when unset).
@@ -1273,14 +1298,7 @@ where
             })
         }
     };
-    let lr = params.lr.unwrap_or_else(|| {
-        let n = embd.len() as f64;
-        T::from_f64((n / ANCHOR_TSNE_LR_DIVISOR).max(TSNE_LR_FLOOR)).unwrap()
-    });
-    let params = TsneOptimParams {
-        lr: Some(lr),
-        ..params.clone()
-    };
+    let params = params.with_anchor_lr(embd.len());
     optimise_fft_tsne_impl(
         embd,
         &params,

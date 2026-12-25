@@ -14,7 +14,8 @@
 //!    `Z` is a sum over the charge spectrum, taken in the same launch
 //! 4. gather the repulsive force per point
 //! 5. attraction over the CSR graph fused with the gains / momentum update
-//! 6. recentre
+//! 6. in anchor t-SNE, the distance-correlation step, see [`super::lmc_gpu`]
+//! 7. recentre
 //!
 //! Large runs relabel the points once, see [`super::tsne_relabel`].
 //!
@@ -35,11 +36,13 @@ use cubecl_utils_rs::prelude::*;
 
 use crate::data::structures::*;
 use crate::prelude::*;
+use crate::training::lmc_gpu::LmcGpu;
 use crate::training::tsne_optimiser::*;
 use crate::training::tsne_relabel::{layout_order, permute_pairs, relabel_epoch, DeviceCsr};
 use crate::training::tsne_spline_gpu::SplineGrid;
 use crate::utils::dreams::DreamsState;
 use crate::utils::fft2d_gpu::{Fft2dPlan, FFT2D_MIN_N};
+use crate::utils::lmc::LmcState;
 
 ////////////
 // Consts //
@@ -1628,7 +1631,15 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
     /// * `client` - CubeCL compute client
     /// * `repulsion` - Supplies the `Z` partials
     /// * `sched` - Per-epoch scalars
-    fn enqueue_step(&self, client: &Client, repulsion: &Repulsion<T>, sched: &StepScalars<T>) {
+    /// * `lmc` - Distance-correlation term and its weight, or `None` if it is
+    ///   off this epoch
+    fn enqueue_step(
+        &self,
+        client: &Client,
+        repulsion: &Repulsion<T>,
+        sched: &StepScalars<T>,
+        lmc: Option<(&LmcGpu<T>, f64)>,
+    ) {
         let wg = self.wg;
         let dim = CubeDim::new_1d(wg);
         let (z_partial, n_zp) = repulsion.z_partial();
@@ -1666,6 +1677,11 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
                 wg,
                 self.log2_wg,
             );
+        }
+        if let Some((lmc, weight)) = lmc {
+            lmc.enqueue(client, &self.pos_a, &self.pos_b, &self.mean_partial, weight);
+        }
+        unsafe {
             tsne3k_recentre::launch_unchecked::<T>(
                 client,
                 self.cubes_pts.clone(),
@@ -1747,7 +1763,7 @@ pub fn optimise_fft3k_tsne_gpu<T>(
 where
     T: ManifoldsFloatGpu,
 {
-    optimise_fft_tsne_gpu_impl(embd, params, graph, dreams, device, verbose, false)
+    optimise_fft_tsne_gpu_impl(embd, params, graph, dreams, None, device, verbose, false)
 }
 
 /// Optimise a 2D embedding with device-resident spline FFT t-SNE.
@@ -1784,7 +1800,72 @@ pub fn optimise_fft_spline_tsne_gpu<T>(
 where
     T: ManifoldsFloatGpu,
 {
-    optimise_fft_tsne_gpu_impl(embd, params, graph, dreams, device, verbose, true)
+    optimise_fft_tsne_gpu_impl(embd, params, graph, dreams, None, device, verbose, true)
+}
+
+/// Optimise a 2D embedding with device-resident FFT t-SNE and the landmark
+/// distance-correlation term.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters. The learning rate defaults to
+///   `n.max(200)`, higher than in plain t-SNE
+/// * `graph` - Symmetric t-SNE affinities
+/// * `lmc` - Distance-correlation state. Active once early exaggeration is
+///   over
+/// * `opt` - Which of the wgpu FFT variants to run
+/// * `device` - CubeCL device
+/// * `verbose` - `0` silent, `1` normal, `2` detailed
+///
+/// ### Returns
+///
+/// `Ok(())` on success; `UnsupportedCombination` for any other optimiser,
+/// `GraphSizeMismatch` if `lmc` covers a different number of points, further
+/// errors as [`optimise_fft3k_tsne_gpu`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026.
+pub fn optimise_anchor_tsne_gpu<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    lmc: &mut LmcState<T>,
+    opt: &TsneOpt,
+    device: Device,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloatGpu,
+{
+    let spline = match opt {
+        TsneOpt::Fft3KernelGpu => false,
+        TsneOpt::FftSplineGpu => true,
+        _ => {
+            return Err(ManifoldsError::UnsupportedCombination {
+                feature: "anchor t-SNE on the GPU",
+                context: "a t-SNE optimiser other than \"fft_3k_gpu\" and \"fft_spline_gpu\"",
+            })
+        }
+    };
+    if lmc.data.nrows() != embd.len() {
+        return Err(ManifoldsError::GraphSizeMismatch {
+            n_graph: lmc.data.nrows(),
+            n_embd: embd.len(),
+        });
+    }
+    let params = params.with_anchor_lr(embd.len());
+    optimise_fft_tsne_gpu_impl(
+        embd,
+        &params,
+        graph,
+        None,
+        Some(lmc),
+        device,
+        verbose,
+        spline,
+    )
 }
 
 /// Shared device-resident FFT t-SNE loop.
@@ -1795,6 +1876,7 @@ where
 /// * `params` - Optimisation hyperparameters
 /// * `graph` - Symmetric t-SNE affinities
 /// * `dreams` - DREAMS regulariser state, or `None`
+/// * `lmc` - Distance-correlation state, or `None`
 /// * `device` - CubeCL device
 /// * `verbose` - Verbosity level
 /// * `spline` - Spline mesh instead of three kernels
@@ -1802,11 +1884,13 @@ where
 /// ### Returns
 ///
 /// `Ok(())` on success; errors as [`optimise_fft3k_tsne_gpu`].
+#[allow(clippy::too_many_arguments)]
 fn optimise_fft_tsne_gpu_impl<T>(
     embd: &mut [Vec<T>],
     params: &TsneOptimParams<T>,
     graph: &CoordinateList<T>,
     dreams: Option<&DreamsState<T>>,
+    mut lmc: Option<&mut LmcState<T>>,
     device: Device,
     verbose: usize,
     spline: bool,
@@ -1830,6 +1914,11 @@ where
     let (mut st, half_span) = TsneGpuState::<T>::upload(embd, graph, dreams, &limits, &client)?;
     let mut repulsion = Repulsion::<T>::new(spline, half_span, &st, ni, &limits, &client)?;
 
+    let mut lmc_gpu = match lmc.as_deref() {
+        Some(state) => Some(LmcGpu::new(state, None, st.wg, &limits, &client)?),
+        None => None,
+    };
+
     let lr = params.get_lr(n);
     let mut sched = StepScalars {
         exag: params.early_exag_factor,
@@ -1846,6 +1935,7 @@ where
     let mut last_span = half_span;
     let relabel_at = relabel_epoch(n, params);
     let mut order = None;
+    let mut lmc_live = false;
 
     for epoch in 0..params.n_epochs {
         if epoch > 0 && epoch % GRID_CHECK_INTERVAL == 0 {
@@ -1865,11 +1955,20 @@ where
                     span,
                     repulsion.geometry().0
                 );
+                if let (Some(dev), true) = (lmc_gpu.as_ref(), lmc_live) {
+                    let (corr, radius) = dev.read_stats(&client)?;
+                    println!("    distance correlation {corr:.4} | RMS radius {radius:.2}");
+                }
             }
         }
 
         if relabel_at == Some(epoch) {
-            order = Some(st.relabel(graph, &client)?);
+            let moved = st.relabel(graph, &client)?;
+            if let (Some(state), Some(dev)) = (lmc.as_deref(), lmc_gpu.as_mut()) {
+                *dev = LmcGpu::new(state, Some(&moved), st.wg, &limits, &client)?;
+                dev.refresh(state, &client)?;
+            }
+            order = Some(moved);
         }
 
         sched.momentum = T::from_f64(if epoch < TSNE_MOMENTUM_SWITCH_ITER {
@@ -1887,8 +1986,26 @@ where
             sched.dreams_coef = d.step_coef(sched.exag);
         }
 
+        let mut lmc_step = None;
+        if let (Some(state), Some(dev)) = (lmc.as_deref_mut(), lmc_gpu.as_mut()) {
+            // once early exaggeration is over
+            let on = if epoch < params.early_exag_iter {
+                0.0
+            } else {
+                1.0
+            };
+            if let Some((weight, redrawn)) = state.next_epoch(epoch, params.n_epochs, on) {
+                if redrawn {
+                    dev.refresh(state, &client)?;
+                }
+                lmc_step = Some((&*dev, weight));
+            }
+        }
+
+        lmc_live = lmc_step.is_some();
+
         repulsion.enqueue(&client, &st);
-        st.enqueue_step(&client, &repulsion, &sched);
+        st.enqueue_step(&client, &repulsion, &sched, lmc_step);
         std::mem::swap(&mut st.pos_a, &mut st.pos_b);
     }
 
@@ -2065,7 +2182,7 @@ mod tests {
                 (0..n).collect()
             };
             rep.enqueue(&client, &st);
-            st.enqueue_step(&client, &rep, &sched);
+            st.enqueue_step(&client, &rep, &sched, None);
             let out = st.pos_b.clone().read(&client).unwrap();
             let mut back = vec![[0.0f32; 2]; n];
             for (i, &old) in order.iter().enumerate() {
@@ -2082,6 +2199,65 @@ mod tests {
             }
         }
         assert!(largest_step > 0.1);
+    }
+
+    /// Embedding after a short run, plain or with the term at a weight.
+    fn short_run(spline: bool, weight: Option<f32>) -> Vec<Vec<f32>> {
+        let n = 2_000;
+        let mut embd = clustered(n, 30.0);
+        let data = faer::Mat::from_fn(n, 3, |i, k| ((i * (k + 3)) % 101) as f32);
+        let graph = ring_graph(n);
+        let params = TsneOptimParams::<f32> {
+            n_epochs: 60,
+            early_exag_iter: 10,
+            lr: Some(200.0),
+            ..Default::default()
+        };
+        let device: Device = WgpuDevice::default().into();
+        let opt = if spline {
+            TsneOpt::FftSplineGpu
+        } else {
+            TsneOpt::Fft3KernelGpu
+        };
+        match weight {
+            Some(w) => {
+                let p = crate::utils::lmc::LmcParams::new(w, 1.0, 0.2, None, None);
+                let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", 1).unwrap();
+                optimise_anchor_tsne_gpu(&mut embd, &params, &graph, &mut lmc, &opt, device, 0)
+            }
+            None if spline => {
+                optimise_fft_spline_tsne_gpu(&mut embd, &params, &graph, None, device, 0)
+            }
+            None => optimise_fft3k_tsne_gpu(&mut embd, &params, &graph, None, device, 0),
+        }
+        .unwrap();
+        embd
+    }
+
+    /// Largest coordinate difference between two embeddings.
+    fn largest_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+        a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .fold(0.0, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn test_gpu_anchor_run() {
+        for spline in [false, true] {
+            let plain = short_run(spline, None);
+            let live = short_run(spline, Some(0.3));
+            assert!(largest_diff(&plain, &live) > 1.0);
+            // the bucketing of the three-kernel path is not bitwise reproducible
+            if spline {
+                assert_eq!(plain, short_run(spline, Some(0.0)));
+                assert_eq!(live, short_run(spline, Some(0.3)));
+            }
+            for k in 0..2 {
+                let mean = live.iter().map(|p| p[k] as f64).sum::<f64>() / live.len() as f64;
+                assert!(mean.abs() < 1e-3, "spline {spline}: centroid {mean:e}");
+            }
+        }
     }
 
     #[test]

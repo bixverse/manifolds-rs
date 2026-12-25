@@ -76,11 +76,11 @@ const LMC_RANK_TAIL: f64 = 0.9999;
 
 /// Softening of embedding distances, as a fraction of the RMS radius of the
 /// embedding. Not tuned.
-const LMC_SOFTENING: f64 = 1e-2;
+pub(crate) const LMC_SOFTENING: f64 = 1e-2;
 
 /// Longest displacement per epoch at full weight, as a fraction of the RMS
 /// radius. Not tuned.
-const LMC_STEP_CAP: f64 = 0.1;
+pub(crate) const LMC_STEP_CAP: f64 = 0.1;
 
 /// Squared distances below this fraction of the summed squared norms are
 /// recomputed from the coordinates, as the subtraction has cancelled.
@@ -200,13 +200,13 @@ impl<T: ManifoldsFloat> LmcParams<T> {
 
 /// Lookup table from data distance to rank.
 #[derive(Debug, Clone)]
-struct RankTable {
+pub(crate) struct RankTable {
     /// Smallest sampled distance
-    lo: f32,
+    pub(crate) lo: f32,
     /// Bins per unit of distance
-    inv_width: f32,
+    pub(crate) inv_width: f32,
     /// Rank at the bin edges, `LMC_RANK_BINS + 1` values
-    ranks: Vec<f32>,
+    pub(crate) ranks: Vec<f32>,
 }
 
 impl RankTable {
@@ -263,21 +263,22 @@ pub struct LmcState<'a, T> {
     /// Tunable knobs
     params: LmcParams<T>,
     /// Data, samples x features
-    data: MatRef<'a, T>,
+    pub(crate) data: MatRef<'a, T>,
     /// Squared norm of each row of `data`
-    sq_norms: Vec<T>,
+    pub(crate) sq_norms: Vec<T>,
     /// Compare directions rather than positions
-    cosine: bool,
+    pub(crate) cosine: bool,
     /// Data distance to rank
-    table: RankTable,
+    pub(crate) table: RankTable,
     /// Source of the landmark draws
     rng: StdRng,
     /// Current landmarks
-    landmarks: Vec<usize>,
-    /// Rank of every point-landmark distance, `n x n_landmarks`, row-major
-    target: Vec<f32>,
+    pub(crate) landmarks: Vec<usize>,
+    /// Rank of every point-landmark distance, `n x n_landmarks`, row-major.
+    /// Empty until the first active epoch, and throughout on the device
+    pub(crate) target: Vec<f32>,
     /// Points the statistics are computed on
-    stat_rows: Vec<usize>,
+    pub(crate) stat_rows: Vec<usize>,
     /// Active epochs since the start of the run
     active_epochs: usize,
 }
@@ -287,15 +288,15 @@ pub(crate) struct LmcEpoch<P> {
     /// Landmark positions
     landmarks: Vec<[P; 2]>,
     /// Mean of `A`
-    mean_a: P,
+    pub(crate) mean_a: P,
     /// Mean of `B`
-    mean_b: P,
+    pub(crate) mean_b: P,
     /// `1 / (sd_a * sd_b)`
-    inv_ab: P,
+    pub(crate) inv_ab: P,
     /// `r / sd_a^2`
-    r_aa: P,
+    pub(crate) r_aa: P,
     /// Squared softening length
-    soft_sq: P,
+    pub(crate) soft_sq: P,
     /// Weight times the squared RMS radius, the scale of a displacement
     step: P,
     /// Longest displacement
@@ -382,7 +383,6 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
             rows
         };
 
-        let l = params.n_landmarks.min(n);
         Ok(Self {
             params,
             data,
@@ -390,18 +390,57 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
             cosine,
             table,
             rng,
-            landmarks: Vec::with_capacity(l),
-            target: vec![0.0; n * l],
+            landmarks: Vec::new(),
+            target: Vec::new(),
             stat_rows,
             active_epochs: 0,
         })
     }
 
-    /// Draw new landmarks and rank the data distance of every point to them.
-    fn refresh(&mut self) {
-        let (n, d) = (self.data.nrows(), self.data.ncols());
-        let l = self.params.n_landmarks.min(n);
-        self.landmarks = index::sample(&mut self.rng, n, l).into_vec();
+    /// Landmarks per draw.
+    ///
+    /// ### Returns
+    ///
+    /// The number of landmarks, at most the number of points.
+    pub(crate) fn n_landmarks(&self) -> usize {
+        self.params.n_landmarks.min(self.data.nrows())
+    }
+
+    /// Advance the schedule by an epoch and redraw the landmarks when due.
+    ///
+    /// ### Params
+    ///
+    /// * `epoch` - Current epoch, 0-based
+    /// * `n_epochs` - Total number of epochs
+    /// * `factor` - The optimiser's own schedule on the weight
+    ///
+    /// ### Returns
+    ///
+    /// The weight and whether the landmarks changed, or `None` if the term is
+    /// off this epoch.
+    pub(crate) fn next_epoch(
+        &mut self,
+        epoch: usize,
+        n_epochs: usize,
+        factor: f64,
+    ) -> Option<(f64, bool)> {
+        let weight = factor * self.params.weight_at(epoch, n_epochs);
+        if weight <= 0.0 {
+            return None;
+        }
+        let redraw = self.active_epochs.is_multiple_of(self.params.refresh);
+        if redraw {
+            let (n, l) = (self.data.nrows(), self.n_landmarks());
+            self.landmarks = index::sample(&mut self.rng, n, l).into_vec();
+        }
+        self.active_epochs += 1;
+        Some((weight, redraw))
+    }
+
+    /// Rank the data distance of every point to the current landmarks.
+    pub(crate) fn fill_target(&mut self) {
+        let (n, d, l) = (self.data.nrows(), self.data.ncols(), self.landmarks.len());
+        self.target.resize(n * l, 0.0);
 
         let (data, landmarks) = (self.data, &self.landmarks);
         let (sq_norms, cosine, table) = (&self.sq_norms, self.cosine, &self.table);
@@ -467,14 +506,10 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
         P: ManifoldsFloat,
         F: Fn(usize) -> [P; 2] + Sync,
     {
-        let weight = factor * self.params.weight_at(epoch, n_epochs);
-        if weight <= 0.0 {
-            return None;
+        let (weight, redrawn) = self.next_epoch(epoch, n_epochs, factor)?;
+        if redrawn {
+            self.fill_target();
         }
-        if self.active_epochs.is_multiple_of(self.params.refresh) {
-            self.refresh();
-        }
-        self.active_epochs += 1;
 
         let l = self.landmarks.len();
         let n_stat = self.stat_rows.len() as f64;
@@ -781,7 +816,8 @@ mod tests {
         let x = data(n, 7);
         for metric in ["euclidean", "cosine"] {
             let mut state = LmcState::new(params(), x.as_ref(), metric, 9).unwrap();
-            state.refresh();
+            state.next_epoch(0, 100, 1.0).unwrap();
+            state.fill_target();
             for i in [0, 1024, 1499] {
                 for (j, &lm) in state.landmarks.iter().enumerate() {
                     let row = |r: usize| (0..7).map(|k| x[(r, k)]).collect::<Vec<f64>>();
