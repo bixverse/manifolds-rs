@@ -1,12 +1,15 @@
 #![cfg(feature = "fft_tsne")]
 
-//! Integration tests for anchor t-SNE.
+//! Integration tests for anchor t-SNE and anchor UMAP.
 
 mod commons;
 
 use commons::{create_diagnostic_data, pearson};
 use faer::Mat;
+use manifolds_rs::data::graph::coo_to_adjacency_list;
 use manifolds_rs::prelude::*;
+use manifolds_rs::training::ibumap_optimiser::*;
+use manifolds_rs::training::umap_optimisers::*;
 use manifolds_rs::*;
 
 /// Correlation of pairwise distances between data and embedding.
@@ -51,4 +54,58 @@ fn anchor_tsne_integration_02_rejects_other_optimisers() {
         res,
         Err(ManifoldsError::UnsupportedCombination { .. })
     ));
+}
+
+#[test]
+fn anchor_umap_integration_03_weight_zero_is_plain_and_threads_agree() {
+    let (data, _) = create_diagnostic_data(100, 10, 42);
+    let params = UmapParams::<f64>::default();
+    let optim = &params.optim_params;
+    let (graph, _, _) = construct_umap_graph(
+        data.as_ref(),
+        None,
+        params.k,
+        "exhaustive".to_string(),
+        &params.graph_params,
+        &params.nn_params,
+        500,
+        42,
+        0,
+    )
+    .unwrap();
+    let adj = coo_to_adjacency_list(&graph);
+    let start: Vec<Vec<f64>> = (0..data.nrows())
+        .map(|i| vec![data[(i, 0)], data[(i, 1)]])
+        .collect();
+    let field = IbumapField::Displacement;
+
+    for ibumap in [true, false] {
+        let run = |weight: f64, threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let p = LmcParams::new(weight, None, None, None);
+                let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", 1).unwrap();
+                let mut e = start.clone();
+                if ibumap {
+                    optimise_anchor_ibumap(&mut e, &adj, optim, field, &mut lmc, 0).unwrap();
+                } else {
+                    optimise_anchor_adam_parallel(&mut e, &adj, optim, &mut lmc, 1, 0).unwrap();
+                }
+                e
+            })
+        };
+        let mut plain = start.clone();
+        if ibumap {
+            optimise_embedding_ibumap(&mut plain, &adj, optim, field, 0).unwrap();
+        } else {
+            optimise_embedding_adam_parallel(&mut plain, &adj, optim, None, 1, 0).unwrap();
+        }
+        assert_eq!(run(0.0, 4), plain);
+        let on = run(0.1, 4);
+        assert_ne!(on, plain);
+        assert_eq!(on, run(0.1, 1));
+    }
 }

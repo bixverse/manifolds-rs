@@ -138,18 +138,14 @@ impl<T: ManifoldsFloat> LmcParams<T> {
     /// ### Params
     ///
     /// * `epoch` - Current epoch, 0-based
-    /// * `start` - First epoch the term is active in
     /// * `n_epochs` - Total number of epochs
     ///
     /// ### Returns
     ///
-    /// The weight, constant from `start` and then falling linearly to zero.
-    fn weight_at(&self, epoch: usize, start: usize, n_epochs: usize) -> f64 {
-        if epoch < start || epoch >= n_epochs {
-            return 0.0;
-        }
+    /// The weight, constant and then falling linearly to zero.
+    fn weight_at(&self, epoch: usize, n_epochs: usize) -> f64 {
         let fade = self.fade.to_f64().unwrap() * n_epochs as f64;
-        let left = (n_epochs - epoch) as f64;
+        let left = n_epochs.saturating_sub(epoch) as f64;
         let factor = if left < fade { left / fade } else { 1.0 };
         self.weight.to_f64().unwrap() * factor
     }
@@ -406,8 +402,9 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
     ///
     /// * `pos` - Position of a point, before this epoch's update
     /// * `epoch` - Current epoch, 0-based
-    /// * `start` - First epoch the term is active in
     /// * `n_epochs` - Total number of epochs
+    /// * `factor` - The optimiser's own schedule on the weight; `0` switches the
+    ///   term off
     ///
     /// ### Returns
     ///
@@ -417,14 +414,14 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
         &mut self,
         pos: F,
         epoch: usize,
-        start: usize,
         n_epochs: usize,
+        factor: f64,
     ) -> Option<LmcEpoch<P>>
     where
         P: ManifoldsFloat,
         F: Fn(usize) -> [P; 2] + Sync,
     {
-        let weight = self.params.weight_at(epoch, start, n_epochs);
+        let weight = factor * self.params.weight_at(epoch, n_epochs);
         if weight <= 0.0 {
             return None;
         }
@@ -671,7 +668,7 @@ mod tests {
         let mut state = LmcState::new(params(), x.as_ref(), "euclidean", 3).unwrap();
         let mut pos = positions(n);
         let ep = state
-            .begin_epoch(|i| pos[i], 0, 0, 100)
+            .begin_epoch(|i| pos[i], 0, 100, 1.0)
             .expect("active epoch");
         assert_relative_eq!(1.0 - ep.corr, loss(&state, &ep, &pos), epsilon = 1e-10);
 
@@ -699,7 +696,7 @@ mod tests {
         let step = |scale: f64| {
             let mut state = LmcState::new(params(), x.as_ref(), "euclidean", 3).unwrap();
             let at = |i: usize| pos[i].map(|v| v * scale);
-            let ep = state.begin_epoch(at, 0, 0, 100).unwrap();
+            let ep = state.begin_epoch(at, 0, 100, 1.0).unwrap();
             state.step(11, at(11), &ep)
         };
         let (small, large) = (step(1.0), step(100.0));
@@ -718,7 +715,7 @@ mod tests {
         let mut pos = positions(n);
         let mut corrs = Vec::new();
         for epoch in 0..200 {
-            let ep = state.begin_epoch(|i| pos[i], epoch, 0, 1000).unwrap();
+            let ep = state.begin_epoch(|i| pos[i], epoch, 1000, 1.0).unwrap();
             corrs.push(ep.corr);
             pos = (0..n)
                 .map(|i| {
@@ -763,11 +760,10 @@ mod tests {
     #[test]
     fn test_lmc_weight_schedule() {
         let p = params();
-        assert_eq!(p.weight_at(9, 10, 100), 0.0);
-        assert_eq!(p.weight_at(10, 10, 100), 1.0);
-        assert_eq!(p.weight_at(80, 10, 100), 1.0);
-        assert_relative_eq!(p.weight_at(90, 10, 100), 0.5);
-        assert_relative_eq!(p.weight_at(99, 10, 100), 0.05);
+        assert_eq!(p.weight_at(10, 100), 1.0);
+        assert_eq!(p.weight_at(80, 100), 1.0);
+        assert_relative_eq!(p.weight_at(90, 100), 0.5);
+        assert_relative_eq!(p.weight_at(99, 100), 0.05);
     }
 
     #[test]

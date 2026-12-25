@@ -1674,6 +1674,74 @@ pub fn optimise_embedding_adam_parallel<T>(
 where
     T: ManifoldsFloat,
 {
+    adam_parallel_impl(embd, graph, params, dens, None, seed, verbose)
+}
+
+/// [`optimise_embedding_adam_parallel`] with the landmark distance-correlation
+/// term, 2D only.
+///
+/// The term is a displacement after the Adam update, not a part of the
+/// gradient. The moments stay those of the UMAP forces, and nodes without a
+/// fired edge move as well.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding as `[n_samples][2]`, modified in place
+/// * `graph` - Symmetric adjacency list, rows sorted by column
+/// * `params` - Includes Adam hyperparameters
+/// * `lmc` - Distance-correlation state
+/// * `seed` - Random seed
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// `Ok(())`, `IncorrectDim` unless 2D, otherwise the errors of
+/// [`optimise_embedding_adam_parallel`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026.
+pub fn optimise_anchor_adam_parallel<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    lmc: &mut LmcState<T>,
+    seed: u64,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    let n_dim = embd.first().map_or(2, Vec::len);
+    if n_dim != 2 {
+        return Err(ManifoldsError::IncorrectDim { n_dim });
+    }
+    adam_parallel_impl(embd, graph, params, None, Some(lmc), seed, verbose)
+}
+
+/// Shared body of the parallel Adam optimisers.
+///
+/// ### Params
+///
+/// See [`optimise_embedding_adam_parallel`]; `lmc` is the distance-correlation
+/// state, read by the 2D loop only.
+///
+/// ### Returns
+///
+/// See [`optimise_embedding_adam_parallel`].
+fn adam_parallel_impl<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    dens: Option<&DensState<T>>,
+    mut lmc: Option<&mut LmcState<T>>,
+    seed: u64,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
     let n = embd.len();
     let n_epochs = params.epochs(n);
     if n == 0 {
@@ -1773,6 +1841,13 @@ where
             _ => None,
         };
 
+        let lmc_ctx = lmc.as_deref_mut().and_then(|state| {
+            let at = |i: usize| [embd_flat[2 * i], embd_flat[2 * i + 1]];
+            let decay = 1.0 - epoch as f64 / n_epochs as f64;
+            let ep = state.begin_epoch(at, epoch, n_epochs, decay)?;
+            Some((&*state, ep))
+        });
+
         let pts: &[T] = &embd_flat;
         let src = SampleSource {
             offsets: &csr.node_edge_offsets,
@@ -1791,6 +1866,15 @@ where
                 m_node[d] += one_minus_beta1 * (g[d] - m_node[d]);
                 v_node[d] += one_minus_beta2 * (g[d] * g[d] - v_node[d]);
                 out[d] = yi[d] + lr * ad_scale * m_node[d] / (v_node[d].sqrt() + epsc);
+            }
+        };
+
+        // displacement of the distance-correlation term
+        let add_lmc = |node: usize, yi: &[T], out: &mut [T]| {
+            if let Some((state, ep)) = &lmc_ctx {
+                let step = state.step(node, [yi[0], yi[1]], ep);
+                out[0] += step[0];
+                out[1] += step[1];
             }
         };
 
@@ -1821,6 +1905,7 @@ where
                             let base = (node - first) * 2;
                             if n_fired == 0 {
                                 out[base..base + 2].copy_from_slice(yi);
+                                add_lmc(node, yi, &mut out[base..base + 2]);
                                 continue;
                             }
                             let mut g = [T::zero(); 2];
@@ -1851,6 +1936,7 @@ where
                                 &mut mc[base..base + 2],
                                 &mut vc[base..base + 2],
                             );
+                            add_lmc(node, yi, &mut out[base..base + 2]);
                         }
                     },
                 );
@@ -1945,6 +2031,12 @@ where
 
         if verbosity.normal_verbosity() && ((epoch + 1) % 50 == 0 || epoch + 1 == n_epochs) {
             println!("  Epoch {}/{}", epoch + 1, n_epochs);
+            if let Some((_, ep)) = &lmc_ctx {
+                println!(
+                    "    distance correlation {:.4} | RMS radius {:.2}",
+                    ep.corr, ep.radius
+                );
+            }
         }
     }
 

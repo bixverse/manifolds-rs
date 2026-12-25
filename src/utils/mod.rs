@@ -7,6 +7,7 @@ pub mod density;
 pub mod diffusions;
 pub mod dreams;
 pub mod input;
+pub mod lmc;
 pub mod macros;
 pub mod math;
 pub mod potentials;
@@ -22,7 +23,5 @@ pub mod fft;
 pub mod fft2d_gpu;
 #[cfg(feature = "fft_tsne")]
 pub mod fft_spline;
-#[cfg(feature = "fft_tsne")]
-pub mod lmc;
 #[cfg(feature = "gpu")]
 pub mod sparse_svd_gpu;

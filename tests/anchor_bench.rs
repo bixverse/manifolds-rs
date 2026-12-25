@@ -16,8 +16,11 @@ use std::time::Instant;
 
 use faer::Mat;
 
+use manifolds_rs::data::graph::coo_to_adjacency_list;
 use manifolds_rs::data::init::{initialise_embedding, parse_initialisation};
+use manifolds_rs::training::ibumap_optimiser::*;
 use manifolds_rs::training::tsne_optimiser::*;
+use manifolds_rs::training::umap_optimisers::*;
 use manifolds_rs::utils::dreams::dreams_setup;
 use manifolds_rs::utils::lmc::*;
 use manifolds_rs::*;
@@ -31,8 +34,10 @@ fn env_or(name: &str, default: &str) -> String {
 fn read_f32(path: &str, d: usize) -> Mat<f32> {
     let raw: Vec<f32> = fs::read(path)
         .unwrap()
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     Mat::from_fn(raw.len() / d, d, |i, j| raw[i * d + j])
 }
@@ -107,6 +112,80 @@ fn anchor_tsne_sweep() {
                     let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", seed).unwrap();
                     let opt = TsneOpt::FftSpline;
                     optimise_anchor_tsne(&mut embd, optim, &graph, &mut lmc, &opt, verbose).unwrap()
+                }
+                other => panic!("unknown run {other}"),
+            }
+            println!("{run} seed {seed}: {:.2?}", t.elapsed());
+            write_f32(
+                &format!("{out}/{}{tag}_{seed}.f32", run.replace(':', "-")),
+                &embd,
+            );
+        }
+    }
+}
+
+/// UMAP with and without the term, from one graph. `AN_RUNS` entries are
+/// `<ibumap|adam>:<weight>`, where weight 0 is the plain optimiser, or
+/// `pacmap`.
+#[test]
+#[ignore]
+fn anchor_umap_sweep() {
+    let data = read_f32(
+        &env_or("AN_DATA", ""),
+        env_or("AN_D", "50").parse().unwrap(),
+    );
+    let out = env_or("AN_OUT", "/tmp");
+    let tag = env_or("AN_TAG", "");
+    let verbose: usize = env_or("AN_VERBOSE", "0").parse().unwrap();
+    let params = UmapParams::<f32>::default();
+    let optim = &params.optim_params;
+    let (graph, _, _) = construct_umap_graph(
+        data.as_ref(),
+        None,
+        params.k,
+        "kmknn".to_string(),
+        &params.graph_params,
+        &params.nn_params,
+        optim.epochs(data.nrows()),
+        42,
+        0,
+    )
+    .unwrap();
+    let adj = coo_to_adjacency_list(&graph);
+    let init = parse_initialisation::<f32>(&env_or("AN_INIT", "spectral"), true, None).unwrap();
+
+    for seed in env_or("AN_SEEDS", "1").split(',') {
+        let seed: u64 = seed.parse().unwrap();
+        let start = initialise_embedding(&init, 2, seed, &graph, data.as_ref()).unwrap();
+        for run in env_or("AN_RUNS", "ibumap:0").split(',') {
+            let (kind, weight) = run.split_once(':').unwrap_or((run, "0"));
+            let weight: f32 = weight.parse().unwrap();
+            let fade = env_or("AN_FADE", "0.2").parse().unwrap();
+            let landmarks = env_or("AN_L", "64").parse().unwrap();
+            let p = LmcParams::new(weight, Some(fade), Some(landmarks), None);
+            let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", seed).unwrap();
+            let mut embd = start.clone();
+            let field = IbumapField::Displacement;
+            let t = Instant::now();
+            match kind {
+                "ibumap" => {
+                    optimise_anchor_ibumap(&mut embd, &adj, optim, field, &mut lmc, verbose)
+                        .unwrap()
+                }
+                "adam" => {
+                    optimise_anchor_adam_parallel(&mut embd, &adj, optim, &mut lmc, seed, verbose)
+                        .unwrap()
+                }
+                "pacmap" => {
+                    let y = pacmap(
+                        data.as_ref(),
+                        None,
+                        &PacmapParams::default(),
+                        seed as usize,
+                        0,
+                    )
+                    .unwrap();
+                    embd = (0..data.nrows()).map(|i| vec![y[0][i], y[1][i]]).collect();
                 }
                 other => panic!("unknown run {other}"),
             }

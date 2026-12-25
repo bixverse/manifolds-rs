@@ -1529,7 +1529,12 @@ where
         // distance correlation, once early exaggeration is over
         let lmc_ctx = lmc.as_deref_mut().and_then(|state| {
             let at = |i: usize| [pos[2 * i], pos[2 * i + 1]];
-            let ep = state.begin_epoch(at, epoch, params.early_exag_iter, params.n_epochs)?;
+            let on = if epoch < params.early_exag_iter {
+                0.0
+            } else {
+                1.0
+            };
+            let ep = state.begin_epoch(at, epoch, params.n_epochs, on)?;
             Some((&*state, ep))
         });
 
