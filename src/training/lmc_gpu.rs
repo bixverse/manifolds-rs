@@ -343,6 +343,36 @@ fn unit_sum<F: Float + CubeElement>(sh: &mut Shared<[F]>, v: F, #[comptime] log2
     total
 }
 
+/// Largest of one value per unit over the workgroup. All units must call it.
+///
+/// ### Params
+///
+/// * `sh` - Shared scratch of one value per unit
+/// * `v` - Value of this unit
+/// * `log2_wg` - `log2` of the workgroup width; comptime
+///
+/// ### Returns
+///
+/// The maximum, the same on every unit.
+#[cube]
+fn unit_max<F: Float + CubeElement>(sh: &mut Shared<[F]>, v: F, #[comptime] log2_wg: u32) -> F {
+    let u = UNIT_POS_X;
+    sh[u as usize] = v;
+    sync_cube();
+    #[unroll]
+    for k in 0..log2_wg {
+        let s = (1u32 << log2_wg) >> (k + 1);
+        if u < s {
+            let other = sh[(u + s) as usize];
+            sh[u as usize] = F::max(sh[u as usize], other);
+        }
+        sync_cube();
+    }
+    let top = sh[0usize];
+    sync_cube();
+    top
+}
+
 /// Turn the partials into the constants of the epoch. One cube.
 ///
 /// Writes `mean_a`, `mean_b`, `1 / (sd_a sd_b)`, `r / sd_a^2`, the squared
@@ -415,8 +445,9 @@ pub fn lmc_consts<F: Float + CubeElement + LaunchArg>(
 /// Move every point along the gradient of the correlation.
 ///
 /// Read at the positions before the optimiser's update, added to the ones
-/// after it. The per-cube position sums are corrected by what was added, so a
-/// recentring that reads them stays exact.
+/// after it. The optimiser's per-cube partials of the new positions are brought
+/// up to date: position sums are corrected by what was added, so a recentring
+/// that reads them stays exact, and extents are written anew.
 ///
 /// ### Params
 ///
@@ -425,11 +456,13 @@ pub fn lmc_consts<F: Float + CubeElement + LaunchArg>(
 /// * `target` - Ranks of this chunk in tiles, see [`lmc_rank`]
 /// * `lm_pos` - Landmark positions `[2l]`
 /// * `consts` - Epoch constants, see [`lmc_consts`]
-/// * `mean_partial` - Position sums per `wg` points `[2 * n_cubes]`, corrected
+/// * `partial` - Per `wg` points of `pos_out`, the sums of `x` and `y`, or the
+///   smallest and largest coordinate `[2 * n_cubes]`
 /// * `first_cube` - First row of the chunk, over `wg`
 /// * `rows` - Rows in the chunk
 /// * `l` - Number of landmarks
 /// * `weight` - Weight of the term
+/// * `extent` - `partial` holds extents rather than sums; comptime
 /// * `wg` - Workgroup width; comptime
 /// * `log2_wg` - `log2(wg)`; comptime
 #[cube(launch_unchecked)]
@@ -439,11 +472,12 @@ pub fn lmc_displace<F: Float + CubeElement + LaunchArg>(
     target: &Tensor<F>,
     lm_pos: &Tensor<F>,
     consts: &Tensor<F>,
-    mean_partial: &mut Tensor<F>,
+    partial: &mut Tensor<F>,
     first_cube: u32,
     rows: u32,
     l: u32,
     weight: F,
+    #[comptime] extent: bool,
     #[comptime] wg: u32,
     #[comptime] log2_wg: u32,
 ) {
@@ -454,6 +488,9 @@ pub fn lmc_displace<F: Float + CubeElement + LaunchArg>(
 
     let mut sx = zero;
     let mut sy = zero;
+    // neutral elements; f32 range covers any embedding
+    let mut lo = F::new(3.0e38_f32);
+    let mut hi = F::new(-3.0e38_f32);
     if cube * wg + u < rows {
         let i = (first_cube + cube) * wg + u;
         let ix = (2u32 * i) as usize;
@@ -490,16 +527,31 @@ pub fn lmc_displace<F: Float + CubeElement + LaunchArg>(
             sx *= cap / norm;
             sy *= cap / norm;
         }
-        pos_out[ix] += sx;
-        pos_out[iy] += sy;
+        let nx = pos_out[ix] + sx;
+        let ny = pos_out[iy] + sy;
+        pos_out[ix] = nx;
+        pos_out[iy] = ny;
+        lo = F::min(nx, ny);
+        hi = F::max(nx, ny);
     }
 
-    let tx = unit_sum::<F>(&mut sh, sx, log2_wg);
-    let ty = unit_sum::<F>(&mut sh, sy, log2_wg);
-    if u == 0u32 && cube * wg < rows {
-        let c = first_cube + cube;
-        mean_partial[(2u32 * c) as usize] += tx;
-        mean_partial[(2u32 * c + 1u32) as usize] += ty;
+    let c = first_cube + cube;
+    let at_x = (2u32 * c) as usize;
+    let at_y = (2u32 * c + 1u32) as usize;
+    if extent {
+        let tl = -unit_max::<F>(&mut sh, -lo, log2_wg);
+        let th = unit_max::<F>(&mut sh, hi, log2_wg);
+        if u == 0u32 && cube * wg < rows {
+            partial[at_x] = tl;
+            partial[at_y] = th;
+        }
+    } else {
+        let tx = unit_sum::<F>(&mut sh, sx, log2_wg);
+        let ty = unit_sum::<F>(&mut sh, sy, log2_wg);
+        if u == 0u32 && cube * wg < rows {
+            partial[at_x] += tx;
+            partial[at_y] += ty;
+        }
     }
 }
 
@@ -780,14 +832,17 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
     /// * `client` - CubeCL compute client
     /// * `pos` - Positions before the optimiser's update `[2n]`
     /// * `pos_out` - Positions after it `[2n]`, moved
-    /// * `mean_partial` - Sums of `pos_out` per `wg` points, corrected
+    /// * `partial` - Partials of `pos_out` per `wg` points, brought up to date
+    /// * `extent` - `partial` holds extents rather than sums, see
+    ///   [`lmc_displace`]
     /// * `weight` - Weight of the term this epoch
     pub(crate) fn enqueue(
         &self,
         client: &Client,
         pos: &GpuTensor<T>,
         pos_out: &GpuTensor<T>,
-        mean_partial: &GpuTensor<T>,
+        partial: &GpuTensor<T>,
+        extent: bool,
         weight: f64,
     ) {
         let c = |v: f64| T::from_f64(v).unwrap();
@@ -854,11 +909,12 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
                     rows.target.into_tensor_arg(),
                     self.lm_pos.into_tensor_arg(),
                     self.consts.into_tensor_arg(),
-                    mean_partial.into_tensor_arg(),
+                    partial.into_tensor_arg(),
                     (i * self.chunk_rows) as u32 / wg,
                     rows.rows as u32,
                     l as u32,
                     c(weight),
+                    extent,
                     wg,
                     log2_wg,
                 );
@@ -964,7 +1020,7 @@ mod tests {
         let pos_in = tensor(&flat);
         let out = tensor(&vec![0.0; 2 * n]);
         let mean = tensor(&vec![1.0; 2 * n_cubes]);
-        dev.enqueue(&client, &pos_in, &out, &mean, weight);
+        dev.enqueue(&client, &pos_in, &out, &mean, false, weight);
 
         let c = dev.consts.clone().read(&client).unwrap();
         let want = [
@@ -1017,6 +1073,18 @@ mod tests {
                 "{what}: {total} vs {}",
                 sums[k]
             );
+        }
+
+        // the same step, asking for the extent; the partials start out stale
+        let moved_out = tensor(&vec![0.0; 2 * n]);
+        let ext = tensor(&vec![1e6; 2 * n_cubes]);
+        dev.enqueue(&client, &pos_in, &moved_out, &ext, true, weight);
+        assert_eq!(moved_out.read(&client).unwrap(), out, "{what}");
+        let ext = ext.read(&client).unwrap();
+        for (c, part) in out.chunks(2 * wg).enumerate() {
+            let lo = part.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = part.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!([ext[2 * c], ext[2 * c + 1]], [lo, hi], "{what}: cube {c}");
         }
     }
 

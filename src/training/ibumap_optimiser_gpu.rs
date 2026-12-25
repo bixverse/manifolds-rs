@@ -13,7 +13,9 @@
 //! 4. one thread per point: attraction over the edges the schedule fires,
 //!    hub damping, the field at its box with the norm clip, the SGD step,
 //!    and per-workgroup partials of the new extent
-//! 5. advance the edge schedule
+//! 5. in anchor UMAP, the distance-correlation step, see [`super::lmc_gpu`],
+//!    which rewrites the extent partials
+//! 6. advance the edge schedule
 //!
 //! The extent is read back every epoch to place the grid, as ibUMAP does.
 //! The box count is capped at [`IBFFT_MAX_BOXES_GPU`] so the padded grid fits
@@ -28,10 +30,12 @@ use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::training::ibumap_optimiser::*;
+use crate::training::lmc_gpu::LmcGpu;
 use crate::training::umap_csr::{check_graph_size, UmapCsrGraph, GRAD_CLIP_VAL, GRAD_REP_EPS};
 use crate::training::umap_optimiser_gpu::{umap_edge_schedule_update, HILBERT_MIN_N};
 use crate::training::umap_optimisers::UmapOptimParams;
 use crate::utils::fft2d_gpu::{Fft2dPlan, FFT2D_MAX_N, FFT2D_MIN_N};
+use crate::utils::lmc::LmcState;
 use crate::utils::math::hilbert_order;
 
 ////////////
@@ -741,6 +745,76 @@ pub fn optimise_embedding_ibumap_gpu<T>(
 where
     T: ManifoldsFloatGpu,
 {
+    ibumap_gpu_impl(embd, graph, params, None, device, verbose)
+}
+
+/// [`optimise_embedding_ibumap_gpu`] with the landmark distance-correlation
+/// term, the GPU twin of the CPU `optimise_anchor_ibumap`.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `graph` - Symmetric adjacency list, `graph[i]` holding `(j, weight)`
+/// * `params` - As in [`optimise_embedding_ibumap_gpu`]
+/// * `lmc` - Distance-correlation state. Its weight follows the decay of the
+///   step size
+/// * `device` - CubeCL device
+/// * `verbose` - `0` silent, `1` progress
+///
+/// ### Returns
+///
+/// `Ok(())` on success; `GraphSizeMismatch` if `lmc` covers a different number
+/// of points, further errors as [`optimise_embedding_ibumap_gpu`].
+///
+/// ### References
+///
+/// Chen et al., arXiv:2610.01445, 2026 (ibUMAP); Gildenblat & Pahnke,
+/// AnchorMap, 2026.
+pub fn optimise_anchor_ibumap_gpu<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    lmc: &mut LmcState<T>,
+    device: Device,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloatGpu,
+{
+    if lmc.data.nrows() != embd.len() {
+        return Err(ManifoldsError::GraphSizeMismatch {
+            n_graph: lmc.data.nrows(),
+            n_embd: embd.len(),
+        });
+    }
+    ibumap_gpu_impl(embd, graph, params, Some(lmc), device, verbose)
+}
+
+/// Shared device-resident ibUMAP loop.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding, overwritten with the result
+/// * `graph` - Symmetric adjacency list
+/// * `params` - Optimisation parameters
+/// * `lmc` - Distance-correlation state, or `None`
+/// * `device` - CubeCL device
+/// * `verbose` - Verbosity level
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_embedding_ibumap_gpu`].
+fn ibumap_gpu_impl<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    mut lmc: Option<&mut LmcState<T>>,
+    device: Device,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloatGpu,
+{
     let n = embd.len();
     let n_epochs = params.epochs(n);
     if n == 0 {
@@ -827,6 +901,10 @@ where
         cubes_edges,
     };
     drop(csr);
+    let mut lmc_gpu = match lmc.as_deref() {
+        Some(state) => Some(LmcGpu::new(state, order.as_deref(), wg, &limits, &client)?),
+        None => None,
+    };
 
     let f = |v: f64| T::from_f64(v).unwrap();
     let two_ab = f(2.0) * params.a * params.b;
@@ -891,6 +969,19 @@ where
                 wg.trailing_zeros(),
                 plane_partitions(wg, &limits).is_some(),
             );
+        }
+        let mut lmc_live = false;
+        if let (Some(state), Some(dev)) = (lmc.as_deref_mut(), lmc_gpu.as_mut()) {
+            let decay = 1.0 - epoch as f64 / n_epochs as f64;
+            if let Some((weight, redrawn)) = state.next_epoch(epoch, n_epochs, decay) {
+                if redrawn {
+                    dev.refresh(state, &client)?;
+                }
+                dev.enqueue(&client, &st.pos_a, &st.pos_b, &st.ext_partial, true, weight);
+                lmc_live = true;
+            }
+        }
+        unsafe {
             umap_edge_schedule_update::launch_unchecked::<T>(
                 &client,
                 st.cubes_edges.clone(),
@@ -913,6 +1004,10 @@ where
                 hi - lo,
                 g.n_boxes
             );
+            if let (Some(dev), true) = (lmc_gpu.as_ref(), lmc_live) {
+                let (corr, radius) = dev.read_stats(&client)?;
+                println!("    distance correlation {corr:.4} | RMS radius {radius:.2}");
+            }
         }
     }
 
@@ -932,6 +1027,7 @@ where
 #[cfg(all(test, feature = "fft_tsne"))]
 mod tests {
     use super::*;
+    use crate::utils::lmc::LmcParams;
     use cubecl::wgpu::WgpuDevice;
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -984,15 +1080,67 @@ mod tests {
                 0,
             )
             .unwrap();
-            let (mut num, mut den) = (0.0f64, 0.0f64);
-            for ((c, g), s) in cpu.iter().zip(&gpu).zip(&start) {
-                for d in 0..2 {
-                    num += ((c[d] - g[d]) as f64).powi(2);
-                    den += ((c[d] - s[d]) as f64).powi(2);
-                }
-            }
-            let rel = (num / den).sqrt();
+            let rel = step_mismatch(&cpu, &gpu, &start);
             assert!(rel < 1e-3, "{epochs} epochs: step mismatch {rel:.2e}");
+        }
+    }
+
+    /// Difference between two embeddings over the movement of the first.
+    fn step_mismatch(a: &[Vec<f32>], b: &[Vec<f32>], start: &[Vec<f32>]) -> f64 {
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for ((a, b), s) in a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .zip(start.iter().flatten())
+        {
+            num += ((a - b) as f64).powi(2);
+            den += ((a - s) as f64).powi(2);
+        }
+        (num / den).sqrt()
+    }
+
+    #[test]
+    fn test_anchor_ibumap_gpu_tracks_cpu() {
+        // the larger one is relabelled
+        for n in [2_000, HILBERT_MIN_N] {
+            let (start, graph) = two_clusters(n);
+            let data = faer::Mat::from_fn(n, 3, |i, k| ((i * (k + 3)) % 101) as f32);
+            let params = UmapOptimParams::<f32> {
+                n_epochs: Some(5),
+                ..UmapOptimParams::default_2d()
+            };
+            let state = |weight| {
+                let p = LmcParams::new(weight, 1.0, 0.2, None, None);
+                LmcState::new(p, data.as_ref(), "euclidean", 1).unwrap()
+            };
+            let on_gpu = |weight| {
+                let mut embd = start.clone();
+                let device = WgpuDevice::default().into();
+                optimise_anchor_ibumap_gpu(
+                    &mut embd,
+                    &graph,
+                    &params,
+                    &mut state(weight),
+                    device,
+                    0,
+                )
+                .unwrap();
+                embd
+            };
+            let mut cpu = start.clone();
+            let field = IbumapField::Displacement;
+            optimise_anchor_ibumap(&mut cpu, &graph, &params, field, &mut state(0.5), 0).unwrap();
+            let gpu = on_gpu(0.5);
+            let rel = step_mismatch(&cpu, &gpu, &start);
+            assert!(rel < 1e-3, "{n} points: step mismatch {rel:.2e}");
+            assert_eq!(gpu, on_gpu(0.5));
+
+            let mut plain = start.clone();
+            let device = WgpuDevice::default().into();
+            optimise_embedding_ibumap_gpu(&mut plain, &graph, &params, device, 0).unwrap();
+            assert_eq!(plain, on_gpu(0.0));
+            assert!(step_mismatch(&plain, &gpu, &start) > 0.1);
         }
     }
 

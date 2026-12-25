@@ -1679,7 +1679,14 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
             );
         }
         if let Some((lmc, weight)) = lmc {
-            lmc.enqueue(client, &self.pos_a, &self.pos_b, &self.mean_partial, weight);
+            lmc.enqueue(
+                client,
+                &self.pos_a,
+                &self.pos_b,
+                &self.mean_partial,
+                false,
+                weight,
+            );
         }
         unsafe {
             tsne3k_recentre::launch_unchecked::<T>(
