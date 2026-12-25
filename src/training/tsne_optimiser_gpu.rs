@@ -16,6 +16,8 @@
 //! 5. attraction over the CSR graph fused with the gains / momentum update
 //! 6. recentre
 //!
+//! Large runs relabel the points once, see [`super::tsne_relabel`].
+//!
 //! The grid geometry is the CPU path's (`fft_grid_geometry`), zero-padded to
 //! the next power of two, so both backends give comparable embeddings. The
 //! embedding extent is read back every `GRID_CHECK_INTERVAL` epochs, and the
@@ -31,10 +33,10 @@ use cubecl::prelude::*;
 use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
 
-use crate::data::graph::coo_to_adjacency_list;
 use crate::data::structures::*;
 use crate::prelude::*;
 use crate::training::tsne_optimiser::*;
+use crate::training::tsne_relabel::{layout_order, permute_pairs, relabel_epoch, DeviceCsr};
 use crate::training::tsne_spline_gpu::SplineGrid;
 use crate::utils::dreams::DreamsState;
 use crate::utils::fft2d_gpu::{Fft2dPlan, FFT2D_MIN_N};
@@ -1526,24 +1528,7 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
             1u32 << (31 - w.leading_zeros())
         };
 
-        let adj = coo_to_adjacency_list(graph);
-        let mut indptr = Vec::with_capacity(n + 1);
-        indptr.push(0u32);
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        for row in &adj {
-            for &(j, w) in row {
-                indices.push(j as u32);
-                values.push(w);
-            }
-            indptr.push(indices.len() as u32);
-        }
-        // keep bindings valid on an edgeless graph
-        if indices.is_empty() {
-            indices.push(0);
-            values.push(T::zero());
-        }
-        let nnz = indices.len();
+        let csr = DeviceCsr::from_coo(graph, None);
 
         let mut pos_flat = Vec::with_capacity(2 * n);
         let mut half_span = 0.0f64;
@@ -1579,9 +1564,9 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
             pos_b: GpuTensor::empty(vec![2 * n], client)?,
             vel: GpuTensor::from_slice(&vec![T::zero(); 2 * n], vec![2 * n], client)?,
             gains: GpuTensor::from_slice(&vec![T::one(); 2 * n], vec![2 * n], client)?,
-            indptr: GpuTensor::from_slice(&indptr, vec![n + 1], client)?,
-            indices: GpuTensor::from_slice(&indices, vec![nnz], client)?,
-            values: GpuTensor::from_slice(&values, vec![nnz], client)?,
+            indptr: GpuTensor::from_slice(&csr.indptr, vec![n + 1], client)?,
+            indices: GpuTensor::from_slice(&csr.indices, vec![csr.indices.len()], client)?,
+            values: GpuTensor::from_slice(&csr.values, vec![csr.values.len()], client)?,
             rep: GpuTensor::empty(vec![2 * n], client)?,
             mean_partial: GpuTensor::empty(vec![2 * n_cubes_pts], client)?,
             extent_partial: GpuTensor::empty(vec![n_cubes_pts], client)?,
@@ -1596,6 +1581,43 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
             n_cubes_pts,
         };
         Ok((st, half_span))
+    }
+
+    /// Relabel the points along a Hilbert curve over the current layout.
+    ///
+    /// The extent and norm partials stay valid: only their reduction over all
+    /// points is ever read.
+    ///
+    /// ### Params
+    ///
+    /// * `graph` - The affinity graph the state was uploaded with
+    /// * `client` - CubeCL compute client
+    ///
+    /// ### Returns
+    ///
+    /// Permutation `order[new] = old`. Call at most once per run: `old` is the
+    /// input label only the first time.
+    fn relabel(
+        &mut self,
+        graph: &CoordinateList<T>,
+        client: &Client,
+    ) -> Result<Vec<usize>, ManifoldsError> {
+        let order = layout_order(&self.pos_a.clone().read(client)?);
+        let csr = DeviceCsr::from_coo(graph, Some(&order));
+        let shape = vec![csr.indices.len()];
+        self.indptr = GpuTensor::from_slice(&csr.indptr, vec![self.n + 1], client)?;
+        self.indices = GpuTensor::from_slice(&csr.indices, shape.clone(), client)?;
+        self.values = GpuTensor::from_slice(&csr.values, shape, client)?;
+
+        let mut pairs = vec![&mut self.pos_a, &mut self.vel, &mut self.gains];
+        if self.dreams {
+            pairs.push(&mut self.reference);
+        }
+        for t in pairs {
+            let moved = permute_pairs(&t.clone().read(client)?, &order);
+            *t = GpuTensor::from_slice(&moved, vec![moved.len()], client)?;
+        }
+        Ok(order)
     }
 
     /// Enqueue the attraction, the gains / momentum step from `pos_a` into
@@ -1822,6 +1844,8 @@ where
     };
 
     let mut last_span = half_span;
+    let relabel_at = relabel_epoch(n, params);
+    let mut order = None;
 
     for epoch in 0..params.n_epochs {
         if epoch > 0 && epoch % GRID_CHECK_INTERVAL == 0 {
@@ -1842,6 +1866,10 @@ where
                     repulsion.geometry().0
                 );
             }
+        }
+
+        if relabel_at == Some(epoch) {
+            order = Some(st.relabel(graph, &client)?);
         }
 
         sched.momentum = T::from_f64(if epoch < TSNE_MOMENTUM_SWITCH_ITER {
@@ -1865,7 +1893,8 @@ where
     }
 
     let out = st.pos_a.read(&client)?;
-    for (i, p) in embd.iter_mut().enumerate() {
+    for i in 0..n {
+        let p = &mut embd[order.as_ref().map_or(i, |o| o[i])];
         p[0] = out[2 * i];
         p[1] = out[2 * i + 1];
     }
@@ -1937,6 +1966,22 @@ mod tests {
         }
     }
 
+    /// Every point linked to the ones 7 and 611 labels on, both ways, with
+    /// weights that differ per edge.
+    fn ring_graph(n: usize) -> CoordinateList<f32> {
+        let mut graph = empty_graph(n);
+        for i in 0..n {
+            for d in [7, 611] {
+                let j = (i + d) % n;
+                let w = (1 + i % 5) as f32 / (10 * n) as f32;
+                graph.row_indices.extend([i, j]);
+                graph.col_indices.extend([j, i]);
+                graph.values.extend([w, w]);
+            }
+        }
+        graph
+    }
+
     /// Relative errors of `Z` and of the forces against direct sums.
     fn repulsion_errors(spline: bool) -> (f64, f64) {
         let n = 2_000;
@@ -1983,6 +2028,60 @@ mod tests {
             assert!(z_err < z_tol, "spline {spline}: Z error {z_err:.3e}");
             assert!(f_err < f_tol, "spline {spline}: force error {f_err:.3e}");
         }
+    }
+
+    #[test]
+    fn test_gpu_relabelled_step_matches_plain() {
+        let n = 2_000;
+        let embd = clustered(n, 30.0);
+        let graph = ring_graph(n);
+        let reference: Vec<Vec<f32>> = embd.iter().rev().cloned().collect();
+        let dreams = DreamsState::new(0.2f32, &reference).unwrap();
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let limits = GpuLimits::from_client(&client);
+        let sched = StepScalars {
+            exag: 4.0f32,
+            lr: 50.0,
+            momentum: 0.5,
+            min_gain: 0.01,
+            max_step: 5.0,
+            z_floor: 1e-12,
+            inv_ref_norm: (1.0 / dreams.ref_norm()) as f32,
+            dreams_keep: 0.8,
+            dreams_coef: 0.1,
+        };
+        let step = |moved: bool| {
+            let (mut st, half_span) =
+                TsneGpuState::upload(&embd, &graph, Some(&dreams), &limits, &client).unwrap();
+            // distinct per point, so a mixed-up label shows
+            let vel: Vec<f32> = (0..2 * n).map(|i| 1e-4 * i as f32).collect();
+            let gains: Vec<f32> = (0..2 * n).map(|i| 1.0 + 1e-3 * i as f32).collect();
+            st.vel = GpuTensor::from_slice(&vel, vec![2 * n], &client).unwrap();
+            st.gains = GpuTensor::from_slice(&gains, vec![2 * n], &client).unwrap();
+            let rep = Repulsion::new(true, half_span, &st, 3, &limits, &client).unwrap();
+            let order = if moved {
+                st.relabel(&graph, &client).unwrap()
+            } else {
+                (0..n).collect()
+            };
+            rep.enqueue(&client, &st);
+            st.enqueue_step(&client, &rep, &sched);
+            let out = st.pos_b.clone().read(&client).unwrap();
+            let mut back = vec![[0.0f32; 2]; n];
+            for (i, &old) in order.iter().enumerate() {
+                back[old] = [out[2 * i], out[2 * i + 1]];
+            }
+            back
+        };
+        let (plain, moved) = (step(false), step(true));
+        let mut largest_step = 0.0f32;
+        for ((a, b), p) in plain.iter().zip(&moved).zip(&embd) {
+            for d in 0..2 {
+                largest_step = largest_step.max((a[d] - p[d]).abs());
+                assert!((a[d] - b[d]).abs() < 1e-3, "{a:?} vs {b:?}");
+            }
+        }
+        assert!(largest_step > 0.1);
     }
 
     #[test]

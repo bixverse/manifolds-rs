@@ -8,17 +8,18 @@
 //!
 //! The atomic ranks make the in-box point order, and so the splat summation
 //! order, vary between runs: results are not bit-reproducible, as on cubecl.
+//! Large runs relabel the points once, see `training::tsne_relabel`.
 //!
 //! MLX's own ops only do the convolution: `rfft2`, one broadcast complex
 //! multiply against the two cached force spectra and a batched `irfft2`. `Z`
 //! is a sum over the charge spectrum. All `f32`.
 
-use crate::data::graph::coo_to_adjacency_list;
 use crate::data::structures::*;
 use crate::mlx::ffi::*;
 use crate::mlx::tsne_spline_mlx::{spline_repulsion, SplineGrid, SplineKernels};
 use crate::prelude::*;
 use crate::training::tsne_optimiser::*;
+use crate::training::tsne_relabel::{layout_order, permute_pairs, relabel_epoch, DeviceCsr};
 
 ////////////
 // Consts //
@@ -718,6 +719,28 @@ struct Constants {
     reference: Array,
 }
 
+impl Constants {
+    /// Copy the graph and the reference into MLX arrays.
+    ///
+    /// ### Params
+    ///
+    /// * `csr` - Affinity graph
+    /// * `reference` - Interleaved DREAMS reference, or the stub
+    ///
+    /// ### Returns
+    ///
+    /// The arrays.
+    fn new<T: ManifoldsFloat>(csr: &DeviceCsr<T>, reference: &[f32]) -> Self {
+        let values: Vec<f32> = csr.values.iter().map(|w| w.to_f32().unwrap()).collect();
+        Self {
+            indptr: Array::from_u32(&csr.indptr, &[csr.indptr.len() as i32]),
+            indices: Array::from_u32(&csr.indices, &[csr.indices.len() as i32]),
+            values: Array::from_f32(&values, &[values.len() as i32]),
+            reference: Array::from_f32(reference, &[reference.len() as i32]),
+        }
+    }
+}
+
 /// The arrays the step rewrites every epoch.
 struct StepState {
     /// Positions `[n, 2]`, centred
@@ -730,6 +753,41 @@ struct StepState {
     ext: Array,
     /// Per-threadgroup `sum x^2 + y^2` of `pos` `[n_groups]`
     norm: Array,
+}
+
+/// Relabel the points along a Hilbert curve over the current layout.
+///
+/// The extent and norm partials stay valid: only their reduction over all
+/// points is ever read.
+///
+/// ### Params
+///
+/// * `st` - State of the previous epoch
+/// * `c` - Constant arrays, replaced
+/// * `graph` - The affinity graph, in the input labels
+/// * `reference` - Interleaved DREAMS reference in the input labels, or `None`
+///
+/// ### Returns
+///
+/// Permutation `order[new] = old`. Call at most once per run: `old` is the
+/// input label only the first time.
+fn relabel<T: ManifoldsFloat>(
+    st: &mut StepState,
+    c: &mut Constants,
+    graph: &CoordinateList<T>,
+    reference: Option<&[f32]>,
+) -> Result<Vec<usize>, ManifoldsError> {
+    eval_all(&[&st.pos, &st.vel, &st.gains], false)?;
+    let order = layout_order(st.pos.as_f32()?);
+    for a in [&mut st.pos, &mut st.vel, &mut st.gains] {
+        *a = Array::from_f32(
+            &permute_pairs(a.as_f32()?, &order),
+            &[order.len() as i32, 2],
+        );
+    }
+    let reference = reference.map_or_else(|| vec![0.0; 2], |r| permute_pairs(r, &order));
+    *c = Constants::new(&DeviceCsr::from_coo(graph, Some(&order)), &reference);
+    Ok(order)
 }
 
 /// Queue the repulsion for the current positions: bucketing, splat, FFT
@@ -1169,24 +1227,6 @@ where
     let ni = params.n_interp_points;
     let f = |x: T| x.to_f32().unwrap();
 
-    // CSR, with a dummy entry so an edgeless graph still binds
-    let adj = coo_to_adjacency_list(graph);
-    let mut indptr = Vec::with_capacity(n + 1);
-    indptr.push(0u32);
-    let mut indices = Vec::new();
-    let mut values = Vec::new();
-    for row in &adj {
-        for &(j, w) in row {
-            indices.push(j as u32);
-            values.push(f(w));
-        }
-        indptr.push(indices.len() as u32);
-    }
-    if indices.is_empty() {
-        indices.push(0);
-        values.push(0.0);
-    }
-
     let pos: Vec<f32> = embd.iter().flat_map(|p| [f(p[0]), f(p[1])]).collect();
     let half_span = pos.iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
     let reference: Vec<f32> = match dreams {
@@ -1198,12 +1238,7 @@ where
     let s = Stream::default_gpu();
     let k = Kernels::new();
     let nn_i = n as i32;
-    let c = Constants {
-        indptr: Array::from_u32(&indptr, &[nn_i + 1]),
-        indices: Array::from_u32(&indices, &[indices.len() as i32]),
-        values: Array::from_f32(&values, &[values.len() as i32]),
-        reference: Array::from_f32(&reference, &[reference.len() as i32]),
-    };
+    let mut c = Constants::new(&DeviceCsr::from_coo(graph, None), &reference);
     // the first epoch reads the norm partials of the initial positions; one
     // full partial plus zeros sums to the same
     let ng = n_groups(n);
@@ -1237,6 +1272,8 @@ where
     fp[7] = dreams.map_or(1.0, |d| f(d.keep()));
 
     let mut last_span = half_span;
+    let relabel_at = relabel_epoch(n, params);
+    let mut order = None;
     for ep in 0..params.n_epochs {
         if ep > 0 && ep % GRID_CHECK_INTERVAL == 0 {
             eval_all(&[&st.ext], false)?;
@@ -1260,6 +1297,15 @@ where
                     repulsion.geometry().0
                 );
             }
+        }
+
+        if relabel_at == Some(ep) {
+            order = Some(relabel(
+                &mut st,
+                &mut c,
+                graph,
+                dreams.map(|_| &reference[..]),
+            )?);
         }
 
         let exag = if ep < params.early_exag_iter {
@@ -1298,7 +1344,8 @@ where
 
     eval_all(&[&st.pos], false)?;
     let out = st.pos.as_f32()?;
-    for (i, p) in embd.iter_mut().enumerate() {
+    for i in 0..n {
+        let p = &mut embd[order.as_ref().map_or(i, |o: &Vec<usize>| o[i])];
         p[0] = T::from(out[2 * i]).unwrap();
         p[1] = T::from(out[2 * i + 1]).unwrap();
     }
@@ -1354,6 +1401,22 @@ mod tests {
         }
     }
 
+    /// Every point linked to the ones 7 and 611 labels on, both ways, with
+    /// weights that differ per edge.
+    fn ring_graph(n: usize) -> CoordinateList<f32> {
+        let mut graph = empty_graph(n);
+        for i in 0..n {
+            for d in [7, 611] {
+                let j = (i + d) % n;
+                let w = (1 + i % 5) as f32 / (10 * n) as f32;
+                graph.row_indices.extend([i, j]);
+                graph.col_indices.extend([j, i]);
+                graph.values.extend([w, w]);
+            }
+        }
+        graph
+    }
+
     /// Relative errors of `Z` and of the forces against direct sums.
     fn repulsion_errors(spline: bool) -> (f64, f64) {
         let n = 2_000;
@@ -1406,6 +1469,59 @@ mod tests {
             let (z_err, f_err) = repulsion_errors(spline);
             assert!(z_err < z_tol, "spline {spline}: Z error {z_err:.3e}");
             assert!(f_err < f_tol, "spline {spline}: force error {f_err:.3e}");
+        }
+    }
+
+    #[test]
+    fn test_mlx_relabelled_step_matches_plain() {
+        let n = 2_000;
+        let pos = clustered(n, 30.0);
+        let graph = ring_graph(n);
+        let reference: Vec<f32> = pos.iter().rev().map(|v| 0.5 * v).collect();
+        let s = Stream::default_gpu();
+        let k = Kernels::new();
+        let half_span = pos.iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
+        let rep = Repulsion::Spline(
+            SplineKernels::new(),
+            SplineGrid::new(half_span, n, &s).unwrap(),
+        );
+        let fp = [4.0, 50.0, 0.5, 0.01, 5.0, 1e-12, 0.01, 0.8, 0.1];
+        let fp = Array::from_f32(&fp, &[N_STEP_PARAMS as i32]);
+        let step = |moved: bool| {
+            let mut c = Constants::new(&DeviceCsr::from_coo(&graph, None), &reference);
+            let mut norm = vec![0.0f32; n_groups(n)];
+            norm[0] = pos.iter().map(|v| v * v).sum();
+            // distinct per point, so a mixed-up label shows
+            let vel: Vec<f32> = (0..2 * n).map(|i| 1e-4 * i as f32).collect();
+            let gains: Vec<f32> = (0..2 * n).map(|i| 1.0 + 1e-3 * i as f32).collect();
+            let shape = [n as i32, 2];
+            let mut st = StepState {
+                pos: Array::from_f32(&pos, &shape),
+                vel: Array::from_f32(&vel, &shape),
+                gains: Array::from_f32(&gains, &shape),
+                ext: Array::from_f32(&vec![0.0; n_groups(n)], &[n_groups(n) as i32]),
+                norm: Array::from_f32(&norm, &[n_groups(n) as i32]),
+            };
+            let order = if moved {
+                relabel(&mut st, &mut c, &graph, Some(&reference)).unwrap()
+            } else {
+                (0..n).collect()
+            };
+            let next = epoch(&k, &rep, &c, &st, n, 3, true, &fp, &s).unwrap();
+            eval_all(&[&next.pos], false).unwrap();
+            let out = next.pos.as_f32().unwrap();
+            let mut back = vec![0.0f32; 2 * n];
+            for (i, &old) in order.iter().enumerate() {
+                back[2 * old] = out[2 * i];
+                back[2 * old + 1] = out[2 * i + 1];
+            }
+            back
+        };
+        let (plain, moved) = (step(false), step(true));
+        let largest_step = plain.iter().zip(&pos).map(|(a, b)| (a - b).abs());
+        assert!(largest_step.fold(0.0, f32::max) > 0.1);
+        for (a, b) in plain.iter().zip(&moved) {
+            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
         }
     }
 
