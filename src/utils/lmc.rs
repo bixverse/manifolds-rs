@@ -96,6 +96,43 @@ pub struct LmcParams<T> {
 }
 
 impl<T: ManifoldsFloat> LmcParams<T> {
+    /// Parameters with a given weight and defaults otherwise.
+    ///
+    /// ### Params
+    ///
+    /// * `weight` - Weight of the term
+    /// * `fade` - Fraction of the run, at the end, over which the weight falls
+    ///   to zero. Defaults to [`LMC_FADE`]
+    /// * `n_landmarks` - Number of landmarks. Defaults to [`LMC_LANDMARKS`]
+    /// * `refresh` - Epochs a set of landmarks is kept. Defaults to
+    ///   [`LMC_REFRESH`]
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new(
+        weight: T,
+        fade: Option<T>,
+        n_landmarks: Option<usize>,
+        refresh: Option<usize>,
+    ) -> Self {
+        Self {
+            weight,
+            fade: fade.unwrap_or_else(|| T::from_f64(LMC_FADE).unwrap()),
+            n_landmarks: n_landmarks.unwrap_or(LMC_LANDMARKS),
+            refresh: refresh.unwrap_or(LMC_REFRESH),
+        }
+    }
+
+    /// Defaults for anchor t-SNE.
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn anchor_tsne_default() -> Self {
+        Self::new(T::from_f64(ANCHOR_TSNE_WEIGHT).unwrap(), None, None, None)
+    }
+
     /// Weight at an epoch.
     ///
     /// ### Params
@@ -391,7 +428,7 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
         if weight <= 0.0 {
             return None;
         }
-        if self.active_epochs % self.params.refresh == 0 {
+        if self.active_epochs.is_multiple_of(self.params.refresh) {
             self.refresh();
         }
         self.active_epochs += 1;

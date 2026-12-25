@@ -1039,6 +1039,7 @@ where
         None,
         None,
         None,
+        None,
         seed,
         verbose,
     )
@@ -1063,6 +1064,8 @@ where
 ///   and `params.initialisation` is ignored
 /// * `dreams_reference` - DREAMS reference embedding `[2][n_samples]`;
 ///   `None` uses PCA. Ignored without `dreams_lambda`
+/// * `lmc_params` - Knobs of the distance-correlation term for anchor t-SNE,
+///   or `None` for plain t-SNE
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -1080,6 +1083,7 @@ fn tsne_inner<T>(
     dens_params: Option<DensParams<T>>,
     dreams_lambda: Option<T>,
     dreams_reference: Option<Vec<Vec<T>>>,
+    lmc_params: Option<LmcParams<T>>,
     seed: usize,
     verbose: usize,
 ) -> Result<Vec<Vec<T>>, ManifoldsError>
@@ -1096,9 +1100,14 @@ where
     }
 
     let verbosity = parse_verbosity_level(verbose);
-    let name = match (dens_params.is_some(), dreams_lambda.is_some()) {
-        (true, _) => "densNE",
-        (_, true) => "DREAMS",
+    let name = match (
+        dens_params.is_some(),
+        dreams_lambda.is_some(),
+        lmc_params.is_some(),
+    ) {
+        (true, _, _) => "densNE",
+        (_, true, _) => "DREAMS",
+        (_, _, true) => "anchor t-SNE",
         _ => "t-SNE",
     };
     let start_run = Instant::now();
@@ -1200,6 +1209,28 @@ where
     // 3. optimise
     let start_optim = Instant::now();
     match tsne_approx {
+        opt if lmc_params.is_some() => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via FFT t-SNE with distance correlation ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            let mut lmc = LmcState::new(
+                lmc_params.expect("checked by the arm's guard"),
+                data,
+                &params.nn_params.dist_metric,
+                seed as u64,
+            )?;
+            optimise_anchor_tsne(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                &mut lmc,
+                &opt,
+                verbose,
+            )?;
+        }
         TsneOpt::BarnesHut => {
             if verbosity.normal_verbosity() {
                 println!(
@@ -2008,6 +2039,7 @@ where
         Some(params.dens_params),
         None,
         None,
+        None,
         seed,
         verbose,
     )
@@ -2249,6 +2281,7 @@ where
         None,
         Some(params.lambda),
         reference,
+        None,
         seed,
         verbose,
     )
@@ -2340,6 +2373,157 @@ where
         None,
         Some(params.lambda),
         reference,
+        seed,
+        verbose,
+    )
+}
+
+//////////////////
+// Anchor t-SNE //
+//////////////////
+
+/// Parameters for anchor t-SNE, t-SNE with a landmark distance-correlation
+/// term.
+#[cfg(feature = "fft_tsne")]
+#[derive(Debug, Clone)]
+pub struct AnchorTsneParams<T> {
+    /// The underlying t-SNE parameters. The learning rate defaults to
+    /// `N.max(200)`, higher than in plain t-SNE.
+    pub tsne_params: TsneParams<T>,
+    /// Knobs of the distance-correlation term
+    pub lmc_params: LmcParams<T>,
+}
+
+#[cfg(feature = "fft_tsne")]
+impl<T> Default for AnchorTsneParams<T>
+where
+    T: ManifoldsFloat,
+{
+    fn default() -> Self {
+        Self {
+            tsne_params: TsneParams::default(),
+            lmc_params: LmcParams::anchor_tsne_default(),
+        }
+    }
+}
+
+#[cfg(feature = "fft_tsne")]
+impl<T> AnchorTsneParams<T>
+where
+    T: ManifoldsFloat,
+{
+    /// Full-control constructor.
+    ///
+    /// ### Params
+    ///
+    /// * `tsne_params` - The underlying t-SNE parameters
+    /// * `lmc_params` - Knobs of the distance-correlation term
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new(tsne_params: TsneParams<T>, lmc_params: LmcParams<T>) -> Self {
+        Self {
+            tsne_params,
+            lmc_params,
+        }
+    }
+
+    /// 2D defaults with the two knobs most worth tuning exposed.
+    ///
+    /// ### Params
+    ///
+    /// * `perplexity` - Target perplexity. Defaults to the t-SNE default of 30
+    /// * `weight` - Weight of the distance-correlation term. Larger values buy
+    ///   global structure with local structure
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new_default_2d(perplexity: Option<T>, weight: Option<T>) -> Self {
+        let mut lmc_params = LmcParams::anchor_tsne_default();
+        lmc_params.weight = weight.unwrap_or(lmc_params.weight);
+        Self {
+            tsne_params: TsneParams::new_default_2d(perplexity),
+            lmc_params,
+        }
+    }
+}
+
+/// Run anchor t-SNE, t-SNE that also preserves the order of large distances
+///
+/// Adds a term that raises the correlation between embedding distances and the
+/// ranks of the data distances, over all pairs of a point and a small set of
+/// landmarks. Plain t-SNE is free to place clusters anywhere; with the term,
+/// clusters that are close in the data tend to be close in the embedding.
+///
+/// ### Algorithm
+///
+/// 1. Affinity graph, initialisation and early exaggeration exactly as t-SNE
+/// 2. From then on, move every point along the gradient of the correlation
+///    after each t-SNE update. Landmarks are redrawn every few epochs
+/// 3. Fade the term out over the last `lmc_params.fade` of the epochs, so the
+///    local structure settles
+///
+/// The distances are taken in `data` with the metric of the kNN search. They
+/// carry batch effects like any other distance in that space.
+///
+/// ### Params
+///
+/// * `data` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`ManifoldsMatrix`].
+/// * `precomputed_knn` - Precomputed k-nearest neighbours and distances. Needs
+///   to be a tuple of `(Vec<Vec<usize>>, Vec<Vec<T>>)` with indices and
+///   distances excluding self.
+/// * `params` - Anchor t-SNE parameters
+/// * `approx_type` - `"fft"`, `"fft_3k" | "3-kernel"` or `"fft_spline"`
+/// * `seed` - Random seed for reproducibility
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// Embedding coordinates as `Vec<Vec<T>>` where the outer vector has length
+/// `n_dim` and the inner vectors length `n_samples`.
+///
+/// ### Errors
+///
+/// [`ManifoldsError::UnsupportedCombination`] for any other `approx_type`,
+/// [`ManifoldsError::LmcInvalidParams`] if a knob is out of range,
+/// [`ManifoldsError::LmcDegenerateDistances`] if the points are all equally far
+/// apart. Otherwise the same errors as [`tsne`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026, whose point-level loss this uses.
+/// Anchor t-SNE is not a port of AnchorMap; see [`crate::utils::lmc`]
+#[cfg(feature = "fft_tsne")]
+pub fn anchor_tsne<T>(
+    data: impl ManifoldsMatrix<T>,
+    precomputed_knn: PreComputedKnn<T>,
+    params: &AnchorTsneParams<T>,
+    approx_type: &str,
+    seed: usize,
+    verbose: usize,
+) -> Result<Vec<Vec<T>>, ManifoldsError>
+where
+    T: ManifoldsFloat + FftFloat,
+    HnswIndex<T>: HnswState<T>,
+    StandardNormal: Distribution<T>,
+    NNDescent<T>: ApplySortedUpdates<T> + NNDescentQuery<T>,
+{
+    let data_input = data.to_mat_input();
+    let data = data_input.as_mat_ref();
+    tsne_inner(
+        data,
+        precomputed_knn,
+        &params.tsne_params,
+        approx_type,
+        None,
+        None,
+        None,
+        Some(params.lmc_params),
         seed,
         verbose,
     )

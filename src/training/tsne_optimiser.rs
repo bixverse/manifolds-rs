@@ -11,8 +11,6 @@ use crate::prelude::*;
 use crate::utils::bh_tree::*;
 use crate::utils::density::*;
 use crate::utils::dreams::*;
-#[cfg(feature = "fft_tsne")]
-use crate::utils::lmc::*;
 use crate::utils::prefetch::prefetch_read;
 
 #[cfg(feature = "fft_tsne")]
@@ -55,6 +53,12 @@ const TSNE_LR_DIVISOR: f64 = 12.0;
 
 /// Floor for the default learning rate heuristic.
 const TSNE_LR_FLOOR: f64 = 200.0;
+
+/// As `TSNE_LR_DIVISOR`, for anchor t-SNE. The global term holds the embedding
+/// together, and only a high rate lets the local structure recover once the
+/// term fades.
+#[cfg(feature = "fft_tsne")]
+const ANCHOR_TSNE_LR_DIVISOR: f64 = 1.0;
 
 /// How many neighbours ahead the den-SNE attraction sweep prefetches.
 ///
@@ -1230,7 +1234,8 @@ where
 ///
 /// * `embd` - Initial embedding coordinates, shape `[n_samples][2]`; updated
 ///   in place.
-/// * `params` - Optimisation hyperparameters
+/// * `params` - Optimisation hyperparameters. The learning rate defaults to
+///   `N.max(200)`, higher than in plain t-SNE.
 /// * `graph` - Sparse high-dimensional affinities (P matrix in COO format)
 /// * `lmc` - Distance-correlation state. Active once early exaggeration is
 ///   over.
@@ -1268,9 +1273,17 @@ where
             })
         }
     };
+    let lr = params.lr.unwrap_or_else(|| {
+        let n = embd.len() as f64;
+        T::from_f64((n / ANCHOR_TSNE_LR_DIVISOR).max(TSNE_LR_FLOOR)).unwrap()
+    });
+    let params = TsneOptimParams {
+        lr: Some(lr),
+        ..params.clone()
+    };
     optimise_fft_tsne_impl(
         embd,
-        params,
+        &params,
         graph,
         None,
         None,
@@ -1312,6 +1325,7 @@ enum FftRepulsion {
 /// `Ok(())` on success, or `Err(ManifoldsError::IncorrectDim)` if the
 /// embedding is not 2D.
 #[cfg(feature = "fft_tsne")]
+#[allow(clippy::too_many_arguments)]
 fn optimise_fft_tsne_impl<T>(
     embd: &mut [Vec<T>],
     params: &TsneOptimParams<T>,
@@ -1988,6 +2002,7 @@ mod test_tsne_optimiser {
         let params = TsneOptimParams {
             n_epochs: 60,
             early_exag_iter: 20,
+            lr: Some(300.0),
             ..TsneOptimParams::default()
         };
         let run = |weight: f64, threads: usize| {
