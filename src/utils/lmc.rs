@@ -50,7 +50,7 @@ pub const ANCHOR_UMAP_FADE: f64 = 0.1;
 
 /// Default weight for anchor t-SNE. Higher values buy global structure with
 /// local structure.
-pub const ANCHOR_TSNE_WEIGHT: f64 = 0.03;
+pub const ANCHOR_TSNE_WEIGHT: f64 = 0.01;
 
 /// Default number of landmarks. Fewer are cheaper, but the noise of the draw
 /// costs local structure.
