@@ -52,6 +52,16 @@ fn write_f32(path: &str, embd: &[Vec<f32>]) {
     fs::write(path, bytes).unwrap();
 }
 
+/// Schedule and landmarks from `AN_END`, `AN_FADE`, `AN_L` and `AN_REFRESH`.
+fn override_schedule(p: &mut LmcParams<f32>) {
+    p.end = env_or("AN_END", &p.end.to_string()).parse().unwrap();
+    p.fade = env_or("AN_FADE", &p.fade.to_string()).parse().unwrap();
+    p.n_landmarks = env_or("AN_L", &p.n_landmarks.to_string()).parse().unwrap();
+    p.refresh = env_or("AN_REFRESH", &p.refresh.to_string())
+        .parse()
+        .unwrap();
+}
+
 /// t-SNE with and without the term, from one affinity graph.
 #[test]
 #[ignore]
@@ -103,12 +113,9 @@ fn anchor_tsne_sweep() {
                         .unwrap()
                 }
                 "anchor" => {
-                    let p = LmcParams {
-                        weight: value,
-                        fade: env_or("AN_FADE", "0.2").parse().unwrap(),
-                        n_landmarks: env_or("AN_L", "64").parse().unwrap(),
-                        refresh: env_or("AN_REFRESH", "4").parse().unwrap(),
-                    };
+                    let mut p = LmcParams::anchor_tsne_default();
+                    p.weight = value;
+                    override_schedule(&mut p);
                     let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", seed).unwrap();
                     let opt = TsneOpt::FftSpline;
                     optimise_anchor_tsne(&mut embd, optim, &graph, &mut lmc, &opt, verbose).unwrap()
@@ -160,9 +167,9 @@ fn anchor_umap_sweep() {
         for run in env_or("AN_RUNS", "ibumap:0").split(',') {
             let (kind, weight) = run.split_once(':').unwrap_or((run, "0"));
             let weight: f32 = weight.parse().unwrap();
-            let fade = env_or("AN_FADE", "0.2").parse().unwrap();
-            let landmarks = env_or("AN_L", "64").parse().unwrap();
-            let p = LmcParams::new(weight, Some(fade), Some(landmarks), None);
+            let mut p = LmcParams::anchor_umap_default();
+            p.weight = weight;
+            override_schedule(&mut p);
             let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", seed).unwrap();
             let mut embd = start.clone();
             let field = IbumapField::Displacement;

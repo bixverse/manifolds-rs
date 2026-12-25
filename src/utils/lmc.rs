@@ -32,9 +32,21 @@ use crate::utils::traits::*;
 // Globals //
 /////////////
 
-/// Default fraction of the run, at the end, over which the weight falls to
-/// zero, so the local structure settles without the global pull.
-pub const LMC_FADE: f64 = 0.2;
+/// Default fraction of the run over which the weight falls to zero in anchor
+/// t-SNE.
+pub const ANCHOR_TSNE_FADE: f64 = 0.2;
+
+/// Default weight for anchor UMAP.
+pub const ANCHOR_UMAP_WEIGHT: f64 = 0.2;
+
+/// Default fraction of the run after which the term is off in anchor UMAP. UMAP
+/// steps shrink to zero, so clusters the term has pushed into each other only
+/// separate again if it stops while the steps are still large.
+pub const ANCHOR_UMAP_END: f64 = 0.3;
+
+/// Default fraction of the run over which the weight falls to zero in anchor
+/// UMAP.
+pub const ANCHOR_UMAP_FADE: f64 = 0.1;
 
 /// Default weight for anchor t-SNE. Higher values buy global structure with
 /// local structure.
@@ -87,7 +99,9 @@ const LMC_CHUNK: usize = 1024;
 pub struct LmcParams<T> {
     /// Weight of the term. `0` disables it.
     pub weight: T,
-    /// Fraction of the run, at the end, over which the weight falls to zero
+    /// Fraction of the run after which the term is off
+    pub end: T,
+    /// Fraction of the run, up to `end`, over which the weight falls to zero
     pub fade: T,
     /// Number of landmarks
     pub n_landmarks: usize,
@@ -96,13 +110,14 @@ pub struct LmcParams<T> {
 }
 
 impl<T: ManifoldsFloat> LmcParams<T> {
-    /// Parameters with a given weight and defaults otherwise.
+    /// Full-control constructor.
     ///
     /// ### Params
     ///
     /// * `weight` - Weight of the term
-    /// * `fade` - Fraction of the run, at the end, over which the weight falls
-    ///   to zero. Defaults to [`LMC_FADE`]
+    /// * `end` - Fraction of the run after which the term is off
+    /// * `fade` - Fraction of the run, up to `end`, over which the weight falls
+    ///   to zero
     /// * `n_landmarks` - Number of landmarks. Defaults to [`LMC_LANDMARKS`]
     /// * `refresh` - Epochs a set of landmarks is kept. Defaults to
     ///   [`LMC_REFRESH`]
@@ -112,25 +127,50 @@ impl<T: ManifoldsFloat> LmcParams<T> {
     /// The parameter set.
     pub fn new(
         weight: T,
-        fade: Option<T>,
+        end: T,
+        fade: T,
         n_landmarks: Option<usize>,
         refresh: Option<usize>,
     ) -> Self {
         Self {
             weight,
-            fade: fade.unwrap_or_else(|| T::from_f64(LMC_FADE).unwrap()),
+            end,
+            fade,
             n_landmarks: n_landmarks.unwrap_or(LMC_LANDMARKS),
             refresh: refresh.unwrap_or(LMC_REFRESH),
         }
     }
 
-    /// Defaults for anchor t-SNE.
+    /// Defaults for anchor t-SNE, active to the end of the run.
     ///
     /// ### Returns
     ///
     /// The parameter set.
     pub fn anchor_tsne_default() -> Self {
-        Self::new(T::from_f64(ANCHOR_TSNE_WEIGHT).unwrap(), None, None, None)
+        let c = |v: f64| T::from_f64(v).unwrap();
+        Self::new(
+            c(ANCHOR_TSNE_WEIGHT),
+            T::one(),
+            c(ANCHOR_TSNE_FADE),
+            None,
+            None,
+        )
+    }
+
+    /// Defaults for anchor UMAP, active early in the run only.
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn anchor_umap_default() -> Self {
+        let c = |v: f64| T::from_f64(v).unwrap();
+        Self::new(
+            c(ANCHOR_UMAP_WEIGHT),
+            c(ANCHOR_UMAP_END),
+            c(ANCHOR_UMAP_FADE),
+            None,
+            None,
+        )
     }
 
     /// Weight at an epoch.
@@ -142,10 +182,13 @@ impl<T: ManifoldsFloat> LmcParams<T> {
     ///
     /// ### Returns
     ///
-    /// The weight, constant and then falling linearly to zero.
+    /// The weight, constant and then falling linearly to zero at `end`.
     fn weight_at(&self, epoch: usize, n_epochs: usize) -> f64 {
         let fade = self.fade.to_f64().unwrap() * n_epochs as f64;
-        let left = n_epochs.saturating_sub(epoch) as f64;
+        let left = self.end.to_f64().unwrap() * n_epochs as f64 - epoch as f64;
+        if left <= 0.0 {
+            return 0.0;
+        }
         let factor = if left < fade { left / fade } else { 1.0 };
         self.weight.to_f64().unwrap() * factor
     }
@@ -283,15 +326,18 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
         metric: &str,
         seed: u64,
     ) -> Result<Self, ManifoldsError> {
+        let end = params.end.to_f64().unwrap_or(f64::NAN);
         let fade = params.fade.to_f64().unwrap_or(f64::NAN);
         let weight = params.weight.to_f64().unwrap_or(f64::NAN);
-        if !(0.0..=1.0).contains(&fade)
+        if !(0.0..=1.0).contains(&end)
+            || !(0.0..=1.0).contains(&fade)
             || !(weight >= 0.0 && weight.is_finite())
             || params.n_landmarks == 0
             || params.refresh == 0
         {
             return Err(ManifoldsError::LmcInvalidParams {
                 weight,
+                end,
                 fade,
                 n_landmarks: params.n_landmarks,
                 refresh: params.refresh,
@@ -629,6 +675,7 @@ mod tests {
     fn params() -> LmcParams<f64> {
         LmcParams {
             weight: 1.0,
+            end: 1.0,
             fade: 0.2,
             n_landmarks: 16,
             refresh: 4,
@@ -759,11 +806,15 @@ mod tests {
 
     #[test]
     fn test_lmc_weight_schedule() {
-        let p = params();
+        let mut p = params();
         assert_eq!(p.weight_at(10, 100), 1.0);
         assert_eq!(p.weight_at(80, 100), 1.0);
         assert_relative_eq!(p.weight_at(90, 100), 0.5);
         assert_relative_eq!(p.weight_at(99, 100), 0.05);
+        p.end = 0.5;
+        assert_eq!(p.weight_at(30, 100), 1.0);
+        assert_relative_eq!(p.weight_at(40, 100), 0.5);
+        assert_eq!(p.weight_at(50, 100), 0.0);
     }
 
     #[test]

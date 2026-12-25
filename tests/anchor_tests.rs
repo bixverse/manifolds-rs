@@ -86,7 +86,7 @@ fn anchor_umap_integration_03_weight_zero_is_plain_and_threads_agree() {
                 .build()
                 .unwrap();
             pool.install(|| {
-                let p = LmcParams::new(weight, None, None, None);
+                let p = LmcParams::new(weight, 1.0, 0.2, None, None);
                 let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", 1).unwrap();
                 let mut e = start.clone();
                 if ibumap {
@@ -108,4 +108,39 @@ fn anchor_umap_integration_03_weight_zero_is_plain_and_threads_agree() {
         assert_ne!(on, plain);
         assert_eq!(on, run(0.1, 1));
     }
+}
+
+#[test]
+fn anchor_umap_integration_04_improves_distance_correlation() {
+    let (data, _) = create_diagnostic_data(100, 20, 42);
+    let mut params = AnchorUmapParams::<f64>::default();
+    for optimiser in ["ibumap", "adam_parallel"] {
+        params.umap_params.optimiser = optimiser.to_string();
+        params.umap_params.initialisation = "random".to_string();
+        let plain = umap(data.as_ref(), None, &params.umap_params, 42, 0).unwrap();
+        let anchor = anchor_umap(data.as_ref(), None, &params, 42, 0).unwrap();
+        assert!(anchor.iter().flatten().all(|v| v.is_finite()));
+        let (p, a) = (
+            distance_correlation(&data, &plain),
+            distance_correlation(&data, &anchor),
+        );
+        assert!(a > p, "{optimiser}: anchor {a:.3} vs plain {p:.3}");
+    }
+}
+
+#[test]
+fn anchor_umap_integration_05_rejects_what_it_cannot_run() {
+    let (data, _) = create_diagnostic_data(50, 10, 42);
+    let mut params = AnchorUmapParams::<f64>::default();
+    params.umap_params.n_dim = 3;
+    assert!(matches!(
+        anchor_umap(data.as_ref(), None, &params, 42, 0),
+        Err(ManifoldsError::IncorrectDim { n_dim: 3 })
+    ));
+    params.umap_params.n_dim = 2;
+    params.umap_params.optimiser = "sgd".to_string();
+    assert!(matches!(
+        anchor_umap(data.as_ref(), None, &params, 42, 0),
+        Err(ManifoldsError::UnsupportedCombination { .. })
+    ));
 }

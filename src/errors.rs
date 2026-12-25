@@ -237,10 +237,12 @@ pub enum ManifoldsError {
 
     // -- distance correlation --
     /// Error if a knob of the distance-correlation term is out of range
-    #[error("Distance correlation: weight = {weight} must be finite and >= 0, fade = {fade} in [0, 1], n_landmarks = {n_landmarks} and refresh = {refresh} positive")]
+    #[error("Distance correlation: weight = {weight} must be finite and >= 0, end = {end} and fade = {fade} in [0, 1], n_landmarks = {n_landmarks} and refresh = {refresh} positive")]
     LmcInvalidParams {
         /// The provided weight
         weight: f64,
+        /// The provided end fraction
+        end: f64,
         /// The provided fade fraction
         fade: f64,
         /// The provided number of landmarks

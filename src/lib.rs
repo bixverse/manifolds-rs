@@ -417,14 +417,20 @@ where
 {
     let data_input = data.to_mat_input();
     let data = data_input.as_mat_ref();
-    umap_inner(data, precomputed_knn, umap_params, None, seed, verbose)
+    umap_inner(
+        data,
+        precomputed_knn,
+        umap_params,
+        None,
+        None,
+        seed,
+        verbose,
+    )
 }
 
-/// Shared body of [`umap`] and [`densmap`].
+/// Shared body of [`umap`], [`densmap`] and [`anchor_umap`].
 ///
-/// Split out so the density-preserving variant is a parameter rather than a
-/// second copy of the pipeline. `dens_params` is the only difference between
-/// the two entry points.
+/// Split out so the variants are parameters rather than copies of the pipeline.
 ///
 /// ### Params
 ///
@@ -432,6 +438,8 @@ where
 /// * `precomputed_knn` - Precomputed k-nearest neighbours and distances
 /// * `umap_params` - UMAP parameters
 /// * `dens_params` - Density knobs for densMAP, or `None` for plain UMAP
+/// * `lmc_params` - Knobs of the distance-correlation term for anchor UMAP, or
+///   `None` for plain UMAP
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -444,6 +452,7 @@ fn umap_inner<T>(
     precomputed_knn: PreComputedKnn<T>,
     umap_params: &UmapParams<T>,
     dens_params: Option<DensParams<T>>,
+    lmc_params: Option<LmcParams<T>>,
     seed: usize,
     verbose: usize,
 ) -> Result<Vec<Vec<T>>, ManifoldsError>
@@ -454,10 +463,10 @@ where
     NNDescent<T>: ApplySortedUpdates<T> + NNDescentQuery<T>,
 {
     let verbosity = parse_verbosity_level(verbose);
-    let name = if dens_params.is_some() {
-        "densMAP"
-    } else {
-        "UMAP"
+    let name = match (dens_params.is_some(), lmc_params.is_some()) {
+        (true, _) => "densMAP",
+        (_, true) => "anchor UMAP",
+        _ => "UMAP",
     };
     let start_run = Instant::now();
     if verbosity.normal_verbosity() {
@@ -485,6 +494,35 @@ where
         }
     });
     let optimiser = parse_umap_optimiser(&umap_params.optimiser).unwrap_or_default();
+
+    let mut lmc_state = match lmc_params {
+        Some(lmc_params) => {
+            if umap_params.n_dim != 2 {
+                return Err(ManifoldsError::IncorrectDim {
+                    n_dim: umap_params.n_dim,
+                });
+            }
+            let supported = match optimiser {
+                UmapOptimiser::AdamParallel => true,
+                #[cfg(feature = "fft_tsne")]
+                UmapOptimiser::Ibumap(_) => true,
+                _ => false,
+            };
+            if !supported {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "anchor UMAP",
+                    context: "a UMAP optimiser other than \"ibumap\", \"ibumap_moments\" and \"adam_parallel\"",
+                });
+            }
+            Some(LmcState::new(
+                lmc_params,
+                data,
+                &umap_params.nn_params.dist_metric,
+                seed as u64,
+            )?)
+        }
+        None => None,
+    };
 
     if verbosity.detailed_verbosity() {
         println!(
@@ -611,16 +649,24 @@ where
                 verbose,
             )?;
         }
-        UmapOptimiser::AdamParallel => {
-            optimise_embedding_adam_parallel(
+        UmapOptimiser::AdamParallel => match lmc_state.as_mut() {
+            Some(lmc) => optimise_anchor_adam_parallel(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
+                lmc,
+                seed as u64,
+                verbose,
+            )?,
+            None => optimise_embedding_adam_parallel(
                 &mut embd,
                 &graph_adj,
                 &umap_params.optim_params,
                 dens_state.as_ref(),
                 seed as u64,
                 verbose,
-            )?;
-        }
+            )?,
+        },
         UmapOptimiser::AdamV06 => {
             if dens_state.is_some() {
                 return Err(ManifoldsError::UnsupportedCombination {
@@ -675,13 +721,23 @@ where
                     context: "the ibUMAP optimisers",
                 });
             }
-            crate::training::ibumap_optimiser::optimise_embedding_ibumap(
-                &mut embd,
-                &graph_adj,
-                &umap_params.optim_params,
-                field,
-                verbose,
-            )?;
+            match lmc_state.as_mut() {
+                Some(lmc) => crate::training::ibumap_optimiser::optimise_anchor_ibumap(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    field,
+                    lmc,
+                    verbose,
+                )?,
+                None => crate::training::ibumap_optimiser::optimise_embedding_ibumap(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    field,
+                    verbose,
+                )?,
+            }
         }
         #[cfg(mlx_available)]
         UmapOptimiser::IbumapMlx => {
@@ -1880,6 +1936,153 @@ where
         precomputed_knn,
         &params.umap_params,
         Some(params.dens_params),
+        None,
+        seed,
+        verbose,
+    )
+}
+
+/////////////////
+// anchor UMAP //
+/////////////////
+
+/// Parameters for anchor UMAP, UMAP with a landmark distance-correlation term.
+#[derive(Debug, Clone)]
+pub struct AnchorUmapParams<T> {
+    /// The underlying UMAP parameters. The optimiser defaults to `"ibumap"`
+    /// with the `fft_tsne` feature and to `"adam_parallel"` without.
+    pub umap_params: UmapParams<T>,
+    /// Knobs of the distance-correlation term
+    pub lmc_params: LmcParams<T>,
+}
+
+impl<T> Default for AnchorUmapParams<T>
+where
+    T: ManifoldsFloat,
+{
+    fn default() -> Self {
+        Self::new_default_2d(None, None, None)
+    }
+}
+
+impl<T> AnchorUmapParams<T>
+where
+    T: ManifoldsFloat,
+{
+    /// Full-control constructor.
+    ///
+    /// ### Params
+    ///
+    /// * `umap_params` - The underlying UMAP parameters
+    /// * `lmc_params` - Knobs of the distance-correlation term
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new(umap_params: UmapParams<T>, lmc_params: LmcParams<T>) -> Self {
+        Self {
+            umap_params,
+            lmc_params,
+        }
+    }
+
+    /// 2D defaults with the knobs most worth tuning exposed.
+    ///
+    /// ### Params
+    ///
+    /// * `min_dist` - Minimum distance between embedded points. Defaults to the
+    ///   UMAP default
+    /// * `spread` - Effective scale of embedded points. Defaults to the UMAP
+    ///   default
+    /// * `weight` - Weight of the distance-correlation term
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new_default_2d(min_dist: Option<T>, spread: Option<T>, weight: Option<T>) -> Self {
+        let mut umap_params = UmapParams::new_default_2d(min_dist, spread);
+        if cfg!(feature = "fft_tsne") {
+            umap_params.optimiser = "ibumap".to_string();
+        }
+        let mut lmc_params = LmcParams::anchor_umap_default();
+        lmc_params.weight = weight.unwrap_or(lmc_params.weight);
+        Self {
+            umap_params,
+            lmc_params,
+        }
+    }
+}
+
+/// Run anchor UMAP, UMAP that also preserves the order of large distances
+///
+/// Adds a term that raises the correlation between embedding distances and the
+/// ranks of the data distances, over all pairs of a point and a small set of
+/// landmarks. Plain UMAP is free to place clusters anywhere; with the term,
+/// clusters that are close in the data tend to be close in the embedding.
+///
+/// ### Algorithm
+///
+/// 1. Graph and initialisation exactly as UMAP
+/// 2. Until `lmc_params.end`, move every point along the gradient of the
+///    correlation on top of each UMAP update. Landmarks are redrawn every few
+///    epochs
+/// 3. Finish as plain UMAP, so clusters the term has pushed together separate
+///
+/// The distances are taken in `data` with the metric of the kNN search. They
+/// carry batch effects like any other distance in that space. 2D only.
+///
+/// ### Params
+///
+/// * `data` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`ManifoldsMatrix`].
+/// * `precomputed_knn` - Precomputed k-nearest neighbours and distances. Needs
+///   to be a tuple of `(Vec<Vec<usize>>, Vec<Vec<T>>)` with indices and
+///   distances excluding self.
+/// * `params` - Anchor UMAP parameters. The optimiser is one of `"ibumap"`,
+///   `"ibumap_moments"` and `"adam_parallel"`
+/// * `seed` - Random seed for reproducibility
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// Embedding coordinates as `Vec<Vec<T>>` where the outer vector has length
+/// `n_dim` and the inner vectors length `n_samples`.
+///
+/// ### Errors
+///
+/// [`ManifoldsError::UnsupportedCombination`] for any other optimiser,
+/// [`ManifoldsError::IncorrectDim`] unless `n_dim` is 2,
+/// [`ManifoldsError::LmcInvalidParams`] if a knob is out of range,
+/// [`ManifoldsError::LmcDegenerateDistances`] if the points are all equally far
+/// apart. Otherwise the same errors as [`umap`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026, whose point-level loss this uses.
+/// AnchorMap itself is a t-SNE; see [`crate::utils::lmc`]
+pub fn anchor_umap<T>(
+    data: impl ManifoldsMatrix<T>,
+    precomputed_knn: PreComputedKnn<T>,
+    params: &AnchorUmapParams<T>,
+    seed: usize,
+    verbose: usize,
+) -> Result<Vec<Vec<T>>, ManifoldsError>
+where
+    T: ManifoldsFloat,
+    HnswIndex<T>: HnswState<T>,
+    StandardNormal: Distribution<T>,
+    NNDescent<T>: ApplySortedUpdates<T> + NNDescentQuery<T>,
+{
+    let data_input = data.to_mat_input();
+    let data = data_input.as_mat_ref();
+    umap_inner(
+        data,
+        precomputed_knn,
+        &params.umap_params,
+        None,
+        Some(params.lmc_params),
         seed,
         verbose,
     )

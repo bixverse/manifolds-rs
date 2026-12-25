@@ -2018,6 +2018,7 @@ mod test_tsne_optimiser {
             pool.install(|| {
                 let p = LmcParams {
                     weight,
+                    end: 1.0,
                     fade: 0.2,
                     n_landmarks: 16,
                     refresh: 4,
