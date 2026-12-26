@@ -3,7 +3,8 @@
 `run` times every (dataset, size, method, seed) in its own process, one at a
 time, and adds a row to `runs.csv`. `score` rates the stored embeddings and adds
 rows to `scores.csv`. Both skip what is already there, so an interrupted run
-resumes. Run from `python/`:
+resumes. `run --cold` times a fresh session, import and compilation included,
+into `cold.csv`. Run from `python/`:
 
     uv run --no-sync python benchmarks/run.py run --size 10000 --seed 0
     uv run --no-sync python benchmarks/run.py score
@@ -40,6 +41,7 @@ HERE: Path = Path(__file__).resolve().parent
 CACHE: Path = HERE / ".cache"
 RUNS: Path = HERE / "runs.csv"
 SCORES: Path = HERE / "scores.csv"
+COLD: Path = HERE / "cold.csv"
 
 MAMMOTH_URL: str = (
     "https://raw.githubusercontent.com/PAIR-code/understanding-umap/"
@@ -412,20 +414,27 @@ def peak_memory_mb() -> float:
 @click.argument("method")
 @click.argument("seed", type=int)
 @click.argument("out", type=click.Path(path_type=Path))
+@click.option("--cold", is_flag=True)
 @beartype
-def worker(data: Path, method: str, seed: int, out: Path) -> None:
-    """Time one method on one dataset. Called by `run`, not by hand."""
+def worker(data: Path, method: str, seed: int, out: Path, *, cold: bool) -> None:
+    """Time one method on one dataset. Called by `run`, not by hand.
+
+    `cold` skips the warm-up, so the time covers importing the library and
+    whatever it compiles on first use. The embedding is not stored.
+    """
     with np.load(data) as f:
         x = f["x"]
     fit = METHODS[method]
-    fit(x[:WARMUP_ROWS].copy(), seed)
+    if not cold:
+        fit(x[:WARMUP_ROWS].copy(), seed)
     baseline = peak_memory_mb()
     start, cpu = time.perf_counter(), time.process_time()
     emb = fit(x, seed)
     seconds = time.perf_counter() - start
     cpu_seconds = time.process_time() - cpu
-    out.parent.mkdir(parents=True, exist_ok=True)
-    np.save(out, np.asarray(emb, dtype=np.float32))
+    if not cold:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        np.save(out, np.asarray(emb, dtype=np.float32))
     click.echo(
         json.dumps(
             {
@@ -449,7 +458,14 @@ def peak_footprint_mb(stderr: str) -> float | None:
 
 @beartype
 def run_one(
-    data: Path, method: str, seed: int, out: Path, threads: int, timeout: int
+    data: Path,
+    method: str,
+    seed: int,
+    out: Path,
+    threads: int,
+    timeout: int,
+    *,
+    cold: bool,
 ) -> dict[str, float | str | None]:
     """Run one worker process and collect its cost, or its error."""
     command = [sys.executable, __file__, "worker", str(data), method, str(seed)]
@@ -458,7 +474,7 @@ def run_one(
     env = os.environ | dict.fromkeys(THREAD_VARS, str(threads))
     try:
         done = subprocess.run(
-            [*command, str(out)],
+            [*command, str(out), *(["--cold"] if cold else [])],
             env=env,
             capture_output=True,
             text=True,
@@ -547,6 +563,7 @@ def cli() -> None:
 @click.option("--seed", "seeds", multiple=True, type=int, default=(0,))
 @click.option("--threads", type=int, default=os.cpu_count())
 @click.option("--timeout", type=int, default=3600, help="Seconds per run.")
+@click.option("--cold", is_flag=True, help="Time a fresh session, without warm-up.")
 @beartype
 def run(
     datasets: tuple[str, ...],
@@ -555,12 +572,14 @@ def run(
     seeds: tuple[int, ...],
     threads: int,
     timeout: int,
+    cold: bool,
 ) -> None:
-    """Run and score every combination that has no successful row yet."""
+    """Run every combination that has no successful row yet."""
     unknown = set(methods) - set(METHODS)
     if unknown:
         raise click.BadParameter(f"Unknown methods: {', '.join(sorted(unknown))}")
-    results = read(RUNS, RUN_SCHEMA)
+    path = COLD if cold else RUNS
+    results = read(path, RUN_SCHEMA)
     done = set(results.filter(pl.col("error").is_null()).select(list(KEY)).iter_rows())
     for name in datasets:
         for size in sizes:
@@ -583,10 +602,10 @@ def run(
                         "dim": dim,
                         "threads": threads,
                         "versions": versions(),
-                    } | run_one(data, method, seed, out, threads, timeout)
+                    } | run_one(data, method, seed, out, threads, timeout, cold=cold)
                     new = pl.DataFrame([row], schema=RUN_SCHEMA)
                     results = pl.concat([results, new])
-                    results.write_csv(RUNS)
+                    results.write_csv(path)
                     click.echo(
                         f"{name} {size} {method} seed {seed}: "
                         f"{row['error'] or format(row['seconds'], '.2f') + ' s'}"
