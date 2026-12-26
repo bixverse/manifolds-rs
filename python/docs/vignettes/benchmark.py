@@ -126,6 +126,47 @@ fig.tight_layout(rect=(0, 0, 1, 0.95))
 # `optimiser="adam_v06"`. Barnes-Hut t-SNE stops at 100k, FFT is what you want
 # above that.
 #
+# ## In a fresh session
+#
+# The times above are for a second call. Everything had a warm-up on 5,000 cells
+# first, which flatters whatever compiles on first use. umap-learn and pacmap do,
+# through numba, and you pay for it in every new Python process. So here is the
+# other number: import plus the first `fit_transform` in a new process, in seconds.
+
+# %%
+cold = (
+    pl.read_csv("../../benchmarks/cold.csv")
+    .group_by("size", "method")
+    .agg(pl.col("seconds").median())
+)
+
+
+def fresh(size: int, method: str) -> float | None:
+    """Median seconds of a fresh session, `None` where it did not run."""
+    hit = cold.filter(pl.col("size") == size, pl.col("method") == method)
+    return round(hit["seconds"].item(), 1) if hit.height else None
+
+
+pl.DataFrame(
+    [
+        {"Method": family, "Version": label}
+        | {f"{n // 1000}k": fresh(n, method) for n in SIZES}
+        for family, methods in FAMILIES.items()
+        for method, label in zip(methods, STYLES, strict=True)
+        if method is not None and not label.endswith("GPU")
+    ]
+)
+
+# %% [markdown]
+# umap-learn loses about 15 seconds before it gets going, whatever the size. At
+# 10k cells that's most of the wait. pacmap barely notices, and there is nothing
+# to compile on our side. For repeated calls in one session, look at the
+# chart. For a script you run once, look at this table.
+#
+# numba keeps part of what it compiles on disk, and that cache was already filled.
+# With an empty one, as after an install, umap-learn took 36 seconds for the 10k
+# cells.
+#
 # ## Resources at 500k cells
 #
 # Seconds alone don't tell you whether a method does less work or keeps more
@@ -160,7 +201,7 @@ pl.DataFrame(rows)
 # every pair.
 #
 # Memory is a mixed bag. `UMAP` needs a good deal less than umap-learn. `PaCMAP`
-# and `LocalMAP` need more than pacmap, and the GPU versions need more than the
+# and `LocalMAP` need about a quarter more than pacmap, and the GPU versions need more than the
 # CPU ones, `TSNEGpu` most of all. Short on memory? Stay on the CPU.
 #
 # ## Other data sets
@@ -264,9 +305,8 @@ pl.DataFrame(
 # ## How it was run
 #
 # - Every run gets its own process, one at a time on an idle machine. An untimed
-#   run on 5,000 rows goes first, so numba compilation isn't held against
-#   umap-learn and pacmap. Your first call in a session pays for it.
-# - Three seeds, we report the median. umap-learn and pacmap ran unseeded, a seed
+#   run on 5,000 rows goes first, except for the fresh sessions.
+# - Three seeds, we report the median. The fresh sessions at 500k are one run. umap-learn and pacmap ran unseeded, a seed
 #   would force them onto one thread.
 # - 15 neighbours and `min_dist=0.1` for the UMAPs; perplexity 30 and 750
 #   iterations for the t-SNEs, 250 of them early exaggeration. Everything else is
