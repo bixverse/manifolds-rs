@@ -11,6 +11,11 @@ Requires `manifolds-rs` 0.14.0.
   mesh, closer to the exact forces than `"fft"` and `"fft_3k"`.
   `"fft_spline_gpu"` for `TSNEGpu` and `DREAMSGpu` and, in an mlx build,
   `"fft_spline_mlx"` run it on the device.
+- `AnchorTSNE` and `AnchorUMAP`: t-SNE and UMAP with an extra term that keeps
+  the order of large distances, after [AnchorMap](https://github.com/jacobgil/anchormap).
+  `weight` sets its strength, `LmcParams` holds the other knobs.
+- `AnchorTSNEGpu` and `AnchorUMAPGpu` run them on the device. In an mlx build the
+  anchor estimators take the `"_mlx"` optimisers as well.
 - `TSNE`, `DensNE` and `DREAMS` give different results at the same seed with
   Barnes-Hut (the default), `"fft"` and `"fft_3k"`, as do `"fft_3k_gpu"` and
   `"fft_3k_mlx"`. With `approx="qd"` and for `ForceAtlas2` the difference is

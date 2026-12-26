@@ -1,9 +1,10 @@
 # %% [markdown]
 # # GPU acceleration
 #
-# Five estimators run part of their work on the GPU: `UMAPGpu`, `DensMAPGpu`,
-# `TSNEGpu`, `DREAMSGpu` and `PHATEGpu`. The backend is wgpu, so there is no
-# CUDA runtime to install, and the same wheel runs on Metal, Vulkan and DX12.
+# Seven estimators run part of their work on the GPU: `UMAPGpu`, `DensMAPGpu`,
+# `TSNEGpu`, `DREAMSGpu`, `AnchorTSNEGpu`, `AnchorUMAPGpu` and `PHATEGpu`. The
+# backend is wgpu, so there is no CUDA runtime to install, and the same wheel runs
+# on Metal, Vulkan and DX12.
 # This vignette covers what actually moves to the device, what it buys you, and
 # the sharp edges.
 
@@ -17,6 +18,7 @@ import polars as pl
 import manifolds_rs as mf
 
 pl.Config.set_fmt_str_lengths(60)
+pl.Config.set_tbl_rows(20)
 
 
 def scatter(
@@ -76,6 +78,10 @@ mf.gpu_available()
 #   version is the more accurate one and the pick up to about 200k points,
 #   beyond that `"fft_3k_gpu"` is faster. The other `approx` values run on the
 #   CPU after the GPU search.
+# - `AnchorTSNEGpu` and `AnchorUMAPGpu`: the neighbour search and the optimiser,
+#   the global term included. They default to `"fft_spline_gpu"` and
+#   `"ibumap_gpu"`. `"fft_3k_gpu"` works for the t-SNE one, `"adam_gpu"` doesn't
+#   have the term and is refused.
 # - `PHATEGpu`: the neighbour search and, with spectral landmarks, the
 #   randomised SVD and k-means of the landmark selection. Diffusion time,
 #   powering, MDS and interpolation stay on the CPU.
@@ -108,6 +114,17 @@ panels(
         "DREAMSGpu fft_spline_gpu": mf.DREAMSGpu(approx="fft_spline_gpu").fit_transform(
             X
         ),
+    },
+    y,
+)
+
+# %%
+panels(
+    {
+        "AnchorTSNE": mf.AnchorTSNE().fit_transform(X),
+        "AnchorTSNEGpu": mf.AnchorTSNEGpu().fit_transform(X),
+        "AnchorUMAP": mf.AnchorUMAP().fit_transform(X),
+        "AnchorUMAPGpu": mf.AnchorUMAPGpu().fit_transform(X),
     },
     y,
 )
@@ -150,6 +167,10 @@ runs = {
     "TSNEGpu fft_3k_gpu": lambda: mf.TSNEGpu(approx="fft_3k_gpu").fit_transform(
         X_big32
     ),
+    "AnchorTSNE": lambda: mf.AnchorTSNE().fit_transform(X_big32),
+    "AnchorTSNEGpu": lambda: mf.AnchorTSNEGpu().fit_transform(X_big32),
+    "AnchorUMAP": lambda: mf.AnchorUMAP().fit_transform(X_big32),
+    "AnchorUMAPGpu": lambda: mf.AnchorUMAPGpu().fit_transform(X_big32),
     "PHATE": lambda: mf.PHATE().fit_transform(X_big32),
     "PHATEGpu": lambda: mf.PHATEGpu().fit_transform(X_big32),
 }
@@ -159,10 +180,12 @@ pl.DataFrame(
 
 # %% [markdown]
 # Both sides get float32 input, so the CPU side is not paying for float64. On
-# the M1 Max these notebooks were executed on, the GPU is a bit more
-# than twice as fast for t-SNE, 1.6 times for UMAP and 1.5 times for PHATE, whose
-# diffusion and MDS stay on the CPU. `"ibumap_gpu"` runs just behind
-# `"adam_gpu"` at this size. Measure on your own data and hardware before
+# the M1 Max these notebooks were executed on, the GPU is
+# about 2.5 times as fast for t-SNE, 1.7 times for UMAP and 1.5 times for PHATE,
+# whose diffusion and MDS stay on the CPU. `"ibumap_gpu"` runs just behind
+# `"adam_gpu"` at this size. The anchor versions gain 2.5 times for t-SNE and 2.2
+# times for UMAP. On the device their extra term costs 1.6 s on t-SNE and next to
+# nothing on UMAP, where it stops after 30% of the run. Measure on your own data and hardware before
 # switching.
 
 # %% [markdown]
@@ -204,9 +227,9 @@ idx, dist = mf.knn_graph(X, k=15, ann="nndescent")
 # ## Neighbour backends
 #
 # The device backends are not the CPU ones with a suffix. `"nndescent_gpu"`
-# runs NN-Descent on the device and is the default for `UMAPGpu`, `DensMAPGpu`
-# and `PHATEGpu`. `TSNEGpu` and `DREAMSGpu` ask for `3 * perplexity`
-# neighbours and default to `"ivf_gpu"`, which holds up better at that `k`.
+# runs NN-Descent on the device and is the default for `UMAPGpu`,
+# `AnchorUMAPGpu`, `DensMAPGpu` and `PHATEGpu`. `TSNEGpu`, `DREAMSGpu` and
+# `AnchorTSNEGpu` ask for `3 * perplexity` neighbours and default to `"ivf_gpu"`, which holds up better at that `k`.
 # `"pipnn_gpu"` builds a PiPNN graph on the CPU and beam-searches it on the
 # device; `beam_width` in `NeighbourParamsGpu` is its recall knob.
 # `"exhaustive_gpu"` is the fourth. A CPU-only name like `"hnsw"` is an error,
@@ -270,13 +293,16 @@ panels(
 # mf.DensMAP(optimiser="adam_mlx").fit_transform(X)
 # mf.TSNE(ann="nndescent_mlx", approx="fft_spline_mlx").fit_transform(X)
 # mf.DREAMS(approx="fft_spline_mlx").fit_transform(X)
+# mf.AnchorTSNE(approx="fft_spline_mlx").fit_transform(X)
+# mf.AnchorUMAP(optimiser="ibumap_mlx").fit_transform(X)
 # mf.PHATE(ann="nndescent_mlx", landmark_method="spectral_mlx").fit_transform(X)
 # mf.knn_graph(X, k=15, ann="ivf_mlx")
 # ```
 #
 # The neighbour backends are `"exhaustive_mlx"`, `"ivf_mlx"`,
-# `"nndescent_mlx"` and `"pipnn_mlx"`. `TSNEGpu` and `DREAMSGpu` take
-# `approx="fft_spline_mlx"` and `"fft_3k_mlx"` as well, with the search on wgpu and the optimiser on MLX. `PHATEGpu` takes
+# `"nndescent_mlx"` and `"pipnn_mlx"`. `TSNEGpu`, `DREAMSGpu` and `AnchorTSNEGpu`
+# take `approx="fft_spline_mlx"` and `"fft_3k_mlx"` as well, with the search on
+# wgpu and the optimiser on MLX. `AnchorUMAPGpu` takes `"ibumap_mlx"` and `PHATEGpu`
 # `landmark_method="spectral_mlx"` the same way. den-SNE has no MLX path, and
 # `DiffusionMaps` keeps its landmark selection on the CPU. Everything MLX runs
 # in float32. In a build without MLX these names are refused with a pointer to

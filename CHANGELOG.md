@@ -12,6 +12,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   `first_child`, `child_count` and `level`.
 - `FftKernels3k` holds two force spectra and a separate `z_spectrum`.
 - `TsneOpt` gains the spline variants, so an exhaustive `match` needs new arms.
+- `ManifoldsError` gains `LmcInvalidParams` and `LmcDegenerateDistances`, so an
+  exhaustive `match` needs new arms.
 
 **Features**
 
@@ -19,6 +21,11 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   mesh, closer to the exact forces than `"fft"` and `"fft_3k"`. On the CPU with
   `fft_tsne`, `"fft_spline_gpu"` in `tsne_gpu` and `dreams_gpu`, and
   `"fft_spline_mlx"` with MLX.
+- `anchor_tsne` and `anchor_umap`: t-SNE and UMAP with an extra term that keeps
+  the order of large distances, after [AnchorMap](https://github.com/jacobgil/anchormap).
+  `anchor_tsne` needs `fft_tsne` and an FFT repulsion, `anchor_umap` is 2D only.
+- `anchor_tsne_gpu` and `anchor_umap_gpu` run them on the device. With MLX the
+  `"fft_spline_mlx"`, `"fft_3k_mlx"` and `"ibumap_mlx"` keys work too.
 - `BarnesHutTree::compute_all_repulsive_forces` computes the forces on every
   point of the tree at once.
 

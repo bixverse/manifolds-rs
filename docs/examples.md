@@ -206,6 +206,53 @@ let embedding = dreams(
 `dreams_gpu` with `DreamsParamsGpu` runs the regulariser inside the
 `"fft_spline_gpu"` and `"fft_3k_gpu"` optimisers as well.
 
+## Anchor t-SNE and anchor UMAP
+
+Both add one term to the usual loss: the correlation between distances in the
+embedding and the ranks of the distances in the data, from every point to a small
+set of random landmarks. It is the point-level loss of
+[AnchorMap](https://github.com/jacobgil/anchormap). Clusters that are close in the
+data end up close in the embedding, and unlike DREAMS there is no reference
+layout. `weight` sets how hard it pulls, and the two methods are not on the same
+scale. The Euclidean or cosine distances it ranks carry batch effects like any
+others.
+
+```rust
+use manifolds_rs::prelude::*;
+use manifolds_rs::*;
+
+let (data, _) = generate_clustered_data(1000, 50, 5, 42);
+
+let params = AnchorTsneParams::new_default_2d(
+    Some(30.0),   // perplexity
+    Some(0.01),   // weight of the distance-correlation term
+);
+let embedding = anchor_tsne(
+    data.as_ref(),
+    None,         // precomputed kNN
+    &params,
+    "fft_spline", // or "fft_3k", "fft"; Barnes-Hut does not have the term
+    42,           // seed
+    1,            // verbose -> light levels of verbosity
+)
+.unwrap();
+
+let params = AnchorUmapParams::new_default_2d(
+    Some(0.5),    // min_dist
+    Some(1.0),    // spread
+    Some(0.2),    // weight
+);
+let embedding = anchor_umap(data.as_ref(), None, &params, 42, 1).unwrap();
+```
+
+`anchor_tsne` needs `fft_tsne`. `anchor_umap` defaults to `"ibumap"` with that
+feature and to `"adam_parallel"` without, and is 2D only. The other knobs (when
+the term stops, the fade, the number of landmarks) are in `LmcParams`.
+
+`anchor_tsne_gpu` with `AnchorTsneParamsGpu` runs the term inside
+`"fft_spline_gpu"` and `"fft_3k_gpu"`, `anchor_umap_gpu` with
+`AnchorUmapParamsGpu` inside `"ibumap_gpu"`, its default.
+
 ## Precomputed kNN
 
 Every entry point bar `forceatlas2_from_graph` and `train_parametric_umap_model`
@@ -691,6 +738,7 @@ less device memory, set `params.nn_params.nnd_n_clusters = Some(4)` (on
 `umap` also takes `"adam_v06_mlx"`, the umap-learn 0.6 Adam on MLX, and
 `"ibumap_mlx"`.
 `densmap` takes `"adam_mlx"` too, `tsne` and `dreams` take
-`"fft_3k_mlx"` as well. den-SNE has
+`"fft_3k_mlx"` as well. `anchor_tsne` takes both t-SNE names and `anchor_umap`
+takes `"ibumap_mlx"`. den-SNE has
 no MLX path and returns `ManifoldsError::DensityNotSupported`.
 

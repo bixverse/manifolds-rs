@@ -1,7 +1,7 @@
 # Choosing an algorithm
 
-Eleven of them, and the honest summary is that three cover most work. Here is how
-to pick without running all eleven.
+Thirteen of them, and the honest summary is that three cover most work. Here is how
+to pick without running all thirteen.
 
 ## Start here
 
@@ -14,6 +14,7 @@ to pick without running all eleven.
 | You want the tightest possible local structure and nothing else | `TSNE` |
 | Relative density in the plot should mean something | `DensMAP` |
 | t-SNE clusters, but in a sensible arrangement | `DREAMS` |
+| t-SNE or UMAP, with distances between clusters that mean something | `AnchorTSNE`, `AnchorUMAP` |
 | You want the spectral embedding itself, not a layout of it | `DiffusionMaps` |
 | You want a force-directed graph layout, scanpy `draw_graph` style | `ForceAtlas2` |
 | t-SNE-like clusters on a lot of points, fast | `NCVis` |
@@ -46,6 +47,18 @@ be weaker.
 **DREAMS** is t-SNE with a pull towards a global reference embedding, PCA unless
 you hand one in. You keep the clusters and get a sensible arrangement of them.
 `lambda_` slides from plain t-SNE at `0` to the reference at `1`.
+
+**Anchor t-SNE** also fixes the arrangement, without a reference. It adds the
+global term of [AnchorMap](https://github.com/jacobgil/anchormap): the correlation
+between distances in the embedding and the ranks of the distances in the data,
+from every point to a handful of random landmarks. Take it over DREAMS when you
+don't trust PCA to be the right global picture. `weight` trades local structure for
+global. The distances are measured in the space you hand in, so a batch effect in
+there ends up in the arrangement.
+
+**Anchor UMAP** is the same term on UMAP. It switches off after 30% of the run so
+the clusters can separate again, which makes it the milder of the two. Its
+`weight` is not on the scale of the t-SNE one. Both are two-dimensional only.
 
 **PHATE** powers a diffusion operator to time `t`, takes the potential distance
 between the resulting distributions, and lays those out with MDS. That is a
@@ -106,6 +119,8 @@ Rough ordering on the same data, dominated by different things:
   threads, at the price of a different embedding on every run.
   `optimiser="ibumap"` swaps the negative samples for one FFT repulsion
   field per epoch; `UMAPGpu(optimiser="ibumap_gpu")` runs it on the device.
+- `AnchorTSNE` and `AnchorUMAP` pay for the FFT repulsion, plus one pass from every
+  point to the 64 landmarks per epoch while the term is on.
 - `NCVis` pays for the neighbour search, the PCA start and 50 epochs of
   hogwild SGD. Every edge draws `n_negative` negatives on average, so that is
   the knob that sets the layout time.

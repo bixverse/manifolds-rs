@@ -1,16 +1,16 @@
 # %% [markdown]
-# # t-SNE, den-SNE and DREAMS
+# # t-SNE, den-SNE, DREAMS and anchor t-SNE
 #
 # *Python port of the R vignettes [t-SNE](https://gregorlueg.github.io/manifoldsR/articles/tsne.html), [densMAP and den-SNE](https://gregorlueg.github.io/manifoldsR/articles/density_preserving.html) and [DREAMS](https://gregorlueg.github.io/manifoldsR/articles/dreams.html). Original author: Gregor Lueg.*
 #
 # The t-SNE family in one place. Plain
 # [t-SNE](https://www.jmlr.org/papers/v9/vandermaaten08a.html) with Barnes-Hut,
-# a quick-and-dirty Barnes-Hut and two flavours of
+# a quick-and-dirty Barnes-Hut and three flavours of
 # [FFT-accelerated interpolation](https://www.nature.com/articles/s41592-018-0308-4).
-# Then the two extensions that fix t-SNE's best known weaknesses:
+# Then the extensions that fix t-SNE's best known weaknesses:
 # [den-SNE](https://www.nature.com/articles/s41587-020-00801-7) keeps relative
-# density, [DREAMS](https://arxiv.org/abs/2508.13747) keeps the global
-# arrangement.
+# density, [DREAMS](https://arxiv.org/abs/2508.13747) and anchor t-SNE keep the
+# global arrangement.
 
 # %%
 import time
@@ -393,6 +393,64 @@ panels(
 # into islands at the default `lambda_`: that is DREAMS itself, the authors'
 # openTSNE fork does the same. A lower `lambda_` keeps them in one piece, so on
 # long trajectories go below the default.
+
+# %% [markdown]
+# ## Anchor t-SNE: no reference needed
+#
+# DREAMS needs a layout to pull towards. What if you don't have one you trust?
+# Anchor t-SNE borrows the global term of
+# [AnchorMap](https://github.com/jacobgil/anchormap) and adds it to the t-SNE loss:
+#
+# $$w \cdot (1 - \mathrm{Corr}(\sqrt{d_e}, \mathrm{rank}(d_o)))$$
+#
+# $d_e$ is a distance in the embedding, $d_o$ the matching one in the input, and
+# the correlation runs over all pairs of a point and 64 random landmarks. New
+# landmarks every four epochs. It only asks for the right *order* of the large
+# distances, so no layout and no scale is imposed. The term switches on after the
+# early exaggeration and fades out over the last 20% of the run, which leaves
+# t-SNE to tidy up locally.
+#
+# `weight` is the knob, `0.01` by default, and `LmcParams` has the rest. It needs
+# one of the FFT repulsions, `"fft_spline"` by default. The Barnes-Hut ones don't
+# have the term. Back to the hierarchical data:
+
+# %%
+anchor = {
+    "t-SNE": mf.TSNE(approx="fft_spline").fit_transform(X_hier),
+    "DREAMS": hier["DREAMS"],
+} | {
+    f"anchor t-SNE, weight {w}": mf.AnchorTSNE(weight=w).fit_transform(X_hier)
+    for w in (0.003, 0.01, 0.1)
+}
+panels(anchor, supergroup)
+scores(X_hier, anchor, subgroup)
+
+# %% [markdown]
+# The two get there differently. DREAMS packs each supergroup into a tight
+# island, as PCA does. Anchor t-SNE keeps the even t-SNE spacing and sorts the
+# subclusters into the right order. At the default it beats DREAMS on the global
+# score and loses less of the local one. More weight buys little on top and
+# flattens the clusters along the way, so go down from `0.01` before you go up.
+#
+# On the trajectory:
+
+# %%
+order = np.random.default_rng(42).permutation(len(y_traj))
+panels(
+    {
+        "t-SNE": mf.TSNE(approx="fft_spline").fit_transform(X_traj)[order],
+        "DREAMS": mf.DREAMS().fit_transform(X_traj)[order],
+        "anchor t-SNE": mf.AnchorTSNE().fit_transform(X_traj)[order],
+    },
+    y_traj[order],
+)
+
+# %% [markdown]
+# Next to no change against plain t-SNE, which had the branches in order already.
+# And no torn tips, unlike DREAMS with its PCA reference.
+#
+# One warning. The term ranks distances in whatever space you hand in. Batch
+# effects in there are distances like any other, and it will faithfully keep them.
 
 # %% [markdown]
 # ## Benchmarks

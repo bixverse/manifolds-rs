@@ -28,6 +28,8 @@ estimators and scanpy-style `mf.umap(adata)`. Changes live in the
 | t-SNE ([Barnes-Hut](https://arxiv.org/abs/1301.3342), [qd](https://github.com/libscran/qdtsne), [FFT](https://www.nature.com/articles/s41592-018-0308-4)) | `tsne`, `tsne_gpu` | default, `fft_tsne`, `gpu` |
 | [den-SNE](https://www.nature.com/articles/s41587-020-00801-7) | `densne` | default |
 | [DREAMS](https://arxiv.org/abs/2508.13747) | `dreams`, `dreams_gpu` | default, `gpu` |
+| Anchor t-SNE (t-SNE with the global term of [AnchorMap](https://github.com/jacobgil/anchormap)) | `anchor_tsne`, `anchor_tsne_gpu` | `fft_tsne`, `gpu` |
+| Anchor UMAP (the same term on UMAP) | `anchor_umap`, `anchor_umap_gpu` | default, `gpu` |
 | [PHATE](https://pmc.ncbi.nlm.nih.gov/articles/PMC7073148/) | `phate`, `phate_gpu` | default, `gpu` |
 | [PaCMAP](https://arxiv.org/abs/2012.04456) | `pacmap` | default |
 | [LocalMAP](https://arxiv.org/abs/2412.15426) | `localmap` | default |
@@ -57,6 +59,11 @@ Which t-SNE repulsion? On the CPU take `"fft_spline"`: from 10k to 200k points i
 is the fastest of the lot and its KL divergence is level with Barnes-Hut or
 better. On the device `"fft_spline_gpu"` and `"fft_spline_mlx"` are the pick up to
 about 200k points. Beyond that the `"fft_3k"` versions are faster.
+
+Clusters in the wrong places? Anchor t-SNE and anchor UMAP add a term that keeps
+the order of large distances. It runs with the FFT t-SNE repulsions, and with
+`"ibumap"`, `"ibumap_moments"`, `"adam_parallel"`, `"ibumap_gpu"` and
+`"ibumap_mlx"` for UMAP. The other names return an error.
 
 Distances: Euclidean and cosine. The `"nndescent"`, `"hnsw"` and `"exhaustive"` CPU
 searches also take Manhattan, which PHATE and landmark diffusion maps do not
@@ -123,7 +130,9 @@ The `gpu` feature runs on CubeCL with the wgpu backend by default, so the same
 kernels run on Metal, Vulkan and DX12; pass a `cubecl::Device::Cuda` for CUDA. The
 `*_gpu` entry points move the kNN search to the device, and UMAP's
 `"adam_gpu"` (default), `"adam_v06_gpu"` and `"ibumap_gpu"`, and t-SNE's
-`"fft_spline_gpu"` and `"fft_3k_gpu"`, move the optimiser too.
+`"fft_spline_gpu"` and `"fft_3k_gpu"`, move the optimiser too. `anchor_tsne_gpu`
+and `anchor_umap_gpu` run their extra term there as well, on the t-SNE keys and
+`"ibumap_gpu"`.
 `phate_gpu` also moves the randomised SVD and the k-means of spectral landmark
 selection; the diffusion time, the powering and the MDS stay on the CPU. Device
 limits are queried at runtime, never assumed.
@@ -170,7 +179,8 @@ let embedding = umap(data.as_ref(), None, &params, 42, 0)?;
 `umap` and `umap_gpu` also take `"adam_v06_mlx"`, the umap-learn 0.6 Adam on
 MLX, and `"ibumap_mlx"`, ibUMAP on MLX. `tsne` and `dreams` take
 `"fft_spline_mlx"` and `"fft_3k_mlx"`, as do `tsne_gpu` and `dreams_gpu`
-(search on wgpu, optimiser on MLX). `phate` takes `landmark_method =
+(search on wgpu, optimiser on MLX). The anchor entry points take the same t-SNE
+names and `"ibumap_mlx"`. `phate` takes `landmark_method =
 "spectral_mlx"` for the SVD and k-means of the landmark selection, and so does
 `phate_gpu` (search on wgpu, landmark selection on MLX). den-SNE has no MLX path,
 and diffusion maps keep their landmark selection on the CPU. If mlx-c lives
