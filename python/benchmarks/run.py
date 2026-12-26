@@ -188,17 +188,27 @@ def pca(x: np.ndarray, seed: int) -> np.ndarray:
 
 
 @beartype
-def umap_learn(x: np.ndarray, seed: int) -> np.ndarray:
-    """umap-learn at its defaults, multi-threaded.
+def umap_learn(*, legacy: bool) -> Callable[[np.ndarray, int], np.ndarray]:
+    """umap-learn, multi-threaded, on its 0.5 or its 0.6 pipeline.
 
-    A `random_state` would force it onto one thread, so the seed goes unused
-    and repeats differ by its own randomness.
+    Version 0.6 still defaults to the legacy pipeline (spectral start, SGD); the
+    new one has the recursive start and Adam. A `random_state` would force it
+    onto one thread, so the seed goes unused and repeats differ by its own
+    randomness.
     """
-    import umap
 
-    return np.asarray(
-        umap.UMAP(n_neighbors=N_NEIGHBORS, min_dist=MIN_DIST).fit_transform(x)
-    )
+    def fit(x: np.ndarray, seed: int) -> np.ndarray:
+        import umap
+
+        return np.asarray(
+            umap.UMAP(
+                n_neighbors=N_NEIGHBORS,
+                min_dist=MIN_DIST,
+                compatibility_layout=legacy,
+            ).fit_transform(x)
+        )
+
+    return fit
 
 
 @beartype
@@ -248,20 +258,26 @@ UMAP_PARAMS: dict[str, int | float] = {
 
 METHODS: dict[str, Callable[[np.ndarray, int], np.ndarray]] = {
     "PCA": pca,
-    "umap-learn": umap_learn,
+    "umap-learn": umap_learn(legacy=True),
+    "umap-learn v06": umap_learn(legacy=False),
     "openTSNE FFT": opentsne("fft"),
     "openTSNE BH": opentsne("bh"),
     "pacmap PaCMAP": reference_pacmap("PaCMAP"),
     "pacmap LocalMAP": reference_pacmap("LocalMAP"),
     "UMAP": ours("UMAP", **UMAP_PARAMS),
+    "UMAP v06": ours("UMAP", optimiser="adam_v06", init="recursive", **UMAP_PARAMS),
     "anchor UMAP": ours("AnchorUMAP", **UMAP_PARAMS),
     "t-SNE": ours_tsne("TSNE", "fft_spline"),
+    "t-SNE BH": ours_tsne("TSNE", "barnes_hut"),
     "DREAMS": ours_tsne("DREAMS", "fft_spline"),
     "anchor t-SNE": ours_tsne("AnchorTSNE", "fft_spline"),
     "PaCMAP": ours("PaCMAP"),
     "LocalMAP": ours("LocalMAP"),
     "NCVis": ours("NCVis"),
     "UMAP GPU": ours("UMAPGpu", **UMAP_PARAMS),
+    "UMAP v06 GPU": ours(
+        "UMAPGpu", optimiser="adam_v06_gpu", init="recursive", **UMAP_PARAMS
+    ),
     "anchor UMAP GPU": ours("AnchorUMAPGpu", **UMAP_PARAMS),
     "t-SNE GPU": ours_tsne("TSNEGpu", "fft_spline_gpu"),
     "t-SNE GPU 3k": ours_tsne("TSNEGpu", "fft_3k_gpu"),
@@ -279,7 +295,13 @@ METHODS: dict[str, Callable[[np.ndarray, int], np.ndarray]] = {
 def local_scores(
     x: np.ndarray, embeddings: list[np.ndarray], k: int
 ) -> list[dict[str, float]]:
-    """kNN preservation and trustworthiness per embedding, over fixed anchors.
+    """Local scores per embedding, over fixed anchors.
+
+    - `knn_preservation`: share of the `k` true neighbours kept.
+    - `trustworthiness`: penalises map neighbours by their true rank beyond `k`.
+    - `distance_ratio`: mean input distance to the `k` map neighbours over that
+      to the `k` true ones, so 1 is perfect. `distance_ratio_random` is the same
+      for random neighbours, which in high dimensions is not far above 1.
 
     Neighbours and ranks are exact over all points, only the average is taken
     over the anchors. One pass over the input distances serves all embeddings.
@@ -293,31 +315,39 @@ def local_scores(
         is_self = found == anchors[:, None]
         is_self[~is_self.any(axis=1), -1] = True
         near.append(found[~is_self].reshape(-1, k))
+    # Scored like one more embedding. The offset keeps the anchor itself out.
+    offsets = np.random.default_rng(1).integers(1, n, size=(len(anchors), k))
+    near.append((anchors[:, None] + offsets) % n)
 
     def score_chunk(start: int) -> np.ndarray:
-        """Kept neighbours and rank excess per embedding for one block of anchors."""
+        """Per embedding: kept neighbours, rank excess, summed distance ratios."""
         stop = min(start + CHUNK, len(anchors))
         d = cdist(x[anchors[start:stop]], x, "sqeuclidean")
         d[np.arange(stop - start), anchors[start:stop]] = np.inf
         near_x = np.argpartition(d, k, axis=1)[:, :k]
         d_near = [np.take_along_axis(d, e[start:stop], axis=1) for e in near]
         d.sort(axis=1)
-        out = np.zeros((len(near), 2))
+        true_mean = np.sqrt(d[:, :k]).mean(axis=1)
+        out = np.zeros((len(near), 3))
         for i, e in enumerate(near):
             out[i, 0] = (e[start:stop, :, None] == near_x[:, None, :]).sum()
             for row, values in zip(d, d_near[i], strict=True):
                 out[i, 1] += np.maximum(np.searchsorted(row, values) + 1 - k, 0).sum()
+            out[i, 2] = (np.sqrt(d_near[i]).mean(axis=1) / true_mean).sum()
         return out
 
     with ThreadPoolExecutor() as pool:
         total = sum(pool.map(score_chunk, range(0, len(anchors), CHUNK)))
     m = len(anchors)
+    total = np.asarray(total)
     return [
         {
             "knn_preservation": float(kept / (m * k)),
             "trustworthiness": float(1 - 2 * excess / (m * k * (2 * n - 3 * k - 1))),
+            "distance_ratio": float(ratio / m),
+            "distance_ratio_random": float(total[-1, 2] / m),
         }
-        for kept, excess in np.asarray(total)
+        for kept, excess, ratio in total[:-1]
     ]
 
 
@@ -474,6 +504,8 @@ SCORE_SCHEMA: pl.Schema = pl.Schema(
         **KEY,
         "knn_preservation": pl.Float64,
         "trustworthiness": pl.Float64,
+        "distance_ratio": pl.Float64,
+        "distance_ratio_random": pl.Float64,
         "distance_spearman": pl.Float64,
         "centroid_triplets": pl.Float64,
     }
