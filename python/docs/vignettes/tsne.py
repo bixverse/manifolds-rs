@@ -463,6 +463,10 @@ panels(
 # t-SNE in Python, on all cores. One run each, wall time in seconds. Mind that
 # the epochs differ: openTSNE runs 250 early exaggeration plus 500 iterations,
 # we run 1000 in total.
+#
+# On a Mac the openTSNE wheel comes without OpenMP and ignores `n_jobs`, so the
+# numbers below are from a source build with OpenMP and FFTW. More data sets and
+# memory are in the [benchmark](../benchmark/).
 
 
 # %%
@@ -514,8 +518,9 @@ bench(
 )
 
 # %% [markdown]
-# On 5k points Barnes-Hut is more than an order of magnitude ahead of openTSNE.
-# The neighbour search, the affinities and the optimisation all run in Rust,
+# On 5k points Barnes-Hut is about four times as fast as openTSNE, and at 75k
+# `"fft_spline"` is about five times as fast as its FFT version, at a third more
+# epochs. The neighbour search, the affinities and the optimisation all run in Rust,
 # with no round trips through Python. At 75k plain Barnes-Hut takes twice as
 # long as `"fft_spline"`, and only the quick-and-dirty tree keeps up with the
 # splines, at a worse KL divergence. If you like

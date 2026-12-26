@@ -736,14 +736,17 @@ panels({"NCVis": mf.NCVis().fit_transform(X_traj)[order]}, y_traj[order])
 # [PaCMAP](https://github.com/YingfanWang/PaCMAP) package (which also ships
 # LocalMAP), on all cores. One run each, wall time in seconds, neighbour search
 # included. Both references compile with numba on first use, so they get a
-# warm-up call on a small dataset before the clock starts.
+# warm-up call before the clock starts. It needs more than 4,096 points, below
+# that umap-learn skips the neighbour search it uses on larger data. More data
+# sets and memory are in the [benchmark](../benchmark/).
 #
-# Like for like where it exists: umap-learn's default 0.6 path (recursive init
-# and Adam) against our `"adam_v06"` with `init="recursive"`, and its legacy
-# SGD layout against our `"sgd_parallel"`, which is equally non-reproducible.
+# Like for like where it exists: umap-learn's new 0.6 path (recursive init and
+# Adam) against our `"adam_v06"` with `init="recursive"`, and its SGD layout
+# against our `"sgd_parallel"`, which is equally non-reproducible. The SGD one is
+# still what a plain `umap.UMAP()` runs in 0.6, the new path you have to ask for.
 
 # %%
-X_warm, _ = mf.datasets.clustered(2_000)
+X_warm, _ = mf.datasets.clustered(5_000)
 umap.UMAP(optimizer="adam").fit_transform(X_warm)
 umap.UMAP(compatibility_layout=True).fit_transform(X_warm)
 pacmap.PaCMAP().fit_transform(X_warm)
@@ -781,10 +784,12 @@ def bench(x: np.ndarray) -> pl.DataFrame:
 bench(mf.datasets.clustered(50_000)[0])
 
 # %% [markdown]
-# UMAP: against umap-learn's 0.6 default (recursive init plus Adam), our port
-# of the same thing is about 30 times faster, and our default parallel Adam runs
-# level with it. On the legacy SGD the gap is smaller, but still there.
-# ibUMAP on the CPU takes about 1.6 times as long as the parallel Adam at this size.
+# UMAP: our port of umap-learn's new path (recursive init plus Adam) is about
+# five times as fast, and our default parallel Adam runs level with that port. On
+# the SGD it's about three times. That's with numba warm. In a fresh session
+# umap-learn needs another 15 seconds or so, see the
+# [benchmark](../benchmark/#in-a-fresh-session).
+# ibUMAP on the CPU takes about 1.7 times as long as the parallel Adam at this size.
 # PaCMAP and LocalMAP: a fraction of the reference package's time.
 # NCVis is the slowest of ours here. The kNN search and the PCA start are a
 # rounding error; the 50 epochs of hogwild SGD are the bill.
