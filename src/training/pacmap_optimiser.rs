@@ -262,6 +262,10 @@ const LOCALMAP_RESAMPLE_EVERY: usize = 10;
 /// counts every kind of rejection towards this, the original only some.
 const LOCALMAP_RESAMPLE_TRIALS: usize = 100;
 
+/// Candidates the LocalMAP resampler draws at a time, so that their positions
+/// load together. Leftover draws are wasted, which bounds it. Not tuned.
+const LOCALMAP_RESAMPLE_BATCH: usize = 16;
+
 /// Default embedding distance beyond which LocalMAP's phase 3 rejects a
 /// further pair. Set by the LocalMAP reference implementation.
 pub const LOCALMAP_MAX_DISTANCE: f64 = 10.0;
@@ -356,7 +360,8 @@ fn resample_seed(seed: u64, epoch: usize, n: usize) -> u64 {
 /// the first that is not the node, lies within `max_distance`, is not one of
 /// the node's own near pairs and is not in an earlier slot. If none qualifies
 /// the old pair stays. One RNG per node, so the result does not depend on the
-/// thread count.
+/// thread count. The candidates are drawn and measured in batches that run
+/// across the slots, which leaves the sequence of draws as it is.
 ///
 /// ### Params
 ///
@@ -382,28 +387,43 @@ fn resample_further_nearby<T>(
     T: ManifoldsFloat,
 {
     let n = further_own.len();
+    let point = |i: usize| &embd[i * n_dim..(i + 1) * n_dim];
+    let (pts, _) = embd.as_chunks::<2>();
     further_own
         .par_iter_mut()
         .enumerate()
         .for_each(|(i, slots)| {
             let mut rng = SmallRng::seed_from_u64(seed.wrapping_add(i as u64));
-            let yi = &embd[i * n_dim..(i + 1) * n_dim];
+            let yi = point(i);
+            let mut candidates = [0usize; LOCALMAP_RESAMPLE_BATCH];
+            let mut nearby = [false; LOCALMAP_RESAMPLE_BATCH];
+            let mut next = LOCALMAP_RESAMPLE_BATCH;
             for s in 0..slots.len() {
                 for _ in 0..LOCALMAP_RESAMPLE_TRIALS {
-                    let c = rng.random_range(0..n);
-                    if c == i {
-                        continue;
+                    if next == LOCALMAP_RESAMPLE_BATCH {
+                        candidates.fill_with(|| rng.random_range(0..n));
+                        for &c in &candidates {
+                            prefetch_read(&embd[c * n_dim]);
+                        }
+                        for (near, &c) in nearby.iter_mut().zip(&candidates) {
+                            let d2 = if n_dim == 2 {
+                                let (d0, d1) = (yi[0] - pts[c][0], yi[1] - pts[c][1]);
+                                T::zero() + d0 * d0 + d1 * d1
+                            } else {
+                                yi.iter()
+                                    .zip(point(c))
+                                    .fold(T::zero(), |acc, (&a, &b)| acc + (a - b) * (a - b))
+                            };
+                            *near = d2 <= max_distance_sq;
+                        }
+                        next = 0;
                     }
-                    let yc = &embd[c * n_dim..(c + 1) * n_dim];
-                    let d2 = yi
-                        .iter()
-                        .zip(yc)
-                        .fold(T::zero(), |acc, (&a, &b)| acc + (a - b) * (a - b));
-                    if d2 > max_distance_sq || near_own[i].contains(&c) || slots[..s].contains(&c) {
-                        continue;
+                    let (c, near) = (candidates[next], nearby[next]);
+                    next += 1;
+                    if near && c != i && !near_own[i].contains(&c) && !slots[..s].contains(&c) {
+                        slots[s] = c;
+                        break;
                     }
-                    slots[s] = c;
-                    break;
                 }
             }
         });
