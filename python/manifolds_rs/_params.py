@@ -156,7 +156,11 @@ NO_DENSITY_OPTIMISERS: frozenset[str] = frozenset(
 #: rejects the others.
 ANCHOR_UMAP_OPTIMISERS: frozenset[str] = frozenset(
     {"adam_parallel", "ibumap", "ibumap_moments"}
-)
+) | (frozenset({"ibumap_mlx"}) if _MLX else frozenset())
+
+#: As `ANCHOR_UMAP_OPTIMISERS`, plus the device-resident one. Only
+#: `anchor_umap_gpu` accepts it.
+ANCHOR_UMAP_OPTIMISERS_GPU: frozenset[str] = ANCHOR_UMAP_OPTIMISERS | {"ibumap_gpu"}
 
 #: PaCMAP and LocalMAP optimisers, from `parse_pacmap_optimiser`.
 PACMAP_OPTIMISERS: frozenset[str] = frozenset({"adam", "adam_parallel"})
@@ -195,11 +199,18 @@ TSNE_APPROX: frozenset[str] = frozenset(
     }
 ) | (frozenset({"fft_3k_mlx", "fft_spline_mlx"}) if _MLX else frozenset())
 
-#: As `TSNE_APPROX`, for anchor t-SNE: only the CPU FFT optimisers have the
+#: As `TSNE_APPROX`, for anchor t-SNE: only the FFT optimisers have the
 #: distance-correlation term.
 ANCHOR_TSNE_APPROX: frozenset[str] = frozenset(
     {"fft", "fft_3k", "fft_spline", "3-kernel"}
-)
+) | (frozenset({"fft_3k_mlx", "fft_spline_mlx"}) if _MLX else frozenset())
+
+#: As `ANCHOR_TSNE_APPROX`, plus the device-resident FFT optimisers. Only
+#: `anchor_tsne_gpu` accepts them.
+ANCHOR_TSNE_APPROX_GPU: frozenset[str] = ANCHOR_TSNE_APPROX | {
+    "fft_3k_gpu",
+    "fft_spline_gpu",
+}
 
 #: As `TSNE_APPROX`, plus the device-resident FFT optimisers. Only
 #: `tsne_gpu` accepts them.

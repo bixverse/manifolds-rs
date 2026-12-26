@@ -684,8 +684,8 @@ impl<T: ManifoldsFloatGpu> LmcRows<T> {
     /// ### Returns
     ///
     /// The rows, their targets not yet filled.
-    fn upload(
-        state: &LmcState<T>,
+    fn upload<S: ManifoldsFloat>(
+        state: &LmcState<S>,
         rows: usize,
         row: impl Fn(usize) -> usize + Sync,
         wg: u32,
@@ -718,8 +718,8 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
     /// ### Returns
     ///
     /// The device state. Call [`LmcGpu::refresh`] before the first epoch.
-    pub(crate) fn new(
-        state: &LmcState<T>,
+    pub(crate) fn new<S: ManifoldsFloat>(
+        state: &LmcState<S>,
         order: Option<&[usize]>,
         wg: u32,
         limits: &GpuLimits,
@@ -783,9 +783,9 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
     /// ### Returns
     ///
     /// `Ok(())`, or an allocation error.
-    pub(crate) fn refresh(
+    pub(crate) fn refresh<S: ManifoldsFloat>(
         &mut self,
-        state: &LmcState<T>,
+        state: &LmcState<S>,
         client: &Client,
     ) -> Result<(), ManifoldsError> {
         if state.landmarks.is_empty() {

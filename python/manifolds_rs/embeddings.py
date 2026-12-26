@@ -490,7 +490,8 @@ class AnchorTSNE(TSNE):
             class's learning rate.
         learning_rate: ``None`` applies ``max(N, 200)``, higher than in `TSNE`:
             the map stays too small for the term otherwise.
-        approx: ``"fft_spline"``, ``"fft"`` or ``"fft_3k"``. The Barnes-Hut
+        approx: ``"fft_spline"``, ``"fft"`` or ``"fft_3k"``. An mlx build adds
+            ``"fft_spline_mlx"`` and ``"fft_3k_mlx"``. The Barnes-Hut
             optimisers do not have the term.
         metric: As `TSNE`. The term ranks cosine distances under ``"cosine"``
             and Euclidean ones under anything else.
@@ -560,7 +561,8 @@ class AnchorUMAP(UMAP):
         weight: Weight of the distance-correlation term. Not on the scale of
             the `AnchorTSNE` one. ``0`` is plain UMAP with the same optimiser.
         optimiser: ``"ibumap"``, ``"ibumap_moments"`` or ``"adam_parallel"``.
-            The others do not have the term.
+            An mlx build adds ``"ibumap_mlx"``. The others do not have the
+            term.
         metric: As `UMAP`. The term ranks cosine distances under ``"cosine"``
             and Euclidean ones under anything else.
         lmc_params: Remaining knobs of the term. See `LmcParams`.

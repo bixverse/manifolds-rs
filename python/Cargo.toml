@@ -26,8 +26,7 @@ crate-type = ["cdylib"]
 ## with `--no-default-features` for a smaller CPU-only wheel.
 default = ["gpu", "rinnd"]
 
-## Bind `umap_gpu`, `densmap_gpu`, `tsne_gpu`, `dreams_gpu` and `phate_gpu`
-## alongside the CPU embeddings.
+## Bind the `_gpu` entry points alongside the CPU embeddings.
 ## Fixed at wheel-build time: a Python extra cannot switch it, since extras only
 ## add Python requirements and never change the compiled artefact.
 gpu = ["manifolds-rs/gpu", "dep:cubecl"]

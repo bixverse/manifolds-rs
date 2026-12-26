@@ -6115,17 +6115,17 @@ where
         precomputed_knn,
         umap_params,
         None,
+        None,
         device,
         seed,
         verbose,
     )
 }
 
-/// Shared body of [`umap_gpu`] and [`densmap_gpu`].
+/// Shared body of [`umap_gpu`], [`densmap_gpu`] and [`anchor_umap_gpu`].
 ///
-/// Split out so the density-preserving variant is a parameter rather than a
-/// second copy of the pipeline. `dens_params` is the only difference between
-/// the two entry points.
+/// Split out so the variants are parameters rather than further copies of the
+/// pipeline. At most one of `dens_params` and `lmc_params` is set.
 ///
 /// ### Params
 ///
@@ -6133,6 +6133,8 @@ where
 /// * `precomputed_knn` - Optional precomputed kNN (indices, distances)
 /// * `umap_params` - GPU UMAP parameters
 /// * `dens_params` - Density knobs for densMAP, or `None` for plain UMAP
+/// * `lmc_params` - Knobs of the distance-correlation term for anchor UMAP, or
+///   `None` for plain UMAP
 /// * `device` - The GPU device to use
 /// * `seed` - Random seed
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -6142,11 +6144,13 @@ where
 ///
 /// Embedding coordinates as `Vec<Vec<T>>`, `[n_dim][n_samples]`.
 #[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
 fn umap_gpu_inner<T>(
     data: MatRef<T>,
     precomputed_knn: PreComputedKnn<T>,
     umap_params: &UmapParamsGpu<T>,
     dens_params: Option<DensParams<T>>,
+    lmc_params: Option<LmcParams<T>>,
     device: Device,
     seed: usize,
     verbose: usize,
@@ -6156,10 +6160,10 @@ where
     StandardNormal: Distribution<T>,
 {
     let verbosity = parse_verbosity_level(verbose);
-    let name = if dens_params.is_some() {
-        "densMAP (GPU)"
-    } else {
-        "UMAP (GPU)"
+    let name = match (dens_params.is_some(), lmc_params.is_some()) {
+        (true, _) => "densMAP (GPU)",
+        (_, true) => "anchor UMAP (GPU)",
+        _ => "UMAP (GPU)",
     };
     let start_run = Instant::now();
     if verbosity.normal_verbosity() {
@@ -6192,6 +6196,37 @@ where
         );
         UmapOptimiserGpu::default()
     });
+
+    let mut lmc_state = match lmc_params {
+        Some(lmc_params) => {
+            if umap_params.n_dim != 2 {
+                return Err(ManifoldsError::IncorrectDim {
+                    n_dim: umap_params.n_dim,
+                });
+            }
+            let supported = match optimiser {
+                UmapOptimiserGpu::AdamParallel | UmapOptimiserGpu::IbumapGpu => true,
+                #[cfg(feature = "fft_tsne")]
+                UmapOptimiserGpu::Ibumap(_) => true,
+                #[cfg(mlx_available)]
+                UmapOptimiserGpu::IbumapMlx => true,
+                _ => false,
+            };
+            if !supported {
+                return Err(ManifoldsError::UnsupportedCombination {
+                    feature: "anchor UMAP",
+                    context: "a UMAP optimiser other than \"ibumap_gpu\", \"ibumap\", \"ibumap_moments\" and \"adam_parallel\"",
+                });
+            }
+            Some(LmcState::new(
+                lmc_params,
+                data,
+                &umap_params.nn_params.dist_metric,
+                seed as u64,
+            )?)
+        }
+        None => None,
+    };
 
     if verbosity.detailed_verbosity() {
         println!(
@@ -6322,16 +6357,24 @@ where
                 verbose,
             )?;
         }
-        UmapOptimiserGpu::AdamParallel => {
-            optimise_embedding_adam_parallel(
+        UmapOptimiserGpu::AdamParallel => match lmc_state.as_mut() {
+            Some(lmc) => optimise_anchor_adam_parallel(
+                &mut embd,
+                &graph_adj,
+                &umap_params.optim_params,
+                lmc,
+                seed as u64,
+                verbose,
+            )?,
+            None => optimise_embedding_adam_parallel(
                 &mut embd,
                 &graph_adj,
                 &umap_params.optim_params,
                 dens_state.as_ref(),
                 seed as u64,
                 verbose,
-            )?;
-        }
+            )?,
+        },
         #[cfg(mlx_available)]
         UmapOptimiserGpu::AdamMlx => {
             optimise_embedding_adam_mlx(
@@ -6351,13 +6394,23 @@ where
                     context: "the ibUMAP optimisers",
                 });
             }
-            crate::training::ibumap_optimiser::optimise_embedding_ibumap(
-                &mut embd,
-                &graph_adj,
-                &umap_params.optim_params,
-                field,
-                verbose,
-            )?;
+            match lmc_state.as_mut() {
+                Some(lmc) => crate::training::ibumap_optimiser::optimise_anchor_ibumap(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    field,
+                    lmc,
+                    verbose,
+                )?,
+                None => crate::training::ibumap_optimiser::optimise_embedding_ibumap(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    field,
+                    verbose,
+                )?,
+            }
         }
         #[cfg(mlx_available)]
         UmapOptimiserGpu::IbumapMlx => {
@@ -6367,12 +6420,21 @@ where
                     context: "the ibUMAP optimisers",
                 });
             }
-            crate::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
-                &mut embd,
-                &graph_adj,
-                &umap_params.optim_params,
-                verbose,
-            )?;
+            match lmc_state.as_mut() {
+                Some(lmc) => crate::mlx::ibumap_optimiser_mlx::optimise_anchor_ibumap_mlx(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    lmc,
+                    verbose,
+                )?,
+                None => crate::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    verbose,
+                )?,
+            }
         }
         UmapOptimiserGpu::IbumapGpu => {
             if dens_state.is_some() {
@@ -6394,13 +6456,24 @@ where
                         .collect()
                 })
                 .collect();
-            crate::training::ibumap_optimiser_gpu::optimise_embedding_ibumap_gpu::<f32>(
-                &mut embd_f32,
-                &graph_adj_f32,
-                &umap_params.optim_params.cast::<f32>(),
-                device,
-                verbose,
-            )?;
+            let params_f32 = umap_params.optim_params.cast::<f32>();
+            match lmc_state.as_mut() {
+                Some(lmc) => crate::training::ibumap_optimiser_gpu::optimise_anchor_ibumap_gpu(
+                    &mut embd_f32,
+                    &graph_adj_f32,
+                    &params_f32,
+                    lmc,
+                    device,
+                    verbose,
+                )?,
+                None => crate::training::ibumap_optimiser_gpu::optimise_embedding_ibumap_gpu(
+                    &mut embd_f32,
+                    &graph_adj_f32,
+                    &params_f32,
+                    device,
+                    verbose,
+                )?,
+            }
             for (point, src) in embd.iter_mut().zip(&embd_f32) {
                 for (coord, &v) in point.iter_mut().zip(src) {
                     *coord = T::from(v).unwrap();
@@ -6668,6 +6741,142 @@ where
         precomputed_knn,
         &params.umap_params,
         Some(params.dens_params),
+        None,
+        device,
+        seed,
+        verbose,
+    )
+}
+
+/////////////////////
+// anchor UMAP GPU //
+/////////////////////
+
+/// Parameters for GPU-accelerated anchor UMAP. The GPU twin of
+/// [`AnchorUmapParams`].
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone)]
+pub struct AnchorUmapParamsGpu<T> {
+    /// The underlying GPU UMAP parameters. The optimiser defaults to
+    /// `"ibumap_gpu"`.
+    pub umap_params: UmapParamsGpu<T>,
+    /// Knobs of the distance-correlation term
+    pub lmc_params: LmcParams<T>,
+}
+
+#[cfg(feature = "gpu")]
+impl<T> Default for AnchorUmapParamsGpu<T>
+where
+    T: ManifoldsFloat,
+{
+    fn default() -> Self {
+        Self::new_default_2d(None, None, None)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl<T> AnchorUmapParamsGpu<T>
+where
+    T: ManifoldsFloat,
+{
+    /// Full-control constructor.
+    ///
+    /// ### Params
+    ///
+    /// * `umap_params` - The underlying GPU UMAP parameters
+    /// * `lmc_params` - Knobs of the distance-correlation term
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new(umap_params: UmapParamsGpu<T>, lmc_params: LmcParams<T>) -> Self {
+        Self {
+            umap_params,
+            lmc_params,
+        }
+    }
+
+    /// 2D defaults with the knobs most worth tuning exposed.
+    ///
+    /// ### Params
+    ///
+    /// * `min_dist` - Minimum distance between embedded points. Defaults to the
+    ///   UMAP default
+    /// * `spread` - Effective scale of embedded points. Defaults to the UMAP
+    ///   default
+    /// * `weight` - Weight of the distance-correlation term
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new_default_2d(min_dist: Option<T>, spread: Option<T>, weight: Option<T>) -> Self {
+        let mut umap_params = UmapParamsGpu::new_default_2d(min_dist, spread);
+        umap_params.optimiser = "ibumap_gpu".to_string();
+        let mut lmc_params = LmcParams::anchor_umap_default();
+        lmc_params.weight = weight.unwrap_or(lmc_params.weight);
+        Self {
+            umap_params,
+            lmc_params,
+        }
+    }
+}
+
+/// Run GPU-accelerated anchor UMAP, UMAP that also preserves the order of large
+/// distances
+///
+/// Same as [`anchor_umap`], with the kNN graph built on the GPU. With the
+/// default `"ibumap_gpu"` optimiser the distance-correlation term runs on the
+/// device too; `"ibumap"`, `"ibumap_moments"` and `"adam_parallel"` optimise on
+/// the CPU, and `"ibumap_mlx"` on MLX where compiled in. 2D only.
+///
+/// ### Params
+///
+/// * `data` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`ManifoldsMatrix`].
+/// * `precomputed_knn` - Optional precomputed kNN (indices, distances)
+///   excluding self.
+/// * `params` - GPU anchor UMAP parameters.
+/// * `device` - The GPU device to use.
+/// * `seed` - Random seed.
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// Embedding coordinates as `Vec<Vec<T>>` where the outer vector has length
+/// `n_dim` and the inner vectors length `n_samples`.
+///
+/// ### Errors
+///
+/// The anchor errors listed for [`anchor_umap`], otherwise the same errors as
+/// [`umap_gpu`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026, whose point-level loss this uses.
+/// AnchorMap itself is a t-SNE; see [`crate::utils::lmc`]
+#[cfg(feature = "gpu")]
+pub fn anchor_umap_gpu<T>(
+    data: impl ManifoldsMatrix<T>,
+    precomputed_knn: PreComputedKnn<T>,
+    params: &AnchorUmapParamsGpu<T>,
+    device: Device,
+    seed: usize,
+    verbose: usize,
+) -> Result<Vec<Vec<T>>, ManifoldsError>
+where
+    T: ManifoldsFloatGpu,
+    StandardNormal: Distribution<T>,
+{
+    let data_input = data.to_mat_input();
+    let data = data_input.as_mat_ref();
+    umap_gpu_inner::<T>(
+        data,
+        precomputed_knn,
+        &params.umap_params,
+        None,
+        Some(params.lmc_params),
         device,
         seed,
         verbose,
@@ -6972,6 +7181,70 @@ where
     }
 }
 
+/// Parameters for GPU anchor t-SNE. The GPU twin of `AnchorTsneParams`.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone)]
+pub struct AnchorTsneParamsGpu<T> {
+    /// The underlying GPU t-SNE parameters. The learning rate defaults to
+    /// `N.max(200)`, higher than in plain t-SNE.
+    pub tsne_params: TsneParamsGpu<T>,
+    /// Knobs of the distance-correlation term
+    pub lmc_params: LmcParams<T>,
+}
+
+#[cfg(feature = "gpu")]
+impl<T> Default for AnchorTsneParamsGpu<T>
+where
+    T: ManifoldsFloat,
+{
+    fn default() -> Self {
+        Self::new_default_2d(None, None)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl<T> AnchorTsneParamsGpu<T>
+where
+    T: ManifoldsFloat,
+{
+    /// Full-control constructor.
+    ///
+    /// ### Params
+    ///
+    /// * `tsne_params` - The underlying GPU t-SNE parameters
+    /// * `lmc_params` - Knobs of the distance-correlation term
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new(tsne_params: TsneParamsGpu<T>, lmc_params: LmcParams<T>) -> Self {
+        Self {
+            tsne_params,
+            lmc_params,
+        }
+    }
+
+    /// 2D defaults with the two knobs most worth tuning exposed.
+    ///
+    /// ### Params
+    ///
+    /// * `perplexity` - Target perplexity. Defaults to the t-SNE default of 30
+    /// * `weight` - Weight of the distance-correlation term. Larger values buy
+    ///   global structure with local structure
+    ///
+    /// ### Returns
+    ///
+    /// The parameter set.
+    pub fn new_default_2d(perplexity: Option<T>, weight: Option<T>) -> Self {
+        let mut lmc_params = LmcParams::anchor_tsne_default();
+        lmc_params.weight = weight.unwrap_or(lmc_params.weight);
+        Self {
+            tsne_params: TsneParamsGpu::new_default_2d(perplexity),
+            lmc_params,
+        }
+    }
+}
+
 /// Run t-SNE with GPU-accelerated nearest neighbour search (FFT build)
 ///
 /// Identical to `tsne` except the kNN graph is constructed on the GPU. The
@@ -7022,13 +7295,14 @@ where
         approx_type,
         None,
         None,
+        None,
         device,
         seed,
         verbose,
     )
 }
 
-/// Shared body of [`tsne_gpu`] and [`dreams_gpu`].
+/// Shared body of [`tsne_gpu`], [`dreams_gpu`] and [`anchor_tsne_gpu`].
 ///
 /// ### Params
 ///
@@ -7042,6 +7316,8 @@ where
 ///   and `params.initialisation` is ignored
 /// * `dreams_reference` - DREAMS reference embedding `[2][n_samples]`;
 ///   `None` uses PCA. Ignored without `dreams_lambda`
+/// * `lmc_params` - Knobs of the distance-correlation term for anchor t-SNE,
+///   or `None` for plain t-SNE
 /// * `device` - GPU device to use
 /// * `seed` - Random seed
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -7059,6 +7335,7 @@ fn tsne_gpu_inner<T>(
     approx_type: &str,
     dreams_lambda: Option<T>,
     dreams_reference: Option<Vec<Vec<T>>>,
+    lmc_params: Option<LmcParams<T>>,
     device: Device,
     seed: usize,
     verbose: usize,
@@ -7074,10 +7351,10 @@ where
     }
 
     let verbosity = parse_verbosity_level(verbose);
-    let name = if dreams_lambda.is_some() {
-        "DREAMS (GPU)"
-    } else {
-        "t-SNE (GPU)"
+    let name = match (dreams_lambda.is_some(), lmc_params.is_some()) {
+        (true, _) => "DREAMS (GPU)",
+        (_, true) => "anchor t-SNE (GPU)",
+        _ => "t-SNE (GPU)",
     };
     let start_run = Instant::now();
     if verbosity.normal_verbosity() {
@@ -7151,6 +7428,46 @@ where
 
     let start_optim = Instant::now();
     match tsne_approx {
+        opt if lmc_params.is_some() => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via FFT t-SNE with distance correlation ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            let mut lmc = LmcState::new(
+                lmc_params.expect("checked by the arm's guard"),
+                data,
+                &params.nn_params.dist_metric,
+                seed as u64,
+            )?;
+            let optim_params = &params.optim_params;
+            match opt {
+                #[cfg(mlx_available)]
+                TsneOpt::Fft3KernelMlx | TsneOpt::FftSplineMlx => {
+                    crate::mlx::tsne_optimiser_mlx::optimise_anchor_tsne_mlx(
+                        &mut embd,
+                        optim_params,
+                        &graph,
+                        &mut lmc,
+                        &opt,
+                        verbose,
+                    )?
+                }
+                TsneOpt::Fft3KernelGpu | TsneOpt::FftSplineGpu => optimise_anchor_tsne_gpu(
+                    &mut embd,
+                    optim_params,
+                    &graph,
+                    &mut lmc,
+                    &opt,
+                    device,
+                    verbose,
+                )?,
+                _ => {
+                    optimise_anchor_tsne(&mut embd, optim_params, &graph, &mut lmc, &opt, verbose)?
+                }
+            }
+        }
         TsneOpt::BarnesHut => {
             if verbosity.normal_verbosity() {
                 println!(
@@ -7375,6 +7692,73 @@ where
         approx_type,
         Some(params.lambda),
         reference,
+        None,
+        device,
+        seed,
+        verbose,
+    )
+}
+
+/// Run anchor t-SNE with GPU-accelerated nearest neighbour search
+///
+/// Same as [`anchor_tsne`], with the kNN graph built on the GPU. Pass
+/// `approx_type = "fft_spline_gpu"` or `"fft_3k_gpu"` to run the optimiser,
+/// distance-correlation term included, on the GPU as well; the other
+/// approximations optimise on the CPU or on MLX.
+///
+/// ### Params
+///
+/// * `data` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`ManifoldsMatrix`].
+/// * `precomputed_knn` - Optional precomputed kNN, indices and distances
+///   excluding self
+/// * `params` - GPU anchor t-SNE parameters
+/// * `approx_type` - `"fft_spline_gpu"`, `"fft_3k_gpu"`, `"fft"`,
+///   `"fft_3k" | "3-kernel"`, `"fft_spline"` or, on MLX builds,
+///   `"fft_3k_mlx"` or `"fft_spline_mlx"`
+/// * `device` - GPU device to use
+/// * `seed` - Random seed
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// Embedding as `Vec<Vec<T>>` with shape `[n_dim][n_samples]`.
+///
+/// ### Errors
+///
+/// The anchor errors listed for [`anchor_tsne`], otherwise the same errors as
+/// [`tsne_gpu`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026, whose point-level loss this uses.
+/// Anchor t-SNE is not a port of AnchorMap; see [`crate::utils::lmc`]
+#[cfg(all(feature = "gpu", feature = "fft_tsne"))]
+pub fn anchor_tsne_gpu<T>(
+    data: impl ManifoldsMatrix<T>,
+    precomputed_knn: PreComputedKnn<T>,
+    params: &AnchorTsneParamsGpu<T>,
+    approx_type: &str,
+    device: Device,
+    seed: usize,
+    verbose: usize,
+) -> Result<Vec<Vec<T>>, ManifoldsError>
+where
+    T: ManifoldsFloatGpu + FftFloat,
+    StandardNormal: Distribution<T>,
+{
+    let data_input = data.to_mat_input();
+    let data = data_input.as_mat_ref();
+    tsne_gpu_inner::<T>(
+        data,
+        precomputed_knn,
+        &params.tsne_params,
+        approx_type,
+        None,
+        None,
+        Some(params.lmc_params),
         device,
         seed,
         verbose,
@@ -7431,13 +7815,14 @@ where
         approx_type,
         None,
         None,
+        None,
         device,
         seed,
         verbose,
     )
 }
 
-/// Shared body of [`tsne_gpu`] and [`dreams_gpu`].
+/// Shared body of [`tsne_gpu`], [`dreams_gpu`] and [`anchor_tsne_gpu`].
 ///
 /// ### Params
 ///
@@ -7451,6 +7836,8 @@ where
 ///   and `params.initialisation` is ignored
 /// * `dreams_reference` - DREAMS reference embedding `[2][n_samples]`;
 ///   `None` uses PCA. Ignored without `dreams_lambda`
+/// * `lmc_params` - Knobs of the distance-correlation term for anchor t-SNE,
+///   or `None` for plain t-SNE
 /// * `device` - GPU device to use
 /// * `seed` - Random seed
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -7468,6 +7855,7 @@ fn tsne_gpu_inner<T>(
     approx_type: &str,
     dreams_lambda: Option<T>,
     dreams_reference: Option<Vec<Vec<T>>>,
+    lmc_params: Option<LmcParams<T>>,
     device: Device,
     seed: usize,
     verbose: usize,
@@ -7483,10 +7871,10 @@ where
     }
 
     let verbosity = parse_verbosity_level(verbose);
-    let name = if dreams_lambda.is_some() {
-        "DREAMS (GPU)"
-    } else {
-        "t-SNE (GPU)"
+    let name = match (dreams_lambda.is_some(), lmc_params.is_some()) {
+        (true, _) => "DREAMS (GPU)",
+        (_, true) => "anchor t-SNE (GPU)",
+        _ => "t-SNE (GPU)",
     };
     let start_run = Instant::now();
     if verbosity.normal_verbosity() {
@@ -7560,6 +7948,48 @@ where
 
     let start_optim = Instant::now();
     match tsne_approx {
+        opt if lmc_params.is_some() => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via FFT t-SNE with distance correlation ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            let mut lmc = LmcState::new(
+                lmc_params.expect("checked by the arm's guard"),
+                data,
+                &params.nn_params.dist_metric,
+                seed as u64,
+            )?;
+            let optim_params = &params.optim_params;
+            match opt {
+                #[cfg(mlx_available)]
+                TsneOpt::Fft3KernelMlx | TsneOpt::FftSplineMlx => {
+                    crate::mlx::tsne_optimiser_mlx::optimise_anchor_tsne_mlx(
+                        &mut embd,
+                        optim_params,
+                        &graph,
+                        &mut lmc,
+                        &opt,
+                        verbose,
+                    )?
+                }
+                TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline => {
+                    return Err(ManifoldsError::TsneOptimiserNeedsFft {
+                        name: approx_type.to_string(),
+                    });
+                }
+                _ => optimise_anchor_tsne_gpu(
+                    &mut embd,
+                    optim_params,
+                    &graph,
+                    &mut lmc,
+                    &opt,
+                    device,
+                    verbose,
+                )?,
+            }
+        }
         TsneOpt::BarnesHut => {
             if verbosity.normal_verbosity() {
                 println!(
@@ -7741,6 +8171,74 @@ where
         approx_type,
         Some(params.lambda),
         reference,
+        None,
+        device,
+        seed,
+        verbose,
+    )
+}
+
+/// Run anchor t-SNE on the GPU (non-FFT build)
+///
+/// t-SNE that also preserves the order of large distances, with the kNN graph
+/// and the optimiser on the GPU. The CPU optimisers with the
+/// distance-correlation term need the `fft_tsne` feature.
+///
+/// ### Params
+///
+/// * `data` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`ManifoldsMatrix`].
+/// * `precomputed_knn` - Optional precomputed kNN, indices and distances
+///   excluding self
+/// * `params` - GPU anchor t-SNE parameters
+/// * `approx_type` - `"fft_spline_gpu"`, `"fft_3k_gpu"` or, on MLX builds,
+///   `"fft_3k_mlx"` or `"fft_spline_mlx"`
+/// * `device` - GPU device to use
+/// * `seed` - Random seed
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// Embedding as `Vec<Vec<T>>` with shape `[n_dim][n_samples]`.
+///
+/// ### Errors
+///
+/// [`ManifoldsError::TsneOptimiserNeedsFft`] for the CPU FFT approximations,
+/// [`ManifoldsError::UnsupportedCombination`] for any other `approx_type`,
+/// [`ManifoldsError::LmcInvalidParams`] if a knob is out of range,
+/// [`ManifoldsError::LmcDegenerateDistances`] if the points are all equally far
+/// apart. Otherwise the same errors as [`tsne_gpu`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026, whose point-level loss this uses.
+/// Anchor t-SNE is not a port of AnchorMap; see [`crate::utils::lmc`]
+#[cfg(all(feature = "gpu", not(feature = "fft_tsne")))]
+pub fn anchor_tsne_gpu<T>(
+    data: impl ManifoldsMatrix<T>,
+    precomputed_knn: PreComputedKnn<T>,
+    params: &AnchorTsneParamsGpu<T>,
+    approx_type: &str,
+    device: Device,
+    seed: usize,
+    verbose: usize,
+) -> Result<Vec<Vec<T>>, ManifoldsError>
+where
+    T: ManifoldsFloatGpu,
+    StandardNormal: Distribution<T>,
+{
+    let data_input = data.to_mat_input();
+    let data = data_input.as_mat_ref();
+    tsne_gpu_inner::<T>(
+        data,
+        precomputed_knn,
+        &params.tsne_params,
+        approx_type,
+        None,
+        None,
+        Some(params.lmc_params),
         device,
         seed,
         verbose,

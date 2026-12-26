@@ -24,6 +24,8 @@ GPU_ESTIMATORS = [
     ("UMAPGpu", "UMAPGpu"),
     ("DensMAPGpu", "DensMAPGpu"),
     ("TSNEGpu", "TSNEGpu"),
+    ("AnchorTSNEGpu", "AnchorTSNEGpu"),
+    ("AnchorUMAPGpu", "AnchorUMAPGpu"),
 ]
 
 
@@ -256,3 +258,67 @@ def test_pipnn_gpu_knobs_reach_the_search(X32: np.ndarray) -> None:
         n_epochs=20, ann="pipnn_gpu", nn_params=mf.NeighbourParamsGpu(beam_width=64)
     ).fit_transform(X32)
     assert np.isfinite(embedding).all()
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs"),
+    [
+        ("AnchorTSNEGpu", {"approx": "fft_3k_gpu"}),
+        ("AnchorTSNEGpu", {"approx": "fft_spline"}),
+        ("AnchorUMAPGpu", {"optimiser": "ibumap"}),
+        ("AnchorUMAPGpu", {"optimiser": "adam_parallel"}),
+    ],
+)
+def test_anchor_gpu_runs_the_other_optimisers(
+    name: str, kwargs: dict[str, Any], X32: np.ndarray
+) -> None:
+    embedding = build(name, **kwargs).fit_transform(X32)
+    assert embedding.shape == (X32.shape[0], 2)
+    assert np.isfinite(embedding).all()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"weight": 0.0},
+        {"lmc_params": mf.LmcParams(end=0.1)},
+        {"lmc_params": mf.LmcParams(n_landmarks=8)},
+    ],
+)
+@pytest.mark.parametrize("name", ["AnchorTSNEGpu", "AnchorUMAPGpu"])
+def test_anchor_gpu_knobs_reach_the_core(
+    name: str,
+    kwargs: dict[str, Any],
+    X32: np.ndarray,
+    knn: tuple[np.ndarray, np.ndarray],
+) -> None:
+    graph = {
+        "knn_indices": np.ascontiguousarray(knn[0]),
+        "knn_distances": np.ascontiguousarray(knn[1], dtype=np.float32),
+    }
+    if name == "AnchorTSNEGpu":
+        # the term waits for the end of early exaggeration
+        kwargs = {**kwargs, "optim_params": mf.TsneOptim(early_exag_iter=0)}
+        default = build(name, optim_params=mf.TsneOptim(early_exag_iter=0))
+    else:
+        default = build(name)
+    assert not np.array_equal(
+        default.fit_transform(X32, **graph),
+        build(name, **kwargs).fit_transform(X32, **graph),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs"),
+    [
+        ("AnchorTSNEGpu", {"approx": "barnes_hut"}),
+        ("AnchorTSNEGpu", {"weight": -1.0}),
+        ("AnchorUMAPGpu", {"optimiser": "adam_gpu"}),
+        ("AnchorUMAPGpu", {"n_components": 3}),
+    ],
+)
+def test_anchor_gpu_refuses_unsupported_input(
+    name: str, kwargs: dict[str, Any], X32: np.ndarray
+) -> None:
+    with pytest.raises(ValueError):
+        build(name, **kwargs).fit_transform(X32)

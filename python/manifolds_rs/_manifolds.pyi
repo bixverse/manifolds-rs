@@ -4,10 +4,9 @@ Hand-written, because maturin does not generate stubs. The signatures here are
 what `src/*.rs` declares; the docstrings live on the Rust side and reach Python
 at runtime.
 
-`umap_gpu`, `densmap_gpu`, `tsne_gpu`, `dreams_gpu` and `phate_gpu` exist only in
-a build with the `gpu` feature. They are declared unconditionally, since a stub
-cannot be conditional and `manifolds_rs.gpu` already raises a clear `ImportError`
-when they are missing.
+The functions ending in `_gpu` exist only in a build with the `gpu` feature. They
+are declared unconditionally, since a stub cannot be conditional and
+`manifolds_rs.gpu` already raises a clear `ImportError` when they are missing.
 """
 
 from typing import Any
@@ -229,6 +228,25 @@ def dreams_gpu(
     *,
     approx: str = ...,
     reference: np.ndarray | None = ...,
+    knn_indices: np.ndarray | None = ...,
+    knn_distances: np.ndarray | None = ...,
+    seed: int = ...,
+    verbose: int = ...,
+) -> np.ndarray: ...
+def anchor_tsne_gpu(
+    x: np.ndarray,
+    params: dict[str, Any],
+    *,
+    approx: str = ...,
+    knn_indices: np.ndarray | None = ...,
+    knn_distances: np.ndarray | None = ...,
+    seed: int = ...,
+    verbose: int = ...,
+) -> np.ndarray: ...
+def anchor_umap_gpu(
+    x: np.ndarray,
+    params: dict[str, Any],
+    *,
     knn_indices: np.ndarray | None = ...,
     knn_distances: np.ndarray | None = ...,
     seed: int = ...,

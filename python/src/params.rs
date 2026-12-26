@@ -24,7 +24,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 #[cfg(feature = "gpu")]
-use manifolds_rs::{DensmapParamsGpu, DreamsParamsGpu, TsneParamsGpu, UmapParamsGpu};
+use manifolds_rs::{
+    AnchorTsneParamsGpu, AnchorUmapParamsGpu, DensmapParamsGpu, DreamsParamsGpu, TsneParamsGpu,
+    UmapParamsGpu,
+};
 
 ///////////////
 // Extractor //
@@ -1258,7 +1261,56 @@ where
     Ok(p)
 }
 
-/// Read the GPU t-SNE fields, shared by `tsne_gpu` and `dreams_gpu`.
+/// Build [`AnchorTsneParamsGpu`] from a dictionary.
+///
+/// ### Params
+///
+/// * `d` - The full parameter dictionary sent by the Python layer.
+///
+/// ### Returns
+///
+/// A fully specified parameter struct, or the first bad or unknown key.
+#[cfg(feature = "gpu")]
+pub(crate) fn anchor_tsne_gpu<T>(d: &Bound<'_, PyDict>) -> PyResult<AnchorTsneParamsGpu<T>>
+where
+    T: ManifoldsFloat,
+{
+    let mut r = Reader::new(d, "AnchorTsneParamsGpu");
+    let perplexity = r.float::<T>("perplexity")?;
+    let weight = r.float::<T>("weight")?;
+    let mut p = AnchorTsneParamsGpu::new_default_2d(perplexity, weight);
+    tsne_gpu_into(&mut r, &mut p.tsne_params)?;
+    nested(&mut r, "lmc_params", &mut p.lmc_params, fill_lmc)?;
+    r.finish()?;
+    Ok(p)
+}
+
+/// Build [`AnchorUmapParamsGpu`] from a dictionary.
+///
+/// ### Params
+///
+/// * `d` - The full parameter dictionary sent by the Python layer.
+///
+/// ### Returns
+///
+/// A fully specified parameter struct, or the first bad or unknown key.
+#[cfg(feature = "gpu")]
+pub(crate) fn anchor_umap_gpu<T>(d: &Bound<'_, PyDict>) -> PyResult<AnchorUmapParamsGpu<T>>
+where
+    T: ManifoldsFloat,
+{
+    let mut r = Reader::new(d, "AnchorUmapParamsGpu");
+    let min_dist = r.float::<T>("min_dist")?;
+    let spread = r.float::<T>("spread")?;
+    let weight = r.float::<T>("weight")?;
+    let mut p = AnchorUmapParamsGpu::new_default_2d(min_dist, spread, weight);
+    umap_gpu_into(&mut r, &mut p.umap_params)?;
+    nested(&mut r, "lmc_params", &mut p.lmc_params, fill_lmc)?;
+    r.finish()?;
+    Ok(p)
+}
+
+/// Read the GPU t-SNE fields, shared by the GPU t-SNE variants.
 ///
 /// ### Params
 ///
@@ -1283,7 +1335,7 @@ where
     Ok(())
 }
 
-/// Read the GPU UMAP fields, shared by `umap_gpu` and `densmap_gpu`.
+/// Read the GPU UMAP fields, shared by the GPU UMAP variants.
 ///
 /// ### Params
 ///

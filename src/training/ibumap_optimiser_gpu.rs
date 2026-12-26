@@ -745,7 +745,7 @@ pub fn optimise_embedding_ibumap_gpu<T>(
 where
     T: ManifoldsFloatGpu,
 {
-    ibumap_gpu_impl(embd, graph, params, None, device, verbose)
+    ibumap_gpu_impl::<T, T>(embd, graph, params, None, device, verbose)
 }
 
 /// [`optimise_embedding_ibumap_gpu`] with the landmark distance-correlation
@@ -756,8 +756,8 @@ where
 /// * `embd` - Initial embedding `[n][2]`, overwritten with the result
 /// * `graph` - Symmetric adjacency list, `graph[i]` holding `(j, weight)`
 /// * `params` - As in [`optimise_embedding_ibumap_gpu`]
-/// * `lmc` - Distance-correlation state. Its weight follows the decay of the
-///   step size
+/// * `lmc` - Distance-correlation state, in the float type of the data. Its
+///   weight follows the decay of the step size
 /// * `device` - CubeCL device
 /// * `verbose` - `0` silent, `1` progress
 ///
@@ -770,16 +770,17 @@ where
 ///
 /// Chen et al., arXiv:2610.01445, 2026 (ibUMAP); Gildenblat & Pahnke,
 /// AnchorMap, 2026.
-pub fn optimise_anchor_ibumap_gpu<T>(
+pub fn optimise_anchor_ibumap_gpu<T, S>(
     embd: &mut [Vec<T>],
     graph: &[Vec<(usize, T)>],
     params: &UmapOptimParams<T>,
-    lmc: &mut LmcState<T>,
+    lmc: &mut LmcState<S>,
     device: Device,
     verbose: usize,
 ) -> Result<(), ManifoldsError>
 where
     T: ManifoldsFloatGpu,
+    S: ManifoldsFloat,
 {
     lmc.check_size(embd.len())?;
     ibumap_gpu_impl(embd, graph, params, Some(lmc), device, verbose)
@@ -799,16 +800,17 @@ where
 /// ### Returns
 ///
 /// `Ok(())` on success; errors as [`optimise_embedding_ibumap_gpu`].
-fn ibumap_gpu_impl<T>(
+fn ibumap_gpu_impl<T, S>(
     embd: &mut [Vec<T>],
     graph: &[Vec<(usize, T)>],
     params: &UmapOptimParams<T>,
-    mut lmc: Option<&mut LmcState<T>>,
+    mut lmc: Option<&mut LmcState<S>>,
     device: Device,
     verbose: usize,
 ) -> Result<(), ManifoldsError>
 where
     T: ManifoldsFloatGpu,
+    S: ManifoldsFloat,
 {
     let n = embd.len();
     let n_epochs = params.epochs(n);

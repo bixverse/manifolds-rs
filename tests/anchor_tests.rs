@@ -152,3 +152,92 @@ fn anchor_umap_integration_05_rejects_what_it_cannot_run() {
         Err(ManifoldsError::UnsupportedCombination { .. })
     ));
 }
+
+#[cfg(feature = "gpu")]
+mod gpu {
+    use super::*;
+    use commons::mat_to_f32;
+    use cubecl::wgpu::WgpuDevice;
+
+    /// Widen an embedding for [`distance_correlation`].
+    fn widen(embd: &[Vec<f32>]) -> Vec<Vec<f64>> {
+        embd.iter()
+            .map(|axis| axis.iter().map(|&v| v as f64).collect())
+            .collect()
+    }
+
+    #[test]
+    fn anchor_tsne_gpu_integration_06_improves_distance_correlation() {
+        let (data, _) = create_diagnostic_data(100, 20, 42);
+        let data32 = mat_to_f32(data.clone());
+        let mut params = AnchorTsneParamsGpu::<f32>::default();
+        params.tsne_params.optim_params.n_epochs = 500;
+        let mut approxes = vec!["fft_3k_gpu", "fft_spline_gpu", "fft_spline"];
+        if cfg!(mlx_available) {
+            approxes.push("fft_spline_mlx");
+        }
+        for approx in approxes {
+            let device = || WgpuDevice::default().into();
+            let x = data32.as_ref();
+            let plain = tsne_gpu(x, None, &params.tsne_params, approx, device(), 42, 0).unwrap();
+            let anchor = anchor_tsne_gpu(x, None, &params, approx, device(), 42, 0).unwrap();
+            assert!(anchor.iter().flatten().all(|v| v.is_finite()));
+            let (p, a) = (
+                distance_correlation(&data, &widen(&plain)),
+                distance_correlation(&data, &widen(&anchor)),
+            );
+            assert!(a > p, "{approx}: anchor {a:.3} vs plain {p:.3}");
+        }
+    }
+
+    #[test]
+    fn anchor_umap_gpu_integration_07_improves_distance_correlation() {
+        let (data, _) = create_diagnostic_data(100, 20, 42);
+        let data32 = mat_to_f32(data.clone());
+        let mut params = AnchorUmapParamsGpu::<f32>::default();
+        params.umap_params.initialisation = "random".to_string();
+        let mut optimisers = vec!["ibumap_gpu", "ibumap", "adam_parallel"];
+        if cfg!(mlx_available) {
+            optimisers.push("ibumap_mlx");
+        }
+        for optimiser in optimisers {
+            params.umap_params.optimiser = optimiser.to_string();
+            let device = || WgpuDevice::default().into();
+            let x = data32.as_ref();
+            let plain = umap_gpu(x, None, &params.umap_params, device(), 42, 0).unwrap();
+            let anchor = anchor_umap_gpu(x, None, &params, device(), 42, 0).unwrap();
+            assert!(anchor.iter().flatten().all(|v| v.is_finite()));
+            let (p, a) = (
+                distance_correlation(&data, &widen(&plain)),
+                distance_correlation(&data, &widen(&anchor)),
+            );
+            assert!(a > p, "{optimiser}: anchor {a:.3} vs plain {p:.3}");
+        }
+    }
+
+    #[test]
+    fn anchor_gpu_integration_08_rejects_what_it_cannot_run() {
+        let (data, _) = create_diagnostic_data(50, 10, 42);
+        let data = mat_to_f32(data);
+        let device = || WgpuDevice::default().into();
+
+        let tsne_params = AnchorTsneParamsGpu::<f32>::default();
+        assert!(matches!(
+            anchor_tsne_gpu(data.as_ref(), None, &tsne_params, "bh", device(), 42, 0),
+            Err(ManifoldsError::UnsupportedCombination { .. })
+        ));
+
+        let mut params = AnchorUmapParamsGpu::<f32>::default();
+        params.umap_params.optimiser = "adam_gpu".to_string();
+        assert!(matches!(
+            anchor_umap_gpu(data.as_ref(), None, &params, device(), 42, 0),
+            Err(ManifoldsError::UnsupportedCombination { .. })
+        ));
+        params.umap_params.optimiser = "ibumap_gpu".to_string();
+        params.umap_params.n_dim = 3;
+        assert!(matches!(
+            anchor_umap_gpu(data.as_ref(), None, &params, device(), 42, 0),
+            Err(ManifoldsError::IncorrectDim { n_dim: 3 })
+        ));
+    }
+}
