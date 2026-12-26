@@ -781,12 +781,7 @@ pub fn optimise_anchor_ibumap_gpu<T>(
 where
     T: ManifoldsFloatGpu,
 {
-    if lmc.data.nrows() != embd.len() {
-        return Err(ManifoldsError::GraphSizeMismatch {
-            n_graph: lmc.data.nrows(),
-            n_embd: embd.len(),
-        });
-    }
+    lmc.check_size(embd.len())?;
     ibumap_gpu_impl(embd, graph, params, Some(lmc), device, verbose)
 }
 

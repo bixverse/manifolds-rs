@@ -19,11 +19,10 @@
 
 use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
-use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::training::tsne_optimiser_gpu::{plan_cubes, workgroup_sum};
-use crate::utils::lmc::{LmcState, LMC_SOFTENING, LMC_STEP_CAP};
+use crate::utils::lmc::{DeviceLabels, LmcState, LMC_SOFTENING, LMC_STEP_CAP};
 
 ////////////
 // Consts //
@@ -38,6 +37,10 @@ const N_SUMS: usize = 5;
 /// Length of the buffer of epoch constants, see [`lmc_consts`].
 const N_CONSTS: usize = 8;
 
+/// Landmarks [`lmc_rank`] accumulates per pass over a row's data. Limited by
+/// the registers; not tuned.
+const LANDMARK_BLOCK: u32 = 8;
+
 /////////////
 // Kernels //
 /////////////
@@ -45,7 +48,8 @@ const N_CONSTS: usize = 8;
 /// Rank the data distance of every row to every landmark.
 ///
 /// Euclidean distances are summed from coordinate differences, so nothing
-/// cancels between near duplicates.
+/// cancels between near duplicates. Several landmarks at a time, so a row's
+/// data is read less often.
 ///
 /// ### Params
 ///
@@ -86,28 +90,84 @@ pub fn lmc_rank<F: Float + CubeElement + LaunchArg>(
     let data0 = cube * wg * d + u;
     let target0 = cube * wg * l + u;
 
-    for j in 0..l {
-        let mut acc = zero;
+    let mut acc = Array::<F>::new(LANDMARK_BLOCK as usize);
+    let mut j0 = 0u32;
+    while j0 < l {
+        #[unroll]
+        for c in 0..LANDMARK_BLOCK {
+            acc[c as usize] = zero;
+        }
         for k in 0..d {
             let a = data[(data0 + k * wg) as usize];
-            let b = lm_data[(j * d + k) as usize];
-            if cosine {
-                acc += a * b;
-            } else {
-                let diff = a - b;
-                acc += diff * diff;
+            #[unroll]
+            for c in 0..LANDMARK_BLOCK {
+                let j = u32::min(j0 + c, l - 1u32);
+                let b = lm_data[(j * d + k) as usize];
+                if cosine {
+                    acc[c as usize] += a * b;
+                } else {
+                    let diff = a - b;
+                    acc[c as usize] += diff * diff;
+                }
             }
         }
-        let dist = if cosine {
-            F::max(one - acc, zero)
-        } else {
-            F::sqrt(acc)
-        };
-        let pos = F::max(F::min((dist - lo) * inv_width, F::cast_from(n_bins)), zero);
-        let bin = u32::min(u32::cast_from(pos), n_bins - 1u32);
-        let r0 = ranks[bin as usize];
-        let r1 = ranks[(bin + 1u32) as usize];
-        target[(target0 + j * wg) as usize] = r0 + (pos - F::cast_from(bin)) * (r1 - r0);
+        #[unroll]
+        for c in 0..LANDMARK_BLOCK {
+            let j = j0 + c;
+            if j < l {
+                let dist = if cosine {
+                    F::max(one - acc[c as usize], zero)
+                } else {
+                    F::sqrt(acc[c as usize])
+                };
+                let pos = F::max(F::min((dist - lo) * inv_width, F::cast_from(n_bins)), zero);
+                let bin = u32::min(u32::cast_from(pos), n_bins - 1u32);
+                let r0 = ranks[bin as usize];
+                let r1 = ranks[(bin + 1u32) as usize];
+                target[(target0 + j * wg) as usize] = r0 + (pos - F::cast_from(bin)) * (r1 - r0);
+            }
+        }
+        j0 += LANDMARK_BLOCK;
+    }
+}
+
+/// Copy the ranks of the sampled rows that lie in one chunk into tiles of
+/// their own, so the statistics read them contiguously.
+///
+/// ### Params
+///
+/// * `target` - Ranks of the chunk in tiles, see [`lmc_rank`]
+/// * `stat_rows` - Sampled rows `[n_stat]`
+/// * `stat_target` - Output ranks in tiles, `[tile][landmark][unit]`
+/// * `n_stat` - Number of sampled rows
+/// * `first` - First row of the chunk
+/// * `rows` - Rows in the chunk
+/// * `l` - Number of landmarks
+/// * `wg` - Workgroup width; comptime
+#[cube(launch_unchecked)]
+pub fn lmc_sample<F: Float + CubeElement>(
+    target: &Tensor<F>,
+    stat_rows: &Tensor<u32>,
+    stat_target: &mut Tensor<F>,
+    n_stat: u32,
+    first: u32,
+    rows: u32,
+    l: u32,
+    #[comptime] wg: u32,
+) {
+    let cube = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
+    let u = UNIT_POS_X;
+    let i = cube * wg + u;
+    if i < n_stat {
+        let row = stat_rows[i as usize];
+        if row >= first && row < first + rows {
+            let r = row - first;
+            let from = r / wg * wg * l + r % wg;
+            let to = cube * wg * l + u;
+            for j in 0..l {
+                stat_target[(to + j * wg) as usize] = target[(from + j * wg) as usize];
+            }
+        }
     }
 }
 
@@ -559,7 +619,7 @@ pub fn lmc_displace<F: Float + CubeElement + LaunchArg>(
 // State //
 ///////////
 
-/// A set of rows with their data and targets on the device.
+/// A chunk of rows with their data and targets on the device.
 struct LmcRows<T: ManifoldsFloatGpu> {
     /// Number of rows
     rows: usize,
@@ -577,8 +637,10 @@ pub(crate) struct LmcGpu<T: ManifoldsFloatGpu> {
     chunks: Vec<LmcRows<T>>,
     /// Rows per chunk, a multiple of `wg`; the last may hold fewer
     chunk_rows: usize,
-    /// The sampled rows, with a copy of their data
-    stat: LmcRows<T>,
+    /// Number of sampled rows
+    n_stat: usize,
+    /// Ranks of the sampled rows in tiles, `[tile][landmark][unit]`
+    stat_target: GpuTensor<T>,
     /// Device label of each sampled row `[n_stat]`
     stat_rows: GpuTensor<u32>,
     /// Device label of each landmark `[l]`
@@ -599,48 +661,12 @@ pub(crate) struct LmcGpu<T: ManifoldsFloatGpu> {
     cubes_stat: CubeCount,
     /// Number of cubes in `cubes_stat`
     n_parts: usize,
-    /// Device label of each input label, or `None` if they are the same
-    label: Option<Vec<u32>>,
+    /// Labels of the points on the device
+    labels: DeviceLabels,
     /// Number of landmarks
     l: usize,
     /// Workgroup width, a power of two
     wg: u32,
-}
-
-/// Device label of a point.
-///
-/// ### Params
-///
-/// * `label` - Device label of each input label, or `None` if they are the same
-/// * `i` - Input label
-///
-/// ### Returns
-///
-/// The device label.
-fn device_label(label: &Option<Vec<u32>>, i: usize) -> u32 {
-    label.as_ref().map_or(i as u32, |v| v[i])
-}
-
-/// One feature of a row as the distance kernel reads it.
-///
-/// ### Params
-///
-/// * `state` - Host state of the term
-/// * `i` - Row
-/// * `k` - Feature
-///
-/// ### Returns
-///
-/// The value, over the row norm for cosine distances. A zero row stays zero,
-/// at cosine distance one from everything.
-#[inline]
-fn feature<T: ManifoldsFloatGpu>(state: &LmcState<T>, i: usize, k: usize) -> T {
-    let v = state.data[(i, k)];
-    if state.cosine && state.sq_norms[i] > T::zero() {
-        v / num_traits::Float::sqrt(state.sq_norms[i])
-    } else {
-        v
-    }
 }
 
 impl<T: ManifoldsFloatGpu> LmcRows<T> {
@@ -666,20 +692,8 @@ impl<T: ManifoldsFloatGpu> LmcRows<T> {
         limits: &GpuLimits,
         client: &Client,
     ) -> Result<Self, ManifoldsError> {
-        let (w, d) = (wg as usize, state.data.ncols());
-        let padded = rows.next_multiple_of(w);
-        let mut tiles = vec![T::zero(); padded * d];
-        tiles
-            .par_chunks_exact_mut(w * d)
-            .enumerate()
-            .for_each(|(t, tile)| {
-                for u in 0..w.min(rows - t * w) {
-                    let i = row(t * w + u);
-                    for k in 0..d {
-                        tile[k * w + u] = feature(state, i, k);
-                    }
-                }
-            });
+        let tiles = state.tiles::<T>(rows, row, wg as usize);
+        let padded = rows.next_multiple_of(wg as usize);
         Ok(Self {
             rows,
             data: GpuTensor::from_slice(&tiles, vec![tiles.len()], client)?,
@@ -725,20 +739,9 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let label = order.map(|order| {
-            let mut label = vec![0u32; n];
-            for (new, &old) in order.iter().enumerate() {
-                label[old] = new as u32;
-            }
-            label
-        });
+        let labels = DeviceLabels::new(order);
         let n_stat = state.stat_rows.len();
-        let stat = LmcRows::upload(state, n_stat, |r| state.stat_rows[r], wg, limits, client)?;
-        let stat_rows: Vec<u32> = state
-            .stat_rows
-            .iter()
-            .map(|&i| device_label(&label, i))
-            .collect();
+        let stat_rows = labels.of(&state.stat_rows);
         let ranks: Vec<T> = state
             .table
             .ranks
@@ -750,7 +753,8 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
         Ok(Self {
             chunks,
             chunk_rows,
-            stat,
+            n_stat,
+            stat_target: GpuTensor::empty(vec![n_stat.next_multiple_of(w) * l], client)?,
             stat_rows: GpuTensor::from_slice(&stat_rows, vec![n_stat], client)?,
             lm_rows: GpuTensor::empty(vec![l], client)?,
             lm_data: GpuTensor::empty(vec![l * d], client)?,
@@ -761,7 +765,7 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
             consts: GpuTensor::empty(vec![N_CONSTS], client)?,
             cubes_stat,
             n_parts,
-            label,
+            labels,
             l,
             wg,
         })
@@ -788,20 +792,12 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
             return Ok(());
         }
         let d = state.data.ncols();
-        let lm_rows: Vec<u32> = state
-            .landmarks
-            .iter()
-            .map(|&i| device_label(&self.label, i))
-            .collect();
-        let lm_data: Vec<T> = state
-            .landmarks
-            .iter()
-            .flat_map(|&i| (0..d).map(move |k| feature(state, i, k)))
-            .collect();
+        let lm_rows = self.labels.of(&state.landmarks);
+        let lm_data = state.landmark_data::<T>();
         self.lm_rows = GpuTensor::from_slice(&lm_rows, vec![self.l], client)?;
         self.lm_data = GpuTensor::from_slice(&lm_data, vec![self.l * d], client)?;
 
-        for rows in self.chunks.iter().chain([&self.stat]) {
+        for (i, rows) in self.chunks.iter().enumerate() {
             unsafe {
                 lmc_rank::launch_unchecked::<T>(
                     client,
@@ -818,6 +814,19 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
                     d as u32,
                     (state.table.ranks.len() - 1) as u32,
                     state.cosine,
+                    self.wg,
+                );
+                lmc_sample::launch_unchecked::<T>(
+                    client,
+                    self.cubes_stat.clone(),
+                    CubeDim::new_1d(self.wg),
+                    rows.target.into_tensor_arg(),
+                    self.stat_rows.into_tensor_arg(),
+                    self.stat_target.into_tensor_arg(),
+                    self.n_stat as u32,
+                    (i * self.chunk_rows) as u32,
+                    rows.rows as u32,
+                    self.l as u32,
                     self.wg,
                 );
             }
@@ -848,7 +857,7 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
         let c = |v: f64| T::from_f64(v).unwrap();
         let (wg, log2_wg) = (self.wg, self.wg.trailing_zeros());
         let dim = CubeDim::new_1d(wg);
-        let (n_stat, l) = (self.stat.rows, self.l);
+        let (n_stat, l) = (self.n_stat, self.l);
         let inv_n = c(1.0 / n_stat as f64);
         let soft = c(LMC_SOFTENING * LMC_SOFTENING);
         unsafe {
@@ -872,7 +881,7 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
                 dim,
                 pos.into_tensor_arg(),
                 self.stat_rows.into_tensor_arg(),
-                self.stat.target.into_tensor_arg(),
+                self.stat_target.into_tensor_arg(),
                 self.lm_pos.into_tensor_arg(),
                 self.moments.into_tensor_arg(),
                 self.sums.into_tensor_arg(),

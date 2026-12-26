@@ -258,6 +258,48 @@ impl RankTable {
     }
 }
 
+/// Device labels of points relabelled on the device.
+#[cfg(any(feature = "gpu", mlx_available))]
+pub(crate) struct DeviceLabels(Option<Vec<u32>>);
+
+#[cfg(any(feature = "gpu", mlx_available))]
+impl DeviceLabels {
+    /// Invert a permutation of the points.
+    ///
+    /// ### Params
+    ///
+    /// * `order` - Permutation `order[device] = input`, or `None` if the
+    ///   labels are the same
+    ///
+    /// ### Returns
+    ///
+    /// The labels.
+    pub(crate) fn new(order: Option<&[usize]>) -> Self {
+        Self(order.map(|order| {
+            let mut label = vec![0u32; order.len()];
+            for (new, &old) in order.iter().enumerate() {
+                label[old] = new as u32;
+            }
+            label
+        }))
+    }
+
+    /// Translate a set of points.
+    ///
+    /// ### Params
+    ///
+    /// * `rows` - Input labels
+    ///
+    /// ### Returns
+    ///
+    /// Their device labels.
+    pub(crate) fn of(&self, rows: &[usize]) -> Vec<u32> {
+        rows.iter()
+            .map(|&i| self.0.as_ref().map_or(i as u32, |label| label[i]))
+            .collect()
+    }
+}
+
 /// State of the distance-correlation term over a run.
 pub struct LmcState<'a, T> {
     /// Tunable knobs
@@ -435,6 +477,94 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
         }
         self.active_epochs += 1;
         Some((weight, redraw))
+    }
+
+    /// One feature of a row as the device distance kernels read it.
+    ///
+    /// ### Params
+    ///
+    /// * `i` - Row
+    /// * `k` - Feature
+    ///
+    /// ### Returns
+    ///
+    /// The value, over the row norm for cosine distances. A zero row stays
+    /// zero, at cosine distance one from everything.
+    #[cfg(any(feature = "gpu", mlx_available))]
+    #[inline]
+    fn feature<P: ManifoldsFloat>(&self, i: usize, k: usize) -> P {
+        let mut v = self.data[(i, k)];
+        if self.cosine && self.sq_norms[i] > T::zero() {
+            v /= self.sq_norms[i].sqrt();
+        }
+        P::from_f64(v.to_f64().unwrap()).unwrap()
+    }
+
+    /// Data of a set of rows in tiles of `w` rows, for the device kernels.
+    ///
+    /// ### Params
+    ///
+    /// * `rows` - Number of rows
+    /// * `row` - Input label of a row
+    /// * `w` - Rows per tile
+    ///
+    /// ### Returns
+    ///
+    /// The values as `[tile][feature][row]`, the last tile padded with zeros.
+    #[cfg(any(feature = "gpu", mlx_available))]
+    pub(crate) fn tiles<P: ManifoldsFloat>(
+        &self,
+        rows: usize,
+        row: impl Fn(usize) -> usize + Sync,
+        w: usize,
+    ) -> Vec<P> {
+        let d = self.data.ncols();
+        let mut tiles = vec![P::zero(); rows.next_multiple_of(w) * d];
+        tiles
+            .par_chunks_exact_mut(w * d)
+            .enumerate()
+            .for_each(|(t, tile)| {
+                for u in 0..w.min(rows - t * w) {
+                    let i = row(t * w + u);
+                    for k in 0..d {
+                        tile[k * w + u] = self.feature(i, k);
+                    }
+                }
+            });
+        tiles
+    }
+
+    /// Data of the current landmarks, for the device kernels.
+    ///
+    /// ### Returns
+    ///
+    /// The values, row-major `[l * d]`.
+    #[cfg(any(feature = "gpu", mlx_available))]
+    pub(crate) fn landmark_data<P: ManifoldsFloat>(&self) -> Vec<P> {
+        self.landmarks
+            .iter()
+            .flat_map(|&i| (0..self.data.ncols()).map(move |k| self.feature(i, k)))
+            .collect()
+    }
+
+    /// Check that the state covers the points of an embedding.
+    ///
+    /// ### Params
+    ///
+    /// * `n_embd` - Number of points in the embedding
+    ///
+    /// ### Returns
+    ///
+    /// `Ok(())`, or `GraphSizeMismatch`.
+    #[cfg(any(feature = "gpu", mlx_available))]
+    pub(crate) fn check_size(&self, n_embd: usize) -> Result<(), ManifoldsError> {
+        if self.data.nrows() != n_embd {
+            return Err(ManifoldsError::GraphSizeMismatch {
+                n_graph: self.data.nrows(),
+                n_embd,
+            });
+        }
+        Ok(())
     }
 
     /// Rank the data distance of every point to the current landmarks.

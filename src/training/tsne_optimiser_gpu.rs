@@ -1856,12 +1856,7 @@ where
             })
         }
     };
-    if lmc.data.nrows() != embd.len() {
-        return Err(ManifoldsError::GraphSizeMismatch {
-            n_graph: lmc.data.nrows(),
-            n_embd: embd.len(),
-        });
-    }
+    lmc.check_size(embd.len())?;
     let params = params.with_anchor_lr(embd.len());
     optimise_fft_tsne_gpu_impl(
         embd,
