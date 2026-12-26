@@ -430,7 +430,11 @@ scores(X_hier, anchor, subgroup)
 # island, as PCA does. Anchor t-SNE keeps the even t-SNE spacing and sorts the
 # subclusters into the right order. At the default it beats DREAMS on the global
 # score and loses less of the local one. More weight buys little on top and
-# flattens the clusters along the way, so go down from `0.01` before you go up.
+# flattens the clusters along the way.
+#
+# The default leans global on purpose, that's why you'd pick this over plain
+# t-SNE. The price: on real data a cluster can come apart, as the 0s do in the
+# [MNIST vignette](../mnist/). See that? Drop to `0.003`, which kept them whole.
 #
 # On the trajectory:
 
