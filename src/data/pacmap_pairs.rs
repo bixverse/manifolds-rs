@@ -367,7 +367,8 @@ where
             ranked.sort_unstable_by(|a, b| {
                 a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
             });
-            ranked.into_iter().take(n_near).map(|(_, j)| j).collect()
+            // `into_iter` would collect in place and keep the wide buffer
+            ranked.iter().take(n_near).map(|&(_, j)| j).collect()
         })
         .collect()
 }
