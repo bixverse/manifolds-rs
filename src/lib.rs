@@ -506,6 +506,8 @@ where
                 UmapOptimiser::AdamParallel => true,
                 #[cfg(feature = "fft_tsne")]
                 UmapOptimiser::Ibumap(_) => true,
+                #[cfg(mlx_available)]
+                UmapOptimiser::IbumapMlx => true,
                 _ => false,
             };
             if !supported {
@@ -747,12 +749,21 @@ where
                     context: "the ibUMAP optimisers",
                 });
             }
-            crate::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
-                &mut embd,
-                &graph_adj,
-                &umap_params.optim_params,
-                verbose,
-            )?;
+            match lmc_state.as_mut() {
+                Some(lmc) => crate::mlx::ibumap_optimiser_mlx::optimise_anchor_ibumap_mlx(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    lmc,
+                    verbose,
+                )?,
+                None => crate::mlx::ibumap_optimiser_mlx::optimise_embedding_ibumap_mlx(
+                    &mut embd,
+                    &graph_adj,
+                    &umap_params.optim_params,
+                    verbose,
+                )?,
+            }
         }
     }
 
@@ -1278,14 +1289,23 @@ where
                 &params.nn_params.dist_metric,
                 seed as u64,
             )?;
-            optimise_anchor_tsne(
-                &mut embd,
-                &params.optim_params,
-                &graph,
-                &mut lmc,
-                &opt,
-                verbose,
-            )?;
+            let optim_params = &params.optim_params;
+            match opt {
+                #[cfg(mlx_available)]
+                TsneOpt::Fft3KernelMlx | TsneOpt::FftSplineMlx => {
+                    crate::mlx::tsne_optimiser_mlx::optimise_anchor_tsne_mlx(
+                        &mut embd,
+                        optim_params,
+                        &graph,
+                        &mut lmc,
+                        &opt,
+                        verbose,
+                    )?
+                }
+                _ => {
+                    optimise_anchor_tsne(&mut embd, optim_params, &graph, &mut lmc, &opt, verbose)?
+                }
+            }
         }
         TsneOpt::BarnesHut => {
             if verbosity.normal_verbosity() {
@@ -2040,7 +2060,7 @@ where
 ///   to be a tuple of `(Vec<Vec<usize>>, Vec<Vec<T>>)` with indices and
 ///   distances excluding self.
 /// * `params` - Anchor UMAP parameters. The optimiser is one of `"ibumap"`,
-///   `"ibumap_moments"` and `"adam_parallel"`
+///   `"ibumap_moments"`, `"adam_parallel"` and, on MLX builds, `"ibumap_mlx"`
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -2680,7 +2700,8 @@ where
 ///   to be a tuple of `(Vec<Vec<usize>>, Vec<Vec<T>>)` with indices and
 ///   distances excluding self.
 /// * `params` - Anchor t-SNE parameters
-/// * `approx_type` - `"fft"`, `"fft_3k" | "3-kernel"` or `"fft_spline"`
+/// * `approx_type` - `"fft"`, `"fft_3k" | "3-kernel"`, `"fft_spline"` or, on
+///   MLX builds, `"fft_3k_mlx"` or `"fft_spline_mlx"`
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.

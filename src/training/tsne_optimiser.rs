@@ -57,7 +57,7 @@ const TSNE_LR_FLOOR: f64 = 200.0;
 /// As `TSNE_LR_DIVISOR`, for anchor t-SNE. The global term holds the embedding
 /// together, and only a high rate lets the local structure recover once the
 /// term fades.
-#[cfg(any(feature = "fft_tsne", feature = "gpu"))]
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
 const ANCHOR_TSNE_LR_DIVISOR: f64 = 1.0;
 
 /// How many neighbours ahead the den-SNE attraction sweep prefetches.
@@ -201,7 +201,7 @@ where
     /// ### Returns
     ///
     /// The parameter set.
-    #[cfg(any(feature = "fft_tsne", feature = "gpu"))]
+    #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
     pub(crate) fn with_anchor_lr(&self, n_samples: usize) -> Self
     where
         T: Clone,

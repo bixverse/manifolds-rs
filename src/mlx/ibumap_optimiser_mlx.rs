@@ -11,11 +11,14 @@
 use rayon::prelude::*;
 
 use crate::mlx::ffi::*;
+use crate::mlx::lmc_mlx::LmcMlx;
+use crate::mlx::tsne_optimiser_mlx::TSNE_MLX_THREADGROUP;
 use crate::mlx::umap_optimiser_mlx::HILBERT_MIN_N;
 use crate::prelude::*;
 use crate::training::ibumap_optimiser::*;
 use crate::training::umap_csr::{check_graph_size, UmapCsrGraph, GRAD_CLIP_VAL, GRAD_REP_EPS};
 use crate::training::umap_optimisers::UmapOptimParams;
+use crate::utils::lmc::LmcState;
 use crate::utils::math::hilbert_order;
 
 ////////////
@@ -25,6 +28,9 @@ use crate::utils::math::hilbert_order;
 /// Threads per threadgroup for every kernel. A multiple of 32 for the SIMD
 /// reductions; not tuned on MLX.
 const IBUMAP_MLX_THREADGROUP: usize = 256;
+
+// the distance-correlation kernels write one extent per t-SNE threadgroup
+const _: () = assert!(IBUMAP_MLX_THREADGROUP == TSNE_MLX_THREADGROUP);
 
 /// Entries in the per-epoch f32 parameter buffer, see [`UPDATE_SOURCE`].
 const N_EPOCH_PARAMS: usize = 10;
@@ -423,6 +429,67 @@ pub fn optimise_embedding_ibumap_mlx<T>(
 where
     T: ManifoldsFloat,
 {
+    ibumap_mlx_impl(embd, graph, params, None, verbose)
+}
+
+/// [`optimise_embedding_ibumap_mlx`] with the landmark distance-correlation
+/// term, the MLX twin of `optimise_anchor_ibumap_gpu`.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `graph` - Symmetric adjacency list, `graph[i]` holding `(j, weight)`
+/// * `params` - As in [`optimise_embedding_ibumap_mlx`]
+/// * `lmc` - Distance-correlation state. Its weight follows the decay of the
+///   step size
+/// * `verbose` - `0` silent, `1` progress
+///
+/// ### Returns
+///
+/// `Ok(())` on success; `GraphSizeMismatch` if `lmc` covers a different number
+/// of points, further errors as [`optimise_embedding_ibumap_mlx`].
+///
+/// ### References
+///
+/// Chen et al., arXiv:2610.01445, 2026 (ibUMAP); Gildenblat & Pahnke,
+/// AnchorMap, 2026.
+pub fn optimise_anchor_ibumap_mlx<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    lmc: &mut LmcState<T>,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    lmc.check_size(embd.len())?;
+    ibumap_mlx_impl(embd, graph, params, Some(lmc), verbose)
+}
+
+/// Shared MLX ibUMAP loop.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding, overwritten with the result
+/// * `graph` - Symmetric adjacency list
+/// * `params` - Optimisation parameters
+/// * `lmc` - Distance-correlation state, or `None`
+/// * `verbose` - Verbosity level
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_embedding_ibumap_mlx`].
+fn ibumap_mlx_impl<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    mut lmc: Option<&mut LmcState<T>>,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
     let n = embd.len();
     let n_epochs = params.epochs(n);
     if n == 0 {
@@ -499,6 +566,9 @@ where
     let mut cursor = Array::from_f32(&eps, &[ne as i32]);
     let mut ext: Option<Array> = None;
     let mut grid: Option<Grid> = None;
+    let mut lmc_mlx = lmc
+        .as_deref()
+        .map(|state| LmcMlx::new(state, order.as_deref()));
 
     let (a, b) = (params.a.to_f64().unwrap(), params.b.to_f64().unwrap());
     let gamma = params.gamma.to_f64().unwrap();
@@ -606,8 +676,19 @@ where
                 &s,
             )?
             .into_iter();
-        let pos_next = out.next().expect("update has two outputs");
-        let ext_next = out.next().expect("update has two outputs");
+        let mut pos_next = out.next().expect("update has two outputs");
+        let mut ext_next = out.next().expect("update has two outputs");
+        let mut lmc_live = false;
+        if let (Some(state), Some(dev)) = (lmc.as_deref_mut(), lmc_mlx.as_mut()) {
+            let decay = 1.0 - epoch as f64 / n_epochs as f64;
+            if let Some((weight, redrawn)) = state.next_epoch(epoch, n_epochs, decay) {
+                if redrawn {
+                    dev.refresh(state, &s)?;
+                }
+                (pos_next, ext_next) = dev.step(&pos, &pos_next, &ext_next, true, weight, &s)?;
+                lmc_live = true;
+            }
+        }
         let (ge, tge) = launch_1d(ne);
         let cursor_next = k
             .schedule
@@ -635,6 +716,10 @@ where
                 hi - lo,
                 nb
             );
+            if let (Some(dev), true) = (lmc_mlx.as_ref(), lmc_live) {
+                let (corr, radius) = dev.read_stats()?;
+                println!("    distance correlation {corr:.4} | RMS radius {radius:.2}");
+            }
         }
     }
 
@@ -647,6 +732,7 @@ where
     }
     drop(pos);
     drop(grid);
+    drop(lmc_mlx);
     clear_cache()?;
     Ok(())
 }
@@ -658,6 +744,7 @@ where
 #[cfg(all(test, feature = "fft_tsne"))]
 mod tests {
     use super::*;
+    use crate::utils::lmc::LmcParams;
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
     /// Two clusters of `n / 2` points with random within-cluster edges and a
@@ -702,15 +789,58 @@ mod tests {
                 .unwrap();
             let mut mlx = start.clone();
             optimise_embedding_ibumap_mlx(&mut mlx, &graph, &params, 0).unwrap();
-            let (mut num, mut den) = (0.0f64, 0.0f64);
-            for ((c, g), s) in cpu.iter().zip(&mlx).zip(&start) {
-                for d in 0..2 {
-                    num += ((c[d] - g[d]) as f64).powi(2);
-                    den += ((c[d] - s[d]) as f64).powi(2);
-                }
-            }
-            let rel = (num / den).sqrt();
+            let rel = step_mismatch(&cpu, &mlx, &start);
             assert!(rel < 1e-3, "{epochs} epochs: step mismatch {rel:.2e}");
+        }
+    }
+
+    /// Difference between two embeddings over the movement of the first.
+    fn step_mismatch(a: &[Vec<f32>], b: &[Vec<f32>], start: &[Vec<f32>]) -> f64 {
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for ((a, b), s) in a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .zip(start.iter().flatten())
+        {
+            num += ((a - b) as f64).powi(2);
+            den += ((a - s) as f64).powi(2);
+        }
+        (num / den).sqrt()
+    }
+
+    #[test]
+    fn test_anchor_ibumap_mlx_tracks_cpu() {
+        // the larger one is relabelled
+        for n in [2_000, HILBERT_MIN_N] {
+            let (start, graph) = two_clusters(n);
+            let data = faer::Mat::from_fn(n, 3, |i, k| ((i * (k + 3)) % 101) as f32);
+            let params = UmapOptimParams::<f32> {
+                n_epochs: Some(5),
+                ..UmapOptimParams::default_2d()
+            };
+            let state = |weight| {
+                let p = LmcParams::new(weight, 1.0, 0.2, None, None);
+                LmcState::new(p, data.as_ref(), "euclidean", 1).unwrap()
+            };
+            let on_mlx = |weight| {
+                let mut embd = start.clone();
+                optimise_anchor_ibumap_mlx(&mut embd, &graph, &params, &mut state(weight), 0)
+                    .unwrap();
+                embd
+            };
+            let mut cpu = start.clone();
+            let field = IbumapField::Displacement;
+            optimise_anchor_ibumap(&mut cpu, &graph, &params, field, &mut state(0.5), 0).unwrap();
+            let mlx = on_mlx(0.5);
+            let rel = step_mismatch(&cpu, &mlx, &start);
+            assert!(rel < 1e-3, "{n} points: step mismatch {rel:.2e}");
+            assert_eq!(mlx, on_mlx(0.5));
+
+            let mut plain = start.clone();
+            optimise_embedding_ibumap_mlx(&mut plain, &graph, &params, 0).unwrap();
+            assert_eq!(plain, on_mlx(0.0));
+            assert!(step_mismatch(&plain, &mlx, &start) > 0.1);
         }
     }
 }

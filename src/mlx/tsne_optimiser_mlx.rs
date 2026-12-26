@@ -16,10 +16,12 @@
 
 use crate::data::structures::*;
 use crate::mlx::ffi::*;
+use crate::mlx::lmc_mlx::LmcMlx;
 use crate::mlx::tsne_spline_mlx::{spline_repulsion, SplineGrid, SplineKernels};
 use crate::prelude::*;
 use crate::training::tsne_optimiser::*;
 use crate::training::tsne_relabel::{layout_order, permute_pairs, relabel_epoch, DeviceCsr};
+use crate::utils::lmc::LmcState;
 
 ////////////
 // Consts //
@@ -146,7 +148,7 @@ const SCATTER_SOURCE: &str = r#"
 /// Threadgroup sum and max over SIMD-group partials. `sh` holds one slot per
 /// SIMD group; every thread gets the result. Every thread of the group must
 /// call these, so kernels using them never return early.
-const REDUCE_HEADER: &str = r#"
+pub(crate) const REDUCE_HEADER: &str = r#"
 inline float tg_sum(float v, threadgroup float* sh, uint sg, uint lane, uint nsg) {
     v = simd_sum(v);
     if (lane == 0) sh[sg] = v;
@@ -685,7 +687,7 @@ pub(crate) fn launch_1d(total: usize) -> ([i32; 3], [i32; 3]) {
 /// ### Returns
 ///
 /// `(grid, threadgroup)` for [`MetalKernel::apply`]
-fn launch_groups(n: usize) -> ([i32; 3], [i32; 3]) {
+pub(crate) fn launch_groups(n: usize) -> ([i32; 3], [i32; 3]) {
     launch_1d(n_groups(n) * TSNE_MLX_THREADGROUP)
 }
 
@@ -1028,6 +1030,8 @@ impl Repulsion {
 /// * `ni` - Interpolation nodes per box
 /// * `dreams` - Compile in the DREAMS step
 /// * `fp` - Per-epoch parameters, see [`UPDATE_SOURCE`]
+/// * `lmc` - Distance-correlation term and its weight, or `None` if it is off
+///   this epoch
 /// * `s` - Stream to run on
 ///
 /// ### Returns
@@ -1043,6 +1047,7 @@ fn epoch(
     ni: usize,
     dreams: bool,
     fp: &Array,
+    lmc: Option<(&mut LmcMlx, f64)>,
     s: &Stream,
 ) -> Result<StepState, ManifoldsError> {
     let gu = rep.gu();
@@ -1080,10 +1085,13 @@ fn epoch(
             s,
         )?
         .into_iter();
-    let pos = out.next().expect("update has four outputs");
+    let mut pos = out.next().expect("update has four outputs");
     let vel = out.next().expect("update has four outputs");
     let gains = out.next().expect("update has four outputs");
-    let mp = out.next().expect("update has four outputs");
+    let mut mp = out.next().expect("update has four outputs");
+    if let Some((lmc, weight)) = lmc {
+        (pos, mp) = lmc.step(&st.pos, &pos, &mp, false, weight, s)?;
+    }
     let mut out = k
         .recentre
         .apply(
@@ -1147,7 +1155,7 @@ pub fn optimise_fft3k_tsne_mlx<T>(
 where
     T: ManifoldsFloat,
 {
-    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, verbose, false)
+    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, None, verbose, false)
 }
 
 /// Optimise a 2D embedding with spline FFT t-SNE on MLX.
@@ -1181,7 +1189,56 @@ pub fn optimise_fft_spline_tsne_mlx<T>(
 where
     T: ManifoldsFloat,
 {
-    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, verbose, true)
+    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, None, verbose, true)
+}
+
+/// Optimise a 2D embedding with FFT t-SNE and the landmark
+/// distance-correlation term on MLX.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters. The learning rate defaults to
+///   `n.max(200)`, higher than in plain t-SNE
+/// * `graph` - Symmetric t-SNE affinities
+/// * `lmc` - Distance-correlation state. Active once early exaggeration is
+///   over
+/// * `opt` - Which of the MLX FFT variants to run
+/// * `verbose` - `0` silent, `1` normal, `2` detailed
+///
+/// ### Returns
+///
+/// `Ok(())` on success; `UnsupportedCombination` for any other optimiser,
+/// `GraphSizeMismatch` if `lmc` covers a different number of points, further
+/// errors as [`optimise_fft3k_tsne_mlx`].
+///
+/// ### References
+///
+/// Gildenblat & Pahnke, AnchorMap, 2026.
+pub fn optimise_anchor_tsne_mlx<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    lmc: &mut LmcState<T>,
+    opt: &TsneOpt,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    let spline = match opt {
+        TsneOpt::Fft3KernelMlx => false,
+        TsneOpt::FftSplineMlx => true,
+        _ => {
+            return Err(ManifoldsError::UnsupportedCombination {
+                feature: "anchor t-SNE on MLX",
+                context: "a t-SNE optimiser other than \"fft_3k_mlx\" and \"fft_spline_mlx\"",
+            })
+        }
+    };
+    lmc.check_size(embd.len())?;
+    let params = params.with_anchor_lr(embd.len());
+    optimise_fft_tsne_mlx_impl(embd, &params, graph, None, Some(lmc), verbose, spline)
 }
 
 /// Shared MLX FFT t-SNE loop.
@@ -1192,6 +1249,7 @@ where
 /// * `params` - Optimisation hyperparameters
 /// * `graph` - Symmetric t-SNE affinities
 /// * `dreams` - DREAMS regulariser state, or `None`
+/// * `lmc` - Distance-correlation state, or `None`
 /// * `verbose` - Verbosity level
 /// * `spline` - Spline mesh instead of three kernels
 ///
@@ -1203,6 +1261,7 @@ fn optimise_fft_tsne_mlx_impl<T>(
     params: &TsneOptimParams<T>,
     graph: &CoordinateList<T>,
     dreams: Option<&DreamsState<T>>,
+    mut lmc: Option<&mut LmcState<T>>,
     verbose: usize,
     spline: bool,
 ) -> Result<(), ManifoldsError>
@@ -1262,6 +1321,9 @@ where
         )?)
     };
 
+    let mut lmc_mlx = lmc.as_deref().map(|state| LmcMlx::new(state, None));
+    let mut lmc_live = false;
+
     let lr = params.get_lr(n);
     let mut fp = [0.0f32; N_STEP_PARAMS];
     fp[1] = f(lr);
@@ -1296,16 +1358,20 @@ where
                     span,
                     repulsion.geometry().0
                 );
+                if let (Some(dev), true) = (lmc_mlx.as_ref(), lmc_live) {
+                    let (corr, radius) = dev.read_stats()?;
+                    println!("    distance correlation {corr:.4} | RMS radius {radius:.2}");
+                }
             }
         }
 
         if relabel_at == Some(ep) {
-            order = Some(relabel(
-                &mut st,
-                &mut c,
-                graph,
-                dreams.map(|_| &reference[..]),
-            )?);
+            let moved = relabel(&mut st, &mut c, graph, dreams.map(|_| &reference[..]))?;
+            if let (Some(state), Some(dev)) = (lmc.as_deref(), lmc_mlx.as_mut()) {
+                *dev = LmcMlx::new(state, Some(&moved));
+                dev.refresh(state, &s)?;
+            }
+            order = Some(moved);
         }
 
         let exag = if ep < params.early_exag_iter {
@@ -1322,6 +1388,23 @@ where
         fp[8] = dreams.map_or(0.0, |d| f(d.step_coef(exag)));
         let fp_arr = Array::from_f32(&fp, &[N_STEP_PARAMS as i32]);
 
+        let mut lmc_step = None;
+        if let (Some(state), Some(dev)) = (lmc.as_deref_mut(), lmc_mlx.as_mut()) {
+            // once early exaggeration is over
+            let on = if ep < params.early_exag_iter {
+                0.0
+            } else {
+                1.0
+            };
+            if let Some((weight, redrawn)) = state.next_epoch(ep, params.n_epochs, on) {
+                if redrawn {
+                    dev.refresh(state, &s)?;
+                }
+                lmc_step = Some((dev, weight));
+            }
+        }
+        lmc_live = lmc_step.is_some();
+
         let next = epoch(
             &k,
             &repulsion,
@@ -1331,6 +1414,7 @@ where
             ni,
             dreams.is_some(),
             &fp_arr,
+            lmc_step,
             &s,
         )?;
         // stay at most one epoch ahead of the device
@@ -1351,6 +1435,7 @@ where
     }
     drop(st);
     drop(repulsion);
+    drop(lmc_mlx);
     clear_cache()
 }
 
@@ -1507,7 +1592,7 @@ mod tests {
             } else {
                 (0..n).collect()
             };
-            let next = epoch(&k, &rep, &c, &st, n, 3, true, &fp, &s).unwrap();
+            let next = epoch(&k, &rep, &c, &st, n, 3, true, &fp, None, &s).unwrap();
             eval_all(&[&next.pos], false).unwrap();
             let out = next.pos.as_f32().unwrap();
             let mut back = vec![0.0f32; 2 * n];
@@ -1522,6 +1607,62 @@ mod tests {
         assert!(largest_step.fold(0.0, f32::max) > 0.1);
         for (a, b) in plain.iter().zip(&moved) {
             assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        }
+    }
+
+    /// Embedding after a short run, plain or with the term at a weight.
+    fn short_run(spline: bool, weight: Option<f32>) -> Vec<Vec<f32>> {
+        let n = 2_000;
+        let mut embd: Vec<Vec<f32>> = clustered(n, 30.0).chunks(2).map(<[f32]>::to_vec).collect();
+        let data = faer::Mat::from_fn(n, 3, |i, k| ((i * (k + 3)) % 101) as f32);
+        let graph = ring_graph(n);
+        let params = TsneOptimParams::<f32> {
+            n_epochs: 60,
+            early_exag_iter: 10,
+            lr: Some(200.0),
+            ..Default::default()
+        };
+        let opt = if spline {
+            TsneOpt::FftSplineMlx
+        } else {
+            TsneOpt::Fft3KernelMlx
+        };
+        match weight {
+            Some(w) => {
+                let p = crate::utils::lmc::LmcParams::new(w, 1.0, 0.2, None, None);
+                let mut lmc = LmcState::new(p, data.as_ref(), "euclidean", 1).unwrap();
+                optimise_anchor_tsne_mlx(&mut embd, &params, &graph, &mut lmc, &opt, 0)
+            }
+            None if spline => optimise_fft_spline_tsne_mlx(&mut embd, &params, &graph, None, 0),
+            None => optimise_fft3k_tsne_mlx(&mut embd, &params, &graph, None, 0),
+        }
+        .unwrap();
+        embd
+    }
+
+    /// Largest coordinate difference between two embeddings.
+    fn largest_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+        a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .fold(0.0, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn test_mlx_anchor_run() {
+        for spline in [false, true] {
+            let plain = short_run(spline, None);
+            let live = short_run(spline, Some(0.3));
+            assert!(largest_diff(&plain, &live) > 1.0);
+            // the bucketing of the three-kernel path is not bitwise reproducible
+            if spline {
+                assert_eq!(plain, short_run(spline, Some(0.0)));
+                assert_eq!(live, short_run(spline, Some(0.3)));
+            }
+            for k in 0..2 {
+                let mean = live.iter().map(|p| p[k] as f64).sum::<f64>() / live.len() as f64;
+                assert!(mean.abs() < 1e-3, "spline {spline}: centroid {mean:e}");
+            }
         }
     }
 

@@ -33,7 +33,11 @@ fn anchor_tsne_integration_01_improves_distance_correlation() {
     let (data, _) = create_diagnostic_data(100, 20, 42);
     let mut params = AnchorTsneParams::<f64>::default();
     params.tsne_params.optim_params.n_epochs = 500;
-    for approx in ["fft", "fft_3k", "fft_spline"] {
+    let mut approxes = vec!["fft", "fft_3k", "fft_spline"];
+    if cfg!(mlx_available) {
+        approxes.extend(["fft_3k_mlx", "fft_spline_mlx"]);
+    }
+    for approx in approxes {
         let plain = tsne(data.as_ref(), None, &params.tsne_params, approx, 42, 0).unwrap();
         let anchor = anchor_tsne(data.as_ref(), None, &params, approx, 42, 0).unwrap();
         assert!(anchor.iter().flatten().all(|v| v.is_finite()));
@@ -114,7 +118,11 @@ fn anchor_umap_integration_03_weight_zero_is_plain_and_threads_agree() {
 fn anchor_umap_integration_04_improves_distance_correlation() {
     let (data, _) = create_diagnostic_data(100, 20, 42);
     let mut params = AnchorUmapParams::<f64>::default();
-    for optimiser in ["ibumap", "adam_parallel"] {
+    let mut optimisers = vec!["ibumap", "adam_parallel"];
+    if cfg!(mlx_available) {
+        optimisers.push("ibumap_mlx");
+    }
+    for optimiser in optimisers {
         params.umap_params.optimiser = optimiser.to_string();
         params.umap_params.initialisation = "random".to_string();
         let plain = umap(data.as_ref(), None, &params.umap_params, 42, 0).unwrap();

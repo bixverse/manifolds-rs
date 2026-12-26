@@ -6,6 +6,7 @@
 
 mod ffi;
 pub mod ibumap_optimiser_mlx;
+mod lmc_mlx;
 pub mod sparse_svd_mlx;
 pub mod tsne_optimiser_mlx;
 mod tsne_spline_mlx;
