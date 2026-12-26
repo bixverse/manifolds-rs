@@ -4,6 +4,8 @@
 //! variants run a fused per-node gradient-plus-Adam step over per-node CSR
 //! pairs, with a dedicated 2D kernel.
 
+use std::array::from_fn;
+
 use num_traits::{Float, FromPrimitive};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -270,8 +272,12 @@ const LOCALMAP_RESAMPLE_BATCH: usize = 16;
 /// further pair. Set by the LocalMAP reference implementation.
 pub const LOCALMAP_MAX_DISTANCE: f64 = 10.0;
 
-/// Software prefetch distance in the pair gathers, in entries.
+/// Software prefetch distance in the sequential scatter, in pairs.
 const PREFETCH_AHEAD: usize = 8;
+
+/// Partners a gather handles together. One 128-bit register of `f32`, the
+/// widest that every supported target has.
+const GATHER_LANES: usize = 4;
 
 /// LocalMAP's phase 3 settings.
 #[derive(Clone, Copy, Debug)]
@@ -508,87 +514,142 @@ fn near_coeff<T: ManifoldsFloat>(dist_sq: T, w_nb: T, half_max_distance: Option<
     }
 }
 
+/// Split a row into blocks of [`GATHER_LANES`] partners, the last one padded
+/// with the node itself, which exerts no force on itself.
+///
+/// ### Params
+///
+/// * `partners` - The node's row of the pair CSR.
+/// * `i` - The node.
+///
+/// ### Returns
+///
+/// The full blocks and the padded one, if any partners are left over.
+#[inline(always)]
+fn partner_blocks(
+    partners: &[u32],
+    i: usize,
+) -> (&[[u32; GATHER_LANES]], Option<[u32; GATHER_LANES]>) {
+    let (blocks, rest) = partners.as_chunks::<GATHER_LANES>();
+    let mut last = [i as u32; GATHER_LANES];
+    last[..rest.len()].copy_from_slice(rest);
+    (blocks, (!rest.is_empty()).then_some(last))
+}
+
 /// Add one pair type's force on a node.
+///
+/// Each lane sums its own partners and the lanes are added up at the end, in
+/// the same order as in [`gather_2d`].
 ///
 /// ### Params
 ///
 /// * `embd` - Row-major embedding.
-/// * `yi` - The node's coordinates.
+/// * `i` - The node.
 /// * `n_dim` - Embedding dimensions.
-/// * `partners` - All entries of the pair CSR; the node's row is
-///   `partners[start..end]`. Passed whole so the prefetch runs into the next
-///   row.
-/// * `start` - First entry of the row.
-/// * `end` - One past the last entry.
+/// * `partners` - The node's row of the pair CSR.
 /// * `coeff` - Signed force coefficient from the squared distance; the step is
 ///   `coeff * (y_i - y_j)`.
+/// * `lanes` - Scratch, one entry per dimension.
 /// * `grad` - Accumulated step of the node.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn gather<T, F>(
     embd: &[T],
-    yi: &[T],
+    i: usize,
     n_dim: usize,
     partners: &[u32],
-    start: usize,
-    end: usize,
     coeff: F,
+    lanes: &mut [[T; GATHER_LANES]],
     grad: &mut [T],
 ) where
     T: ManifoldsFloat,
     F: Fn(T) -> T,
 {
-    for k in start..end {
-        if let Some(&ahead) = partners.get(k + PREFETCH_AHEAD) {
-            prefetch_read(&embd[ahead as usize * n_dim]);
-        }
-        let j = partners[k] as usize * n_dim;
-        let yj = &embd[j..j + n_dim];
-        let mut dist_sq = T::zero();
+    let yi = &embd[i * n_dim..(i + 1) * n_dim];
+    lanes.fill([T::zero(); GATHER_LANES]);
+    let (blocks, last) = partner_blocks(partners, i);
+    for block in blocks.iter().chain(&last) {
+        let yj = block.map(|j| &embd[j as usize * n_dim..(j as usize + 1) * n_dim]);
+        let c = yj.map(|yj| {
+            let dist_sq = yi
+                .iter()
+                .zip(yj)
+                .fold(T::zero(), |acc, (&a, &b)| acc + (a - b) * (a - b));
+            coeff(dist_sq)
+        });
         for d in 0..n_dim {
-            let diff = yi[d] - yj[d];
-            dist_sq += diff * diff;
+            for l in 0..GATHER_LANES {
+                lanes[d][l] += c[l] * (yi[d] - yj[l][d]);
+            }
         }
-        let c = coeff(dist_sq);
-        for d in 0..n_dim {
-            grad[d] += c * (yi[d] - yj[d]);
-        }
+    }
+    for (g, lane) in grad.iter_mut().zip(lanes) {
+        *g = lane.iter().fold(*g, |acc, &x| acc + x);
     }
 }
 
-/// [`gather`] for 2D embeddings, with the step held in registers.
+/// Add the force of one block of partners to the lanes of a 2D node.
+///
+/// The arrays are built whole and passed by value. Filled in place or borrowed
+/// they stay in memory instead of SIMD registers.
 ///
 /// ### Params
 ///
 /// * `embd` - Embedding as 2D points.
 /// * `yi` - The node's coordinates.
-/// * `partners` - All entries of the pair CSR, as in [`gather`].
-/// * `start` - First entry of the row.
-/// * `end` - One past the last entry.
+/// * `block` - The partners.
 /// * `coeff` - Signed force coefficient from the squared distance.
-/// * `grad` - Accumulated step of the node.
+/// * `lanes` - Step so far, per lane and coordinate.
+///
+/// ### Returns
+///
+/// The lanes with the block added.
 #[inline(always)]
-fn gather_2d<T, F>(
+fn add_block_2d<T, F>(
     embd: &[[T; 2]],
     yi: [T; 2],
-    partners: &[u32],
-    start: usize,
-    end: usize,
-    coeff: F,
-    grad: &mut [T; 2],
-) where
+    block: [u32; GATHER_LANES],
+    coeff: &F,
+    lanes: [[T; GATHER_LANES]; 2],
+) -> [[T; GATHER_LANES]; 2]
+where
     T: ManifoldsFloat,
     F: Fn(T) -> T,
 {
-    for k in start..end {
-        if let Some(&ahead) = partners.get(k + PREFETCH_AHEAD) {
-            prefetch_read(&embd[ahead as usize]);
-        }
-        let yj = embd[partners[k] as usize];
-        let (d0, d1) = (yi[0] - yj[0], yi[1] - yj[1]);
-        let c = coeff(T::zero() + d0 * d0 + d1 * d1);
-        grad[0] += c * d0;
-        grad[1] += c * d1;
+    let yj = block.map(|j| embd[j as usize]);
+    let d0: [T; GATHER_LANES] = from_fn(|l| yi[0] - yj[l][0]);
+    let d1: [T; GATHER_LANES] = from_fn(|l| yi[1] - yj[l][1]);
+    let c: [T; GATHER_LANES] = from_fn(|l| coeff(d0[l] * d0[l] + d1[l] * d1[l]));
+    [
+        from_fn(|l| lanes[0][l] + c[l] * d0[l]),
+        from_fn(|l| lanes[1][l] + c[l] * d1[l]),
+    ]
+}
+
+/// [`gather`] for 2D embeddings.
+///
+/// ### Params
+///
+/// * `embd` - Embedding as 2D points.
+/// * `i` - The node.
+/// * `partners` - The node's row of the pair CSR.
+/// * `coeff` - Signed force coefficient from the squared distance.
+/// * `grad` - Accumulated step of the node.
+#[inline(always)]
+fn gather_2d<T, F>(embd: &[[T; 2]], i: usize, partners: &[u32], coeff: F, grad: &mut [T; 2])
+where
+    T: ManifoldsFloat,
+    F: Fn(T) -> T,
+{
+    let mut lanes = [[T::zero(); GATHER_LANES]; 2];
+    let (blocks, last) = partner_blocks(partners, i);
+    for &block in blocks {
+        lanes = add_block_2d(embd, embd[i], block, &coeff, lanes);
+    }
+    if let Some(block) = last {
+        lanes = add_block_2d(embd, embd[i], block, &coeff, lanes);
+    }
+    for (g, lane) in grad.iter_mut().zip(&lanes) {
+        *g = lane.iter().fold(*g, |acc, &x| acc + x);
     }
 }
 
@@ -638,26 +699,21 @@ fn fused_epoch<T>(
             .zip(v2.par_iter_mut())
             .enumerate()
             .for_each(|(i, ((out, m_i), v_i))| {
-                let yi = old2[i];
-                let row = |csr: &PairCsr| (csr.indptr[i] as usize, csr.indptr[i + 1] as usize);
                 let mut grad = [T::zero(); 2];
 
-                let (s, e) = row(near);
                 let near_c = |d2| near_coeff(d2, w_nb, half_max_distance);
-                gather_2d(old2, yi, &near.indices, s, e, near_c, &mut grad);
+                gather_2d(old2, i, near.row(i), near_c, &mut grad);
 
                 if let Some((mn, w_mn)) = mid_near {
-                    let (s, e) = row(mn);
                     let mn_c = |d2| -(w_mn * attract_grad_coeff(d2, c_mn));
-                    gather_2d(old2, yi, &mn.indices, s, e, mn_c, &mut grad);
+                    gather_2d(old2, i, mn.row(i), mn_c, &mut grad);
                 }
 
-                let (s, e) = row(further);
                 let fp_c = |d2| w_fp * repel_grad_coeff(d2);
-                gather_2d(old2, yi, &further.indices, s, e, fp_c, &mut grad);
+                gather_2d(old2, i, further.row(i), fp_c, &mut grad);
 
                 for d in 0..2 {
-                    out[d] = adam.apply(yi[d], grad[d], &mut m_i[d], &mut v_i[d]);
+                    out[d] = adam.apply(old2[i][d], grad[d], &mut m_i[d], &mut v_i[d]);
                 }
             });
         return;
@@ -667,29 +723,28 @@ fn fused_epoch<T>(
         .zip(m.par_chunks_exact_mut(n_dim))
         .zip(v.par_chunks_exact_mut(n_dim))
         .enumerate()
-        .for_each(|(i, ((grad, m_i), v_i))| {
-            let yi = &old[i * n_dim..(i + 1) * n_dim];
-            let row = |csr: &PairCsr| (csr.indptr[i] as usize, csr.indptr[i + 1] as usize);
-            grad.fill(T::zero());
+        .for_each_init(
+            || vec![[T::zero(); GATHER_LANES]; n_dim],
+            |lanes, (i, ((grad, m_i), v_i))| {
+                let yi = &old[i * n_dim..(i + 1) * n_dim];
+                grad.fill(T::zero());
 
-            let (s, e) = row(near);
-            let near_c = |d2| near_coeff(d2, w_nb, half_max_distance);
-            gather(old, yi, n_dim, &near.indices, s, e, near_c, grad);
+                let near_c = |d2| near_coeff(d2, w_nb, half_max_distance);
+                gather(old, i, n_dim, near.row(i), near_c, lanes, grad);
 
-            if let Some((mn, w_mn)) = mid_near {
-                let (s, e) = row(mn);
-                let mn_c = |d2| -(w_mn * attract_grad_coeff(d2, c_mn));
-                gather(old, yi, n_dim, &mn.indices, s, e, mn_c, grad);
-            }
+                if let Some((mn, w_mn)) = mid_near {
+                    let mn_c = |d2| -(w_mn * attract_grad_coeff(d2, c_mn));
+                    gather(old, i, n_dim, mn.row(i), mn_c, lanes, grad);
+                }
 
-            let (s, e) = row(further);
-            let fp_c = |d2| w_fp * repel_grad_coeff(d2);
-            gather(old, yi, n_dim, &further.indices, s, e, fp_c, grad);
+                let fp_c = |d2| w_fp * repel_grad_coeff(d2);
+                gather(old, i, n_dim, further.row(i), fp_c, lanes, grad);
 
-            for d in 0..n_dim {
-                grad[d] = adam.apply(yi[d], grad[d], &mut m_i[d], &mut v_i[d]);
-            }
-        });
+                for d in 0..n_dim {
+                    grad[d] = adam.apply(yi[d], grad[d], &mut m_i[d], &mut v_i[d]);
+                }
+            },
+        );
 }
 
 /// Scatter one pair type's force onto both endpoints of each pair, with a
