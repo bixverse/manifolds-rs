@@ -960,7 +960,7 @@ where
 ///
 /// - Edge sampling is stateless: a fixed-point firing rate per CSR entry
 ///   decides from the epoch alone whether the edge fires and how many
-///   negatives it draws ([`fires`], [`negatives_for_firing`]).
+///   negatives it draws (`fires`, `negatives_for_firing`).
 /// - A node's negatives are a Weyl sequence hashed from the seed, the node
 ///   and the epoch, mapped onto the whole embedding or, with hard negatives,
 ///   onto the node's window of a projection-ordered copy of the positions.

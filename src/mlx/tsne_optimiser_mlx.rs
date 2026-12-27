@@ -1,5 +1,5 @@
 //! FFT t-SNE (and DREAMS) on MLX, three-kernel as described here or spline,
-//! see [`super::tsne_spline_mlx`]. Same schedule, grid geometry,
+//! see `mlx::tsne_spline_mlx`. Same schedule, grid geometry,
 //! update rule and bucketing as the cubecl version in
 //! `training::tsne_optimiser_gpu`: atomic box counting, a single-threadgroup
 //! scan and a scatter, and per-threadgroup partials for `Z`, the recentring
@@ -1477,6 +1477,7 @@ mod tests {
             .collect()
     }
 
+    /// Graph without edges.
     fn empty_graph(n: usize) -> CoordinateList<f32> {
         CoordinateList {
             row_indices: vec![],

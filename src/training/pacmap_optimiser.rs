@@ -414,7 +414,7 @@ fn resample_further_nearby<T>(
                         for (near, &c) in nearby.iter_mut().zip(&candidates) {
                             let d2 = if n_dim == 2 {
                                 let (d0, d1) = (yi[0] - pts[c][0], yi[1] - pts[c][1]);
-                                T::zero() + d0 * d0 + d1 * d1
+                                d0 * d0 + d1 * d1
                             } else {
                                 yi.iter()
                                     .zip(point(c))
@@ -772,7 +772,7 @@ where
             }
             let (yi, yj) = (pts[i], pts[j]);
             let (d0, d1) = (yi[0] - yj[0], yi[1] - yj[1]);
-            let c = coeff(T::zero() + d0 * d0 + d1 * d1);
+            let c = coeff(d0 * d0 + d1 * d1);
             g2[i][0] += c * d0;
             g2[i][1] += c * d1;
             g2[j][0] -= c * d0;
