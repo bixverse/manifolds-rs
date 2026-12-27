@@ -1,6 +1,7 @@
 //! Math helper functions
 
 use ann_search_rs::prelude::SimdDistance;
+use ann_search_rs::utils::gemm::clear_upper_vector_state;
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
@@ -233,9 +234,11 @@ pub fn randomised_svd(
     // Perform the SVD on the low-rank approximation
     let b = q.transpose() * x;
     let svd = b.thin_svd().map_err(|_| ManifoldsError::FaerSvdError)?;
+    let u = q * svd.U();
+    clear_upper_vector_state(faer::get_global_parallelism());
 
     Ok(RandomSvdResults {
-        u: q * svd.U(),
+        u,
         v: svd.V().cloned(), // Use clone instead of manual copying
         s: svd.S().column_vector().iter().copied().collect(),
     })
@@ -261,14 +264,31 @@ pub fn randomised_svd(
 /// The `n x k` basis.
 fn cholesky_qr(y: &Mat<f64>) -> Mat<f64> {
     let gram = y.transpose() * y;
-    match gram.llt(Side::Lower) {
+    let q = match gram.llt(Side::Lower) {
         Ok(llt) => {
             let mut l_inv = Mat::<f64>::identity(y.ncols(), y.ncols());
             llt.L().solve_lower_triangular_in_place(l_inv.as_mut());
             y * l_inv.transpose()
         }
-        Err(_) => y.qr().compute_thin_Q(),
-    }
+        Err(_) => return householder_qr(y),
+    };
+    clear_upper_vector_state(faer::get_global_parallelism());
+    q
+}
+
+/// Orthonormal basis of a tall matrix via Householder QR.
+///
+/// ### Params
+///
+/// * `y` - Tall matrix, `n x k`
+///
+/// ### Returns
+///
+/// The `n x k` basis.
+fn householder_qr(y: &Mat<f64>) -> Mat<f64> {
+    let q = y.qr().compute_thin_Q();
+    clear_upper_vector_state(faer::get_global_parallelism());
+    q
 }
 
 /// Sparse randomised SVD
@@ -386,7 +406,7 @@ where
     let mut y = Mat::<f64>::zeros(n, sample_size);
     from_row_major(&y_flat, y.as_mut());
     let mut q = if n_iter == 0 {
-        y.qr().compute_thin_Q()
+        householder_qr(&y)
     } else {
         cholesky_qr(&y)
     };
@@ -403,7 +423,7 @@ where
 
         from_row_major(&y_flat, y.as_mut());
         q = if iter + 1 == n_iter {
-            y.qr().compute_thin_Q()
+            householder_qr(&y)
         } else {
             cholesky_qr(&y)
         };
@@ -422,6 +442,7 @@ where
     // Final SVD on the small B matrix
     let svd = b.thin_svd().map_err(|_| ManifoldsError::FaerSvdError)?;
     let u = (&q * svd.U()).get(.., ..rank).to_owned();
+    clear_upper_vector_state(faer::get_global_parallelism());
     let s: Vec<f64> = svd.S().column_vector().iter().copied().take(rank).collect();
     let v = svd.V().get(.., ..rank).to_owned();
 
@@ -478,6 +499,7 @@ pub(crate) fn r_inverse_row_major(g: &[f32], s: usize) -> Result<Vec<f32>, Manif
         .map_err(|_| ManifoldsError::CholeskyQrFailed)?;
     let mut l_inv = Mat::<f64>::identity(s, s);
     llt.L().solve_lower_triangular_in_place(l_inv.as_mut());
+    clear_upper_vector_state(faer::get_global_parallelism());
     // R = L^T, so R^-1 is the transpose of L^-1
     Ok((0..s * s).map(|k| l_inv[(k % s, k / s)] as f32).collect())
 }
@@ -508,6 +530,7 @@ pub(crate) fn right_vectors_from_sketch(
     let svd = Mat::<f64>::from_fn(n, s, |i, j| z[i * s + j] as f64)
         .thin_svd()
         .map_err(|_| ManifoldsError::FaerSvdError)?;
+    clear_upper_vector_state(faer::get_global_parallelism());
     Ok(svd.U().get(.., ..rank).to_owned())
 }
 
@@ -818,6 +841,7 @@ pub(crate) fn symmetric_eigen_descending(
         Default::default(),
     )
     .map_err(|_| ManifoldsError::FaerEigenError)?;
+    clear_upper_vector_state(Par::Seq);
     let raw_values = raw_values.column_vector();
 
     let mut order: Vec<usize> = (0..size).collect();
@@ -1280,6 +1304,7 @@ where
             let eig = tri
                 .self_adjoint_eigen(Side::Lower)
                 .map_err(|_| ManifoldsError::FaerEigenError)?;
+            clear_upper_vector_state(faer::get_global_parallelism());
             let nodes = (0..k).map(|i| eig.S()[i].max(0.0).sqrt()).collect();
             let weights = (0..k).map(|i| eig.U()[(0, i)].powi(2)).collect();
             Ok((nodes, weights))
@@ -1355,12 +1380,11 @@ where
     let a = operator.to_dense();
     let a = Mat::<f64>::from_fn(n, operator.shape.1, |i, j| a[(i, j)].to_f64().unwrap());
     let gram = a.transpose() * &a;
-    let eigenvalues: Vec<f64> = gram
+    let eigenvalues = gram
         .self_adjoint_eigenvalues(Side::Lower)
-        .map_err(|_| ManifoldsError::FaerEigenError)?
-        .into_iter()
-        .map(|s| s.max(0.0).sqrt())
-        .collect();
+        .map_err(|_| ManifoldsError::FaerEigenError)?;
+    clear_upper_vector_state(faer::get_global_parallelism());
+    let eigenvalues: Vec<f64> = eigenvalues.into_iter().map(|s| s.max(0.0).sqrt()).collect();
 
     let mut eigenvalues_t = eigenvalues.clone();
     let mut entropy = Vec::with_capacity(t_max);

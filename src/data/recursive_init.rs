@@ -9,6 +9,7 @@
 //! the anchor by Procrustes. Coarse graphs are small, so they are held in
 //! `f64`; only the finest level keeps the caller's float type.
 
+use ann_search_rs::utils::gemm::clear_upper_vector_state;
 use faer::Mat;
 use rand::{rngs::SmallRng, seq::index::sample, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -824,6 +825,7 @@ fn procrustes_rotation(
         u.col_mut(n_dim - 1).iter_mut().for_each(|x| *x = -*x);
     }
     let rot = &u * v.transpose();
+    clear_upper_vector_state(faer::get_global_parallelism());
     Ok((0..n_dim * n_dim)
         .map(|k| rot[(k / n_dim, k % n_dim)])
         .collect())

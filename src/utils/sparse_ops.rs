@@ -1,7 +1,7 @@
 //! Various sparse operations on the internal `CompressedSparseData` structure.
 //! These are designed to be highly efficient and use unsafe under the hood.
 
-use faer::linalg::matmul::matmul;
+use ann_search_rs::utils::gemm::gemm;
 use faer::{Accum, Mat, Par};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -445,7 +445,7 @@ where
     let mut exp = t;
 
     let multiply = |out: &mut Mat<T>, a: &Mat<T>, b: &Mat<T>| {
-        matmul(
+        gemm(
             out.as_mut(),
             Accum::Replace,
             a.as_ref(),

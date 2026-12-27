@@ -1,6 +1,7 @@
 //! Multidimensional scaling for the usage in PHATE. Optimisers, parameters,
 //! etc.
 
+use ann_search_rs::utils::gemm::clear_upper_vector_state;
 use faer::Mat;
 
 use rand::prelude::*;
@@ -227,6 +228,7 @@ where
         }
     } else {
         let svd = d_sq.svd().unwrap();
+        clear_upper_vector_state(faer::get_global_parallelism());
         let s = svd.S();
         let u = svd.U();
         for i in 0..n {

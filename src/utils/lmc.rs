@@ -20,7 +20,7 @@
 //!
 //! Gildenblat & Pahnke, AnchorMap, 2026.
 
-use faer::linalg::matmul::matmul;
+use ann_search_rs::utils::gemm::gemm;
 use faer::{Accum, Mat, MatRef, Par};
 use rand::{rngs::StdRng, seq::index, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -585,7 +585,7 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
                 |dots, (c, out)| {
                     let first = c * LMC_CHUNK;
                     let rows = out.len() / l;
-                    matmul(
+                    gemm(
                         dots.as_mut().subrows_mut(0, rows),
                         Accum::Replace,
                         data.subrows(first, rows),

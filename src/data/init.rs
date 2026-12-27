@@ -2,6 +2,7 @@
 //! random initialisation, PCA-based initialisation and spectral initialisation
 //! to the original NCVis graph-smoothed start.
 
+use ann_search_rs::utils::gemm::clear_upper_vector_state;
 use faer::{Mat, MatRef};
 use rand::{
     rngs::StdRng,
@@ -1236,6 +1237,7 @@ where
         let svd = centred
             .thin_svd()
             .map_err(|_| ManifoldsError::FaerSvdError)?;
+        clear_upper_vector_state(faer::get_global_parallelism());
         RandomSvdResults {
             u: svd.U().cloned(),
             v: svd.V().cloned(),

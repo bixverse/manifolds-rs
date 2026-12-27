@@ -42,6 +42,9 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   differ by rounding from that size up.
 - `pacmap` and `localmap` are faster and need less memory. With
   `"adam_parallel"`, results at the same seed differ by rounding.
+- ann-search-rs 0.15.1. On x86-64, code running after a matrix product or
+  decomposition no longer slows down from vector state that faer leaves behind.
+  Results unchanged at the same seed.
 
 ## 0.13.0
 
