@@ -570,7 +570,7 @@
   <span class="md-ellipsis">
     
   
-    t-SNE, den-SNE and DREAMS
+    t-SNE, den-SNE, DREAMS and anchor t-SNE
   
 
     
@@ -598,7 +598,7 @@
   <span class="md-ellipsis">
     
   
-    UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
+    UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
   
 
     
@@ -683,6 +683,34 @@
     
   
     Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../vignettes/benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speed and memory against the Python references
   
 
     
@@ -1566,8 +1594,9 @@ any other <code>obsm</code> key. Must be dense.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>"barnes_hut"</code>, <code>"qd"</code>, <code>"fft"</code>, <code>"fft_3k"</code>, or
-<code>"fft_3k_gpu"</code> with <code>device="gpu"</code>.</p>
+                <p><code>"barnes_hut"</code>, <code>"qd"</code>, <code>"fft"</code>, <code>"fft_3k"</code>,
+<code>"fft_spline"</code>, or <code>"fft_3k_gpu"</code> and <code>"fft_spline_gpu"</code> with
+<code>device="gpu"</code>.</p>
               </div>
             </td>
             <td>

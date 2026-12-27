@@ -570,7 +570,7 @@
   <span class="md-ellipsis">
     
   
-    t-SNE, den-SNE and DREAMS
+    t-SNE, den-SNE, DREAMS and anchor t-SNE
   
 
     
@@ -598,7 +598,7 @@
   <span class="md-ellipsis">
     
   
-    UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
+    UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
   
 
     
@@ -683,6 +683,34 @@
     
   
     Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../vignettes/benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speed and memory against the Python references
   
 
     
@@ -927,6 +955,28 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;DREAMS
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorTSNE" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorTSNE
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorUMAP" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorUMAP
       
     </span>
   </a>
@@ -1265,6 +1315,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorTSNE" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorTSNE
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorUMAP" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorUMAP
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#manifolds_rs.PHATE" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1413,7 +1485,7 @@
 <p>The default optimiser is the multi-threaded Adam one, which is where most of
 the speed comes from; <code>"sgd"</code> follows umap-learn's edge sampling schedule
 and is slower. <code>"sgd_parallel"</code> is the same SGD run lock-free
-(hogwild) over all threads, so a fixed seed no longer gives the same
+(hogwild) over all threads, so a fixed seed does not give the same
 embedding twice. Spectral initialisation is the default and is
 worth keeping: PCA is the fallback when the Laplacian will not converge, and
 random init throws away the global structure spectral gives you for free.</p>
@@ -2106,10 +2178,11 @@ seed.</p>
                 <p>Repulsion approximation. <code>"barnes_hut"</code>, <code>"qd"</code> for the
 quick-and-dirty Barnes-Hut of qdtsne (tree depth capped at
 <code>TsneOptim.max_depth</code>, repulsion computed once per leaf; faster,
-slightly coarser), or <code>"fft"</code> / <code>"fft_3k"</code> for FIt-SNE style
-FFT-interpolated repulsion with four terms or three kernels. The
-FFT variants scale best to large N. See <code>TSNEGpu</code> for
-<code>"fft_3k_gpu"</code>.</p>
+slightly coarser), <code>"fft"</code> / <code>"fft_3k"</code> for FIt-SNE style
+FFT-interpolated repulsion with four terms or three kernels, or
+<code>"fft_spline"</code> for a smooth B-spline mesh, the most accurate of
+the three. The FFT variants scale best to large N. See <code>TSNEGpu</code>
+for <code>"fft_3k_gpu"</code> and <code>"fft_spline_gpu"</code>.</p>
               </div>
             </td>
             <td>
@@ -2490,6 +2563,381 @@ starts from the reference, so <code>init</code> is ignored.</p>
     </table>
         <p>Everything else is as <code>TSNE</code>. The reference is passed to <code>fit</code>, see
 <code>fit</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="manifolds_rs.AnchorTSNE" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-class"></code>            <span class="doc doc-object-name doc-class-name">AnchorTSNE</span>
+
+
+<a href="#manifolds_rs.AnchorTSNE" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">AnchorTSNE</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">n_components</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">2</span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">perplexity</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">30.0</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">metric</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"euclidean"</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">weight</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">0.01</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">n_epochs</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">1000</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">learning_rate</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">init</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"pca"</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">ann</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"ivf"</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">approx</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"fft_spline"</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">randomised</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">init_range</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">42</span><span class="p">,</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">nn_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            NeighbourParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.NeighbourParams)" href="../params/#manifolds_rs.NeighbourParams">NeighbourParams</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">optim_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            TsneOptim
+
+
+  
+      dataclass
+   (manifolds_rs._params.TsneOptim)" href="../params/#manifolds_rs.TsneOptim">TsneOptim</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">lmc_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="p">)</span>
+</code></pre></div>
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="            TSNE (manifolds_rs.embeddings.TSNE)" href="#manifolds_rs.TSNE">TSNE</a></code></p>
+
+
+
+        <p>t-SNE that also preserves the order of large distances.</p>
+<p>Plain t-SNE is free to place clusters anywhere. This adds a term that
+raises the correlation between embedding distances and the ranks of the
+data distances, measured from every point to a small set of random
+landmarks, so clusters that are close in the data tend to be close in the
+embedding. Unlike <code>DREAMS</code> it pulls towards no particular layout. The data
+distances carry batch effects like any other distance in that space.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>weight</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span> | <span title="float">float</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Weight of the distance-correlation term. Larger values buy
+global structure with local structure. <code>0</code> is plain t-SNE at this
+class's learning rate.</p>
+              </div>
+            </td>
+            <td>
+                  <code>0.01</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>learning_rate</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span> | <span title="float">float</span> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>None</code> applies <code>max(N, 200)</code>, higher than in <code>TSNE</code>:
+the map stays too small for the term otherwise.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>approx</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>"fft_spline"</code>, <code>"fft"</code> or <code>"fft_3k"</code>. An mlx build adds
+<code>"fft_spline_mlx"</code> and <code>"fft_3k_mlx"</code>. The Barnes-Hut
+optimisers do not have the term.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;fft_spline&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>metric</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>As <code>TSNE</code>. The term ranks cosine distances under <code>"cosine"</code>
+and Euclidean ones under anything else.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;euclidean&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>lmc_params</code>
+            </td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Remaining knobs of the term. See <code>LmcParams</code>.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+        <p>Everything else is as <code>TSNE</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="manifolds_rs.AnchorUMAP" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-class"></code>            <span class="doc doc-object-name doc-class-name">AnchorUMAP</span>
+
+
+<a href="#manifolds_rs.AnchorUMAP" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">AnchorUMAP</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">n_components</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">2</span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">n_neighbors</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">15</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">metric</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"euclidean"</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">min_dist</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">0.5</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">spread</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">weight</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">0.2</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">n_epochs</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">learning_rate</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">init</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"spectral"</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">ann</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"nndescent"</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">optimiser</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"ibumap"</span><span class="p">,</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">randomised</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">init_range</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">42</span><span class="p">,</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">nn_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            NeighbourParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.NeighbourParams)" href="../params/#manifolds_rs.NeighbourParams">NeighbourParams</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="n">graph_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            UmapGraph
+
+
+  
+      dataclass
+   (manifolds_rs._params.UmapGraph)" href="../params/#manifolds_rs.UmapGraph">UmapGraph</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">optim_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            UmapOptim
+
+
+  
+      dataclass
+   (manifolds_rs._params.UmapOptim)" href="../params/#manifolds_rs.UmapOptim">UmapOptim</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">lmc_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="p">)</span>
+</code></pre></div>
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="            UMAP (manifolds_rs.embeddings.UMAP)" href="#manifolds_rs.UMAP">UMAP</a></code></p>
+
+
+
+        <p>UMAP that also preserves the order of large distances.</p>
+<p>The same term as <code>AnchorTSNE</code>, applied to UMAP. It acts early in the run
+only and then leaves plain UMAP to separate the clusters, so it is a milder
+correction: prefer <code>AnchorTSNE</code> when global distances matter most. 2D only.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>weight</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span> | <span title="float">float</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Weight of the distance-correlation term. Not on the scale of
+the <code>AnchorTSNE</code> one. <code>0</code> is plain UMAP with the same optimiser.</p>
+              </div>
+            </td>
+            <td>
+                  <code>0.2</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>optimiser</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>"ibumap"</code>, <code>"ibumap_moments"</code> or <code>"adam_parallel"</code>.
+An mlx build adds <code>"ibumap_mlx"</code>. The others do not have the
+term.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;ibumap&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>metric</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>As <code>UMAP</code>. The term ranks cosine distances under <code>"cosine"</code>
+and Euclidean ones under anything else.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;euclidean&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>lmc_params</code>
+            </td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Remaining knobs of the term. See <code>LmcParams</code>.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+        <p>Everything else is as <code>UMAP</code>.</p>
 
 
 

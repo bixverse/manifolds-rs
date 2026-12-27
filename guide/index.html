@@ -570,7 +570,7 @@
   <span class="md-ellipsis">
     
   
-    t-SNE, den-SNE and DREAMS
+    t-SNE, den-SNE, DREAMS and anchor t-SNE
   
 
     
@@ -598,7 +598,7 @@
   <span class="md-ellipsis">
     
   
-    UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
+    UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
   
 
     
@@ -683,6 +683,34 @@
     
   
     Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vignettes/benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speed and memory against the Python references
   
 
     
@@ -1371,7 +1399,7 @@ above 1M was tested.</p>
   result back. The float32 factorisations break down at about 520k samples.</li>
 <li>The GPU estimators cast to float32 at any size. That is the only silent
   narrowing of your input in the package.</li>
-<li><code>approx="fft_3k_mlx"</code> optimises in float32 on the device, whatever you pass.</li>
+<li><code>approx="fft_spline_mlx"</code> and <code>"fft_3k_mlx"</code> optimise in float32 on the device, whatever you pass. So does <code>optimiser="ibumap_mlx"</code>.</li>
 </ul>
 <h2 id="distances">Distances<a class="headerlink" href="#distances" title="Permanent link">&para;</a></h2>
 <p><code>knn_graph</code> returns true distances in whatever metric you asked for. The
@@ -1393,7 +1421,7 @@ Build it once:</p>
 <p>Three things to get right. Build the graph as wide as the widest consumer needs:
 <code>3 * perplexity</code> for the t-SNE family, <code>n_near + 50</code> for <code>PaCMAP</code> and <code>6k + 5</code> for
 <code>PHATE</code>, since its kernel keeps anything just past the <code>k</code>-th neighbour.</p>
-<p><code>UMAP</code>, <code>DensMAP</code>, <code>ForceAtlas2</code> and <code>NCVis</code> cut a wider graph to <code>n_neighbors</code>, keeping the
+<p><code>UMAP</code>, <code>AnchorUMAP</code>, <code>DensMAP</code>, <code>ForceAtlas2</code> and <code>NCVis</code> cut a wider graph to <code>n_neighbors</code>, keeping the
 nearest, and print a warning to stderr saying so. A graph you build yourself has to
 be sorted by distance for that to mean anything.</p>
 <p>And the graph must be complete: a row
@@ -1404,8 +1432,8 @@ algorithms can embed.</p>
 bit-identical embedding. It is a shortcut, not a different algorithm.</p>
 <h2 id="choosing-a-neighbour-backend">Choosing a neighbour backend<a class="headerlink" href="#choosing-a-neighbour-backend" title="Permanent link">&para;</a></h2>
 <p>The default follows <code>k</code>. Estimators that ask for a small neighbourhood (UMAP,
-densMAP, diffusion maps, ForceAtlas2, NCVis) default to <code>"nndescent"</code>. t-SNE, den-SNE
-and DREAMS ask for <code>3 * perplexity</code> neighbours, PaCMAP and LocalMAP for
+anchor UMAP, densMAP, diffusion maps, ForceAtlas2, NCVis) default to <code>"nndescent"</code>. t-SNE, den-SNE,
+DREAMS and anchor t-SNE ask for <code>3 * perplexity</code> neighbours, PaCMAP and LocalMAP for
 <code>n_near + 50</code> and PHATE for <code>6k + 5</code>, and those default to <code>"ivf"</code>, which holds up
 better at that size.</p>
 <p><code>"kmknn"</code> is exact and holds up well into the hundreds of thousands, which

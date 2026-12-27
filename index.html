@@ -659,7 +659,7 @@
   <span class="md-ellipsis">
     
   
-    t-SNE, den-SNE and DREAMS
+    t-SNE, den-SNE, DREAMS and anchor t-SNE
   
 
     
@@ -687,7 +687,7 @@
   <span class="md-ellipsis">
     
   
-    UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
+    UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
   
 
     
@@ -772,6 +772,34 @@
     
   
     Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="vignettes/benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speed and memory against the Python references
   
 
     
@@ -1198,7 +1226,7 @@
 <p>Dimensionality reduction for single-cell and computational biology. The
 <a href="https://github.com/bixverse/manifolds-rs">Rust crate</a> does the work. This is a
 scikit-learn shaped layer over it.</p>
-<p>Eleven algorithms on the CPU, five of them with GPU variants where the neighbour
+<p>Thirteen algorithms on the CPU, seven of them with GPU variants where the neighbour
 search and the optimiser move to the device. No CUDA runtime to install: the
 GPU backend is wgpu, so it runs on Metal, Vulkan or DX12 and ships in the
 ordinary wheel.</p>
@@ -1233,16 +1261,16 @@ in the group, so there is never a question of which wins.</p>
 <h2 id="where-to-go-next">Where to go next<a class="headerlink" href="#where-to-go-next" title="Permanent link">&para;</a></h2>
 <ul>
 <li><a href="choosing/">Choosing an algorithm</a> if you don't already know which one you
-  want. Eleven is a lot of choice and most of them are wrong for your problem.</li>
+  want. Thirteen is a lot of choice and most of them are wrong for your problem.</li>
 <li><a href="quickstart/">Quickstart</a> for worked examples over the synthetic generators,
   including how to score an embedding rather than squint at it.</li>
 <li>The vignettes, worked through on the synthetic generators and timed against
   the reference packages: <a href="vignettes/knn_searches/">nearest neighbour searches</a>,
-  <a href="vignettes/tsne/">t-SNE, den-SNE and DREAMS</a>,
-  <a href="vignettes/umap_pacmap/">UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis</a>,
+  <a href="vignettes/tsne/">t-SNE, den-SNE, DREAMS and anchor t-SNE</a>,
+  <a href="vignettes/umap_pacmap/">UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis</a>,
   <a href="vignettes/phate_diffusion/">PHATE and diffusion maps</a> and
   <a href="vignettes/gpu/">GPU acceleration</a>. Want pictures?
-  <a href="vignettes/mnist/">All eleven methods on MNIST</a>, side by side.</li>
+  <a href="vignettes/mnist/">All thirteen methods on MNIST</a>, side by side.</li>
 <li><a href="guide/">Guide</a> for metrics, precision, threads, reusing the neighbour graph
   and the sharp edges.</li>
 <li><a href="api/embeddings/">API reference</a> for every parameter of every estimator,

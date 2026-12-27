@@ -661,7 +661,7 @@
   <span class="md-ellipsis">
     
   
-    t-SNE, den-SNE and DREAMS
+    t-SNE, den-SNE, DREAMS and anchor t-SNE
   
 
     
@@ -689,7 +689,7 @@
   <span class="md-ellipsis">
     
   
-    UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
+    UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
   
 
     
@@ -774,6 +774,34 @@
     
   
     Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vignettes/benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speed and memory against the Python references
   
 
     
@@ -1197,8 +1225,8 @@
 
 
 <h1 id="choosing-an-algorithm">Choosing an algorithm<a class="headerlink" href="#choosing-an-algorithm" title="Permanent link">&para;</a></h1>
-<p>Eleven of them, and the honest summary is that three cover most work. Here is how
-to pick without running all eleven.</p>
+<p>Thirteen of them, and the honest summary is that three cover most work. Here is how
+to pick without running all thirteen.</p>
 <h2 id="start-here">Start here<a class="headerlink" href="#start-here" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -1237,6 +1265,10 @@ to pick without running all eleven.</p>
 <td><code>DREAMS</code></td>
 </tr>
 <tr>
+<td>t-SNE or UMAP, with distances between clusters that mean something</td>
+<td><code>AnchorTSNE</code>, <code>AnchorUMAP</code></td>
+</tr>
+<tr>
 <td>You want the spectral embedding itself, not a layout of it</td>
 <td><code>DiffusionMaps</code></td>
 </tr>
@@ -1273,6 +1305,16 @@ be weaker.</p>
 <p><strong>DREAMS</strong> is t-SNE with a pull towards a global reference embedding, PCA unless
 you hand one in. You keep the clusters and get a sensible arrangement of them.
 <code>lambda_</code> slides from plain t-SNE at <code>0</code> to the reference at <code>1</code>.</p>
+<p><strong>Anchor t-SNE</strong> also fixes the arrangement, without a reference. It adds the
+global term of <a href="https://github.com/jacobgil/anchormap">AnchorMap</a>: the correlation
+between distances in the embedding and the ranks of the distances in the data,
+from every point to a handful of random landmarks. Take it over DREAMS when you
+don't trust PCA to be the right global picture. <code>weight</code> trades local structure for
+global. The distances are measured in the space you hand in, so a batch effect in
+there ends up in the arrangement.</p>
+<p><strong>Anchor UMAP</strong> is the same term on UMAP. It switches off after 30% of the run so
+the clusters can separate again, which makes it the milder of the two. Its
+<code>weight</code> is not on the scale of the t-SNE one. Both are two-dimensional only.</p>
 <p><strong>PHATE</strong> powers a diffusion operator to time <code>t</code>, takes the potential distance
 between the resulting distributions, and lays those out with MDS. That is a
 completely different object from a kNN graph layout, and it is why trajectories
@@ -1310,19 +1352,25 @@ keep their ratios: that is where the global arrangement comes from, and
 quality knob. The optimiser is hogwild, so a fixed seed reproduces only with
 <code>set_num_threads(1)</code>.</p>
 <h2 id="cost">Cost<a class="headerlink" href="#cost" title="Permanent link">&para;</a></h2>
+<p>Measured times and memory against umap-learn, openTSNE and pacmap, up to 500k points,
+are in the <a href="../vignettes/benchmark/">benchmark</a>.</p>
 <p>Rough ordering on the same data, dominated by different things:</p>
 <ul>
 <li><code>TSNE</code>, <code>DensNE</code> and <code>ForceAtlas2</code> pay for the Barnes-Hut tree every epoch.
   For the first two, <code>approx="qd"</code> caps the tree depth and computes repulsion
   once per leaf instead of once per point; on 20k points that halved the
-  optimiser time. <code>approx="fft"</code> and <code>"fft_3k"</code> swap the tree for an FFT on
-  an interpolation grid, linear in the number of points.</li>
+  optimiser time. <code>approx="fft_spline"</code>, <code>"fft_3k"</code> and <code>"fft"</code> swap the
+  tree for an FFT on a grid, linear in the number of points. Take
+  <code>"fft_spline"</code>: the fastest of the three on the CPU and the closest to the
+  exact forces.</li>
 <li><code>UMAP</code>, <code>DensMAP</code>, <code>PaCMAP</code> and <code>LocalMAP</code> pay for the neighbour search and then a cheap
   per-edge update. The parallel Adam optimiser is the default.
   <code>optimiser="sgd_parallel"</code> runs the reference SGD lock-free over all
   threads, at the price of a different embedding on every run.
   <code>optimiser="ibumap"</code> swaps the negative samples for one FFT repulsion
   field per epoch; <code>UMAPGpu(optimiser="ibumap_gpu")</code> runs it on the device.</li>
+<li><code>AnchorTSNE</code> and <code>AnchorUMAP</code> pay for the FFT repulsion, plus one pass from every
+  point to the 64 landmarks per epoch while the term is on.</li>
 <li><code>NCVis</code> pays for the neighbour search, the PCA start and 50 epochs of
   hogwild SGD. Every edge draws <code>n_negative</code> negatives on average, so that is
   the knob that sets the layout time.</li>

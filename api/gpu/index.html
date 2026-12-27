@@ -570,7 +570,7 @@
   <span class="md-ellipsis">
     
   
-    t-SNE, den-SNE and DREAMS
+    t-SNE, den-SNE, DREAMS and anchor t-SNE
   
 
     
@@ -598,7 +598,7 @@
   <span class="md-ellipsis">
     
   
-    UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
+    UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
   
 
     
@@ -683,6 +683,34 @@
     
   
     Every method on MNIST
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../vignettes/benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speed and memory against the Python references
   
 
     
@@ -951,6 +979,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorTSNEGpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorTSNEGpu
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorUMAPGpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorUMAPGpu
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#manifolds_rs.PHATEGpu" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1181,6 +1231,28 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;DREAMSGpu
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorTSNEGpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorTSNEGpu
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifolds_rs.AnchorUMAPGpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;AnchorUMAPGpu
       
     </span>
   </a>
@@ -1822,7 +1894,8 @@ optimisers: neither the umap-learn 0.6 Adam nor ibUMAP has a density term.</p>
 <p>With <code>approx="barnes_hut"</code> only the search moves to the device and the
 repulsion stays on the CPU. <code>approx="fft_3k_gpu"</code> runs the whole
 optimisation on the device as well: FFT-interpolated repulsion with three
-kernels, the embedding resident on the GPU throughout.</p>
+kernels, the embedding resident on the GPU throughout. <code>"fft_spline_gpu"</code>
+does the same on a smooth B-spline mesh, which is more accurate.</p>
 <p>The search defaults to <code>"ivf_gpu"</code> rather than <code>"nndescent_gpu"</code>: t-SNE
 asks for <code>3 * perplexity</code> neighbours, and IVF holds up better at that <code>k</code>.</p>
 
@@ -1960,8 +2033,9 @@ asks for <code>3 * perplexity</code> neighbours, and IVF holds up better at that
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>"barnes_hut"</code>, <code>"qd"</code>, <code>"fft"</code> or <code>"fft_3k"</code> (CPU
-optimisers, see <code>TSNE</code>), or <code>"fft_3k_gpu"</code> (GPU optimiser).</p>
+                <p><code>"barnes_hut"</code>, <code>"qd"</code>, <code>"fft"</code>, <code>"fft_3k"</code> or
+<code>"fft_spline"</code> (CPU optimisers, see <code>TSNE</code>), or <code>"fft_3k_gpu"</code>
+or <code>"fft_spline_gpu"</code> (GPU optimisers).</p>
               </div>
             </td>
             <td>
@@ -2152,8 +2226,8 @@ optimisers, see <code>TSNE</code>), or <code>"fft_3k_gpu"</code> (GPU optimiser)
 
         <p>DREAMS with a GPU neighbour search and, optionally, a GPU optimiser.</p>
 <p>t-SNE regularised towards a global reference embedding, as <code>DREAMS</code>, with
-the device split of <code>TSNEGpu</code>. <code>approx="fft_3k_gpu"</code> runs the whole
-optimisation on the device.</p>
+the device split of <code>TSNEGpu</code>. <code>approx="fft_3k_gpu"</code> and
+<code>"fft_spline_gpu"</code> run the whole optimisation on the device.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -2203,6 +2277,346 @@ optimisation on the device.</p>
     </table>
         <p>Everything else is as <code>TSNEGpu</code>. The reference is passed to <code>fit</code>, see
 <code>fit</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="manifolds_rs.AnchorTSNEGpu" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-class"></code>            <span class="doc doc-object-name doc-class-name">AnchorTSNEGpu</span>
+
+
+<a href="#manifolds_rs.AnchorTSNEGpu" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">AnchorTSNEGpu</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">n_components</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">2</span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">perplexity</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">30.0</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">metric</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"euclidean"</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">weight</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">0.01</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">n_epochs</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">1000</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">learning_rate</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">init</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"pca"</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">ann</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"ivf_gpu"</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">approx</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"fft_spline_gpu"</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">randomised</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">init_range</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">42</span><span class="p">,</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">nn_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            NeighbourParamsGpu
+
+
+  
+      dataclass
+   (manifolds_rs._params.NeighbourParamsGpu)" href="../params/#manifolds_rs.NeighbourParamsGpu">NeighbourParamsGpu</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">optim_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            TsneOptim
+
+
+  
+      dataclass
+   (manifolds_rs._params.TsneOptim)" href="../params/#manifolds_rs.TsneOptim">TsneOptim</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">lmc_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="p">)</span>
+</code></pre></div>
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="            TSNEGpu (manifolds_rs.gpu.TSNEGpu)" href="#manifolds_rs.TSNEGpu">TSNEGpu</a></code></p>
+
+
+
+        <p>Anchor t-SNE with a GPU neighbour search and a GPU optimiser.</p>
+<p>t-SNE that also preserves the order of large distances, as <code>AnchorTSNE</code>,
+with the distance-correlation term on the device alongside the rest of the
+optimisation.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>weight</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span> | <span title="float">float</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Weight of the distance-correlation term. Larger values buy
+global structure with local structure. <code>0</code> is plain t-SNE at this
+class's learning rate.</p>
+              </div>
+            </td>
+            <td>
+                  <code>0.01</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>learning_rate</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span> | <span title="float">float</span> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>None</code> applies <code>max(N, 200)</code>, higher than in
+<code>TSNEGpu</code>: the map stays too small for the term otherwise.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>approx</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>"fft_spline_gpu"</code> or <code>"fft_3k_gpu"</code> on the device, or
+<code>"fft_spline"</code>, <code>"fft"</code> or <code>"fft_3k"</code> on the CPU after the
+GPU search. An mlx build adds <code>"fft_spline_mlx"</code> and
+<code>"fft_3k_mlx"</code>. The Barnes-Hut optimisers do not have the term.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;fft_spline_gpu&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>lmc_params</code>
+            </td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Remaining knobs of the term. See <code>LmcParams</code>.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+        <p>Everything else is as <code>TSNEGpu</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="manifolds_rs.AnchorUMAPGpu" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-class"></code>            <span class="doc doc-object-name doc-class-name">AnchorUMAPGpu</span>
+
+
+<a href="#manifolds_rs.AnchorUMAPGpu" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">AnchorUMAPGpu</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">n_components</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">2</span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">n_neighbors</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">15</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">metric</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"euclidean"</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">min_dist</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">0.5</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">spread</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">weight</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">0.2</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">n_epochs</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">learning_rate</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">init</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"spectral"</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">ann</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"nndescent_gpu"</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">optimiser</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"ibumap_gpu"</span><span class="p">,</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">randomised</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">init_range</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">42</span><span class="p">,</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">nn_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            NeighbourParamsGpu
+
+
+  
+      dataclass
+   (manifolds_rs._params.NeighbourParamsGpu)" href="../params/#manifolds_rs.NeighbourParamsGpu">NeighbourParamsGpu</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="n">graph_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            UmapGraph
+
+
+  
+      dataclass
+   (manifolds_rs._params.UmapGraph)" href="../params/#manifolds_rs.UmapGraph">UmapGraph</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">optim_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            UmapOptim
+
+
+  
+      dataclass
+   (manifolds_rs._params.UmapOptim)" href="../params/#manifolds_rs.UmapOptim">UmapOptim</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">lmc_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="p">)</span>
+</code></pre></div>
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="            UMAPGpu (manifolds_rs.gpu.UMAPGpu)" href="#manifolds_rs.UMAPGpu">UMAPGpu</a></code></p>
+
+
+
+        <p>Anchor UMAP with a GPU neighbour search and a GPU ibUMAP optimiser.</p>
+<p>UMAP that also preserves the order of large distances, as <code>AnchorUMAP</code>,
+with the distance-correlation term on the device. 2D only.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>weight</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span> | <span title="float">float</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Weight of the distance-correlation term. Not on the scale of
+the <code>AnchorTSNEGpu</code> one. <code>0</code> is plain UMAP with the same
+optimiser.</p>
+              </div>
+            </td>
+            <td>
+                  <code>0.2</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>optimiser</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>"ibumap_gpu"</code> on the device, or <code>"ibumap"</code>,
+<code>"ibumap_moments"</code> or <code>"adam_parallel"</code> on the CPU after the
+GPU search. An mlx build adds <code>"ibumap_mlx"</code>. The others,
+<code>"adam_gpu"</code> included, do not have the term.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;ibumap_gpu&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>lmc_params</code>
+            </td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            LmcParams
+
+
+  
+      dataclass
+   (manifolds_rs._params.LmcParams)" href="../params/#manifolds_rs.LmcParams">LmcParams</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Remaining knobs of the term. See <code>LmcParams</code>.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+        <p>Everything else is as <code>UMAPGpu</code>.</p>
 
 
 
