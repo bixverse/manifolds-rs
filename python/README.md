@@ -8,7 +8,7 @@ Dimensionality reduction for single-cell and computational biology. The
 [Rust crate](https://github.com/bixverse/manifolds-rs) does the work; this is
 a scikit-learn shaped layer over it.
 
-Eleven algorithms on the CPU, five of them with GPU variants where the neighbour
+Thirteen algorithms on the CPU, seven of them with GPU variants where the neighbour
 search and the optimiser (UMAP's Adam and ibUMAP, t-SNE's three-kernel FFT) move to the
 device. Scanpy-style `mf.umap(adata)` and `mf.tsne(adata)` for `AnnData`. No
 CUDA runtime to install: the GPU backend is wgpu, so it runs on Metal, Vulkan or
@@ -51,16 +51,18 @@ requirement.
 | --- | --- |
 | `UMAP` | The default choice. Local structure, decent global structure from the spectral init. |
 | `DensMAP` | UMAP with relative density preserved, so a dense region stays dense. |
-| `TSNE` | Local structure above all else. Barnes-Hut, the faster quick-and-dirty `approx="qd"`, or FFT-interpolated `approx="fft"` / `"fft_3k"` for large N. 2-D only. |
+| `TSNE` | Local structure above all else. Barnes-Hut, the faster quick-and-dirty `approx="qd"`, or `approx="fft_spline"`, an FFT repulsion and the one to pick from 10k points (`"fft_3k"` and `"fft"` are the older ones). 2-D only. |
 | `DensNE` | t-SNE with the same density correction. |
 | `DREAMS` | t-SNE pulled towards a global reference (PCA, or any layout you pass), so the clusters keep a sensible arrangement. |
+| `AnchorTSNE` | t-SNE with a term that keeps the order of large distances, so clusters close in the data sit close in the plot. No reference layout needed. 2-D only. |
+| `AnchorUMAP` | The same term on UMAP. Milder, since it acts early in the run only. 2-D only. |
 | `PHATE` | Continuous structure. Trajectories and branch points survive this. |
 | `PaCMAP` | Global structure without leaning on a spectral init. Three pair types. |
 | `LocalMAP` | PaCMAP with a locally adjusted final phase, so clusters PaCMAP leaves touching come apart. |
 | `DiffusionMaps` | The spectral embedding PHATE is built on. |
 | `ForceAtlas2` | Gephi's force-directed layout on the kNN graph, as in scanpy's `draw_graph`. 2-D only. |
 | `NCVis` | Noise-contrastive layout on the unweighted kNN graph from a PCA start (`init="ncvis"` for the original one). t-SNE-like clusters, cheap, keeps the PCA arrangement. Hogwild, so reproducible only on one thread. |
-| `UMAPGpu`, `DensMAPGpu`, `TSNEGpu`, `DREAMSGpu`, `PHATEGpu` | The same, with the neighbour search on the device. `TSNEGpu(approx="fft_3k_gpu")` runs the optimiser there too, `PHATEGpu` the spectral landmark selection. |
+| `UMAPGpu`, `DensMAPGpu`, `TSNEGpu`, `DREAMSGpu`, `AnchorTSNEGpu`, `AnchorUMAPGpu`, `PHATEGpu` | The same, with the neighbour search on the device. `TSNEGpu(approx="fft_spline_gpu")` runs the optimiser there too, the two anchor ones do so by default, `PHATEGpu` the spectral landmark selection. |
 
 ## AnnData
 
@@ -127,8 +129,8 @@ operation the old ones went through.
 float32 in, float32 out; float64 in, float64 out. Anything else is promoted to
 float64 rather than narrowed. The neighbour search runs in float32 on every backend
 bar `"exhaustive"`, while PCA initialisation and the randomised SVDs always run in
-float64. The GPU estimators cast to float32 at any size, and the `"fft_3k_mlx"`
-t-SNE optimiser runs in float32 on the device.
+float64. The GPU estimators cast to float32 at any size, and the MLX
+t-SNE optimisers run in float32 on the device.
 
 ## What is not in the wheel
 

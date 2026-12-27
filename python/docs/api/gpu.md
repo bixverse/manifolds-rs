@@ -11,4 +11,8 @@ Present only in a build with the `gpu` feature, which is the default. See
 
 ::: manifolds_rs.DREAMSGpu
 
+::: manifolds_rs.AnchorTSNEGpu
+
+::: manifolds_rs.AnchorUMAPGpu
+
 ::: manifolds_rs.PHATEGpu

@@ -71,6 +71,8 @@ impl From<ManErr> for PyErr {
             | ManifoldsError::DreamsInvalidLambda { .. }
             | ManifoldsError::DreamsReferenceMismatch { .. }
             | ManifoldsError::DreamsDegenerateReference
+            | ManifoldsError::LmcInvalidParams { .. }
+            | ManifoldsError::LmcDegenerateDistances
             | ManifoldsError::MetricNotSupported { .. }
             | ManifoldsError::TsneOptimiserNeedsFft { .. }
             | ManifoldsError::LocalMapInvalidMaxDistance { .. }

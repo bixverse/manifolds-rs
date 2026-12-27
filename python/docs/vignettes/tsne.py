@@ -1,16 +1,16 @@
 # %% [markdown]
-# # t-SNE, den-SNE and DREAMS
+# # t-SNE, den-SNE, DREAMS and anchor t-SNE
 #
 # *Python port of the R vignettes [t-SNE](https://gregorlueg.github.io/manifoldsR/articles/tsne.html), [densMAP and den-SNE](https://gregorlueg.github.io/manifoldsR/articles/density_preserving.html) and [DREAMS](https://gregorlueg.github.io/manifoldsR/articles/dreams.html). Original author: Gregor Lueg.*
 #
 # The t-SNE family in one place. Plain
 # [t-SNE](https://www.jmlr.org/papers/v9/vandermaaten08a.html) with Barnes-Hut,
-# a quick-and-dirty Barnes-Hut and two flavours of
+# a quick-and-dirty Barnes-Hut and three flavours of
 # [FFT-accelerated interpolation](https://www.nature.com/articles/s41592-018-0308-4).
-# Then the two extensions that fix t-SNE's best known weaknesses:
+# Then the extensions that fix t-SNE's best known weaknesses:
 # [den-SNE](https://www.nature.com/articles/s41587-020-00801-7) keeps relative
-# density, [DREAMS](https://arxiv.org/abs/2508.13747) keeps the global
-# arrangement.
+# density, [DREAMS](https://arxiv.org/abs/2508.13747) and anchor t-SNE keep the
+# global arrangement.
 
 # %%
 import time
@@ -168,7 +168,7 @@ panels(
 # ## The repulsion approximations
 #
 # The attractive forces only run over the kNN graph and are cheap. The
-# repulsion runs over all pairs and is where the time goes. Four ways to
+# repulsion runs over all pairs and is where the time goes. Five ways to
 # approximate it, picked with `approx`:
 #
 # - `"barnes_hut"` (default, alias `"bh"`): a quadtree, `O(N log N)`.
@@ -184,16 +184,21 @@ panels(
 #   convolve it with three kernels (`q`, `q^2 dx` and `q^2 dy`), which hands
 #   you the normalisation and the forces directly. One forward and three
 #   inverse transforms per epoch instead of four and four.
+# - `"fft_spline"`: the one to pick on larger data. Unit charges again, spread
+#   with cubic B-splines. One convolution gives you the potential and the
+#   forces are its gradient, read off the same splines. Splines are smooth
+#   across grid cells where the interpolation above has kinks, and the KL
+#   divergence ends up level with Barnes-Hut.
 
 # %%
 approx = {
     name: mf.TSNE(perplexity=30.0, approx=name).fit_transform(X_clust)
-    for name in ("barnes_hut", "bh_qd", "fft", "fft_3k")
+    for name in ("barnes_hut", "bh_qd", "fft", "fft_3k", "fft_spline")
 }
 panels(approx, y_clust)
 
 # %% [markdown]
-# Same picture four times. On large data you may see the clusters stop being
+# Same picture five times. On large data you may see the clusters stop being
 # islands and relax into a gapless disc, tiled into Voronoi-like cells. That is
 # not a convergence failure. The main phase runs at an exaggeration of 1, and
 # at high point density the equilibrium of that setting is space filling. Set
@@ -390,6 +395,68 @@ panels(
 # long trajectories go below the default.
 
 # %% [markdown]
+# ## Anchor t-SNE: no reference needed
+#
+# DREAMS needs a layout to pull towards. What if you don't have one you trust?
+# Anchor t-SNE borrows the global term of
+# [AnchorMap](https://github.com/jacobgil/anchormap) and adds it to the t-SNE loss:
+#
+# $$w \cdot (1 - \mathrm{Corr}(\sqrt{d_e}, \mathrm{rank}(d_o)))$$
+#
+# $d_e$ is a distance in the embedding, $d_o$ the matching one in the input, and
+# the correlation runs over all pairs of a point and 64 random landmarks. New
+# landmarks every four epochs. It only asks for the right *order* of the large
+# distances, so no layout and no scale is imposed. The term switches on after the
+# early exaggeration and fades out over the last 20% of the run, which leaves
+# t-SNE to tidy up locally.
+#
+# `weight` is the knob, `0.01` by default, and `LmcParams` has the rest. It needs
+# one of the FFT repulsions, `"fft_spline"` by default. The Barnes-Hut ones don't
+# have the term. Back to the hierarchical data:
+
+# %%
+anchor = {
+    "t-SNE": mf.TSNE(approx="fft_spline").fit_transform(X_hier),
+    "DREAMS": hier["DREAMS"],
+} | {
+    f"anchor t-SNE, weight {w}": mf.AnchorTSNE(weight=w).fit_transform(X_hier)
+    for w in (0.003, 0.01, 0.1)
+}
+panels(anchor, supergroup)
+scores(X_hier, anchor, subgroup)
+
+# %% [markdown]
+# The two get there differently. DREAMS packs each supergroup into a tight
+# island, as PCA does. Anchor t-SNE keeps the even t-SNE spacing and sorts the
+# subclusters into the right order. At the default it beats DREAMS on the global
+# score and loses less of the local one. More weight buys little on top and
+# flattens the clusters along the way.
+#
+# The default leans global on purpose, that's why you'd pick this over plain
+# t-SNE. The price: on real data a cluster can come apart, as the 0s do in the
+# [MNIST vignette](../mnist/). See that? Drop to `0.003`, which kept them whole.
+#
+# On the trajectory:
+
+# %%
+order = np.random.default_rng(42).permutation(len(y_traj))
+panels(
+    {
+        "t-SNE": mf.TSNE(approx="fft_spline").fit_transform(X_traj)[order],
+        "DREAMS": mf.DREAMS().fit_transform(X_traj)[order],
+        "anchor t-SNE": mf.AnchorTSNE().fit_transform(X_traj)[order],
+    },
+    y_traj[order],
+)
+
+# %% [markdown]
+# Next to no change against plain t-SNE, which had the branches in order already.
+# And no torn tips, unlike DREAMS with its PCA reference.
+#
+# One warning. The term ranks distances in whatever space you hand in. Batch
+# effects in there are distances like any other, and it will faithfully keep them.
+
+# %% [markdown]
 # ## Benchmarks
 #
 # Against [openTSNE](https://github.com/pavlin-policar/openTSNE), the fastest
@@ -442,13 +509,14 @@ bench(mf.datasets.clustered(5_000)[0], ["barnes_hut", "bh_qd"], ["bh"])
 # %%
 bench(
     mf.datasets.clustered(75_000)[0],
-    ["barnes_hut", "bh_qd", "fft", "fft_3k"],
+    ["barnes_hut", "bh_qd", "fft", "fft_3k", "fft_spline"],
     ["fft"],
 )
 
 # %% [markdown]
-# On 5k points Barnes-Hut is close to an order of magnitude ahead of openTSNE.
+# On 5k points Barnes-Hut is more than an order of magnitude ahead of openTSNE.
 # The neighbour search, the affinities and the optimisation all run in Rust,
-# with no round trips through Python. At 75k plain Barnes-Hut starts to hurt,
-# and the quick-and-dirty tree keeps up with both FFT versions. If you like
+# with no round trips through Python. At 75k plain Barnes-Hut takes twice as
+# long as `"fft_spline"`, and only the quick-and-dirty tree keeps up with the
+# splines, at a worse KL divergence. If you like
 # t-SNE but thought it was too slow, this is for you.

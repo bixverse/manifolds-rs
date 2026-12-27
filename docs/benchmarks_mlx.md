@@ -146,7 +146,7 @@ where wgpu never went above 15.5 s.
 | UMAP / densMAP optimiser | either |
 | t-SNE / DREAMS optimiser | either |
 
-The two mix freely: `tsne_gpu` and `dreams_gpu` take `"fft_3k_mlx"`, and any
+The two mix freely: `tsne_gpu` and `dreams_gpu` take the MLX t-SNE names, and any
 entry point takes a precomputed kNN graph, so an MLX search can feed the wgpu
 optimiser. Skipping MLX costs nothing on the optimisers and up to 3.4x on the
 search.

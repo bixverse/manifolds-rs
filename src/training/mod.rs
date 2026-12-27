@@ -7,6 +7,8 @@ pub mod fa2_optimiser;
 pub mod ibumap_optimiser;
 #[cfg(feature = "gpu")]
 pub mod ibumap_optimiser_gpu;
+#[cfg(feature = "gpu")]
+pub mod lmc_gpu;
 pub mod mds_optimiser;
 pub mod ncvis_optimiser;
 pub mod pacmap_optimiser;

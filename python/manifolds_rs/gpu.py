@@ -13,8 +13,8 @@ backend rather than choices:
 - **Different neighbour backends.** ``"nndescent_gpu"``, ``"ivf_gpu"``,
   ``"pipnn_gpu"`` and ``"exhaustive_gpu"``, with their own knobs. See
   `NeighbourParamsGpu`.
-- **Only the search and the optimiser run on the device.** The UMAP Adam update,
-  the t-SNE optimiser with ``approx="fft_3k_gpu"`` or ``"fft_spline_gpu"``, and
+- **Only the search and the optimiser run on the device.** The UMAP update, the
+  t-SNE optimiser with ``approx="fft_3k_gpu"`` or ``"fft_spline_gpu"``, and
   the SVD and k-means of PHATE's spectral landmark selection. Graph construction
   and the initialisation stay on the CPU, so a small dataset can easily come out
   slower than the CPU path once the transfers are paid for. Measure.
@@ -35,6 +35,8 @@ from beartype import beartype
 from . import _manifolds as _core
 from ._base import BaseEmbedding, ReferenceEmbedding
 from ._params import (
+    ANCHOR_TSNE_APPROX_GPU,
+    ANCHOR_UMAP_OPTIMISERS_GPU,
     ANN_GPU,
     GPU_METRICS,
     INITS,
@@ -47,6 +49,7 @@ from ._params import (
     UMAP_INITS,
     UMAP_OPTIMISERS_GPU,
     DensParams,
+    LmcParams,
     NeighbourParamsGpu,
     PhateDiffusion,
     TsneOptim,
@@ -287,6 +290,7 @@ class TSNEGpu(BaseEmbedding):
     _FN: ClassVar[Callable[..., Any]] = _core.tsne_gpu
     _BASE_DTYPE: ClassVar[np.dtype | None] = _GPU_DTYPE
     _EXTRA: ClassVar[tuple[str, ...]] = ("approx",)
+    _APPROX: ClassVar[frozenset[str]] = TSNE_APPROX_GPU
 
     @beartype
     def __init__(
@@ -322,7 +326,7 @@ class TSNEGpu(BaseEmbedding):
         self.optim_params = optim_params
 
     def _params(self, n_samples: int) -> dict[str, Any]:
-        check_choice(self.approx, TSNE_APPROX_GPU, name="approx")
+        check_choice(self.approx, self._APPROX, name="approx")
         return {
             "n_dim": self.n_components,
             "perplexity": float(self.perplexity),
@@ -411,6 +415,153 @@ class DREAMSGpu(ReferenceEmbedding):
             "optim_params": merge(
                 self.optim_params, n_epochs=self.n_epochs, lr=self.learning_rate
             ),
+        }
+
+
+class AnchorTSNEGpu(TSNEGpu):
+    """Anchor t-SNE with a GPU neighbour search and a GPU optimiser.
+
+    t-SNE that also preserves the order of large distances, as `AnchorTSNE`,
+    with the distance-correlation term on the device alongside the rest of the
+    optimisation.
+
+    Args:
+        weight: Weight of the distance-correlation term. Larger values buy
+            global structure with local structure. ``0`` is plain t-SNE at this
+            class's learning rate.
+        learning_rate: ``None`` applies ``max(N, 200)``, higher than in
+            `TSNEGpu`: the map stays too small for the term otherwise.
+        approx: ``"fft_spline_gpu"`` or ``"fft_3k_gpu"`` on the device, or
+            ``"fft_spline"``, ``"fft"`` or ``"fft_3k"`` on the CPU after the
+            GPU search. An mlx build adds ``"fft_spline_mlx"`` and
+            ``"fft_3k_mlx"``. The Barnes-Hut optimisers do not have the term.
+        lmc_params: Remaining knobs of the term. See `LmcParams`.
+
+    Everything else is as `TSNEGpu`.
+    """
+
+    _FN: ClassVar[Callable[..., Any]] = _core.anchor_tsne_gpu
+    _APPROX: ClassVar[frozenset[str]] = ANCHOR_TSNE_APPROX_GPU
+
+    @beartype
+    def __init__(
+        self,
+        n_components: int = 2,
+        perplexity: int | float = 30.0,
+        metric: str = "euclidean",
+        weight: int | float = 0.01,
+        n_epochs: int = 1000,
+        learning_rate: int | float | None = None,
+        init: str = "pca",
+        ann: str = "ivf_gpu",
+        approx: str = "fft_spline_gpu",
+        randomised: bool = True,
+        init_range: int | float | None = None,
+        seed: int = 42,
+        verbose: int = 0,
+        nn_params: NeighbourParamsGpu | None = None,
+        optim_params: TsneOptim | None = None,
+        lmc_params: LmcParams | None = None,
+    ) -> None:
+        super().__init__(
+            n_components=n_components,
+            perplexity=perplexity,
+            metric=metric,
+            n_epochs=n_epochs,
+            learning_rate=learning_rate,
+            init=init,
+            ann=ann,
+            approx=approx,
+            randomised=randomised,
+            init_range=init_range,
+            seed=seed,
+            verbose=verbose,
+            nn_params=nn_params,
+            optim_params=optim_params,
+        )
+        self.weight = weight
+        self.lmc_params = lmc_params
+
+    def _params(self, n_samples: int) -> dict[str, Any]:
+        return {
+            **super()._params(n_samples),
+            "weight": self.weight,
+            "lmc_params": merge(self.lmc_params),
+        }
+
+
+class AnchorUMAPGpu(UMAPGpu):
+    """Anchor UMAP with a GPU neighbour search and a GPU ibUMAP optimiser.
+
+    UMAP that also preserves the order of large distances, as `AnchorUMAP`,
+    with the distance-correlation term on the device. 2D only.
+
+    Args:
+        weight: Weight of the distance-correlation term. Not on the scale of
+            the `AnchorTSNEGpu` one. ``0`` is plain UMAP with the same
+            optimiser.
+        optimiser: ``"ibumap_gpu"`` on the device, or ``"ibumap"``,
+            ``"ibumap_moments"`` or ``"adam_parallel"`` on the CPU after the
+            GPU search. An mlx build adds ``"ibumap_mlx"``. The others,
+            ``"adam_gpu"`` included, do not have the term.
+        lmc_params: Remaining knobs of the term. See `LmcParams`.
+
+    Everything else is as `UMAPGpu`.
+    """
+
+    _FN: ClassVar[Callable[..., Any]] = _core.anchor_umap_gpu
+    _OPTIMISERS: ClassVar[frozenset[str]] = ANCHOR_UMAP_OPTIMISERS_GPU
+
+    @beartype
+    def __init__(
+        self,
+        n_components: int = 2,
+        n_neighbors: int = 15,
+        metric: str = "euclidean",
+        min_dist: int | float = 0.5,
+        spread: int | float = 1.0,
+        weight: int | float = 0.2,
+        n_epochs: int | None = None,
+        learning_rate: int | float = 1.0,
+        init: str = "spectral",
+        ann: str = "nndescent_gpu",
+        optimiser: str = "ibumap_gpu",
+        randomised: bool = False,
+        init_range: int | float | None = None,
+        seed: int = 42,
+        verbose: int = 0,
+        nn_params: NeighbourParamsGpu | None = None,
+        graph_params: UmapGraph | None = None,
+        optim_params: UmapOptim | None = None,
+        lmc_params: LmcParams | None = None,
+    ) -> None:
+        super().__init__(
+            n_components=n_components,
+            n_neighbors=n_neighbors,
+            metric=metric,
+            min_dist=min_dist,
+            spread=spread,
+            n_epochs=n_epochs,
+            learning_rate=learning_rate,
+            init=init,
+            ann=ann,
+            optimiser=optimiser,
+            randomised=randomised,
+            init_range=init_range,
+            seed=seed,
+            verbose=verbose,
+            nn_params=nn_params,
+            graph_params=graph_params,
+            optim_params=optim_params,
+        )
+        self.weight = weight
+        self.lmc_params = lmc_params
+
+    def _params(self, n_samples: int) -> dict[str, Any]:
+        return {
+            **super()._params(n_samples),
+            "weight": self.weight,
+            "lmc_params": merge(self.lmc_params),
         }
 
 

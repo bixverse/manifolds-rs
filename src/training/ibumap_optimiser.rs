@@ -463,6 +463,67 @@ pub fn optimise_embedding_ibumap<T>(
 where
     T: ManifoldsFloat,
 {
+    ibumap_in_f32(embd, graph, params, field, None, verbose)
+}
+
+/// [`optimise_embedding_ibumap`] with the landmark distance-correlation term.
+///
+/// The term moves the points alongside attraction and repulsion, and follows
+/// the same decay of the step size.
+///
+/// ### Params
+///
+/// * `embd` - Embedding as `[n_samples][2]`, updated in place
+/// * `graph` - Adjacency list of the fuzzy graph
+/// * `params` - Optimisation parameters
+/// * `field` - Which form of the field to use
+/// * `lmc` - Distance-correlation state
+/// * `verbose` - `0` silent, `1` progress
+///
+/// ### Returns
+///
+/// See [`optimise_embedding_ibumap`].
+///
+/// ### References
+///
+/// Chen et al., arXiv:2610.01445, 2026 (ibUMAP); Gildenblat & Pahnke,
+/// AnchorMap, 2026.
+#[cfg(feature = "fft_tsne")]
+pub fn optimise_anchor_ibumap<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    field: IbumapField,
+    lmc: &mut LmcState<T>,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    ibumap_in_f32(embd, graph, params, field, Some(lmc), verbose)
+}
+
+/// Run [`ibumap_impl`] in `f32` whatever the input type.
+///
+/// ### Params
+///
+/// See [`optimise_anchor_ibumap`].
+///
+/// ### Returns
+///
+/// See [`optimise_embedding_ibumap`].
+#[cfg(feature = "fft_tsne")]
+fn ibumap_in_f32<T>(
+    embd: &mut [Vec<T>],
+    graph: &[Vec<(usize, T)>],
+    params: &UmapOptimParams<T>,
+    field: IbumapField,
+    lmc: Option<&mut LmcState<T>>,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
     let c = |v: T| v.to_f32().unwrap();
     let mut embd32: Vec<Vec<f32>> = embd
         .iter()
@@ -472,7 +533,14 @@ where
         .iter()
         .map(|row| row.iter().map(|&(j, w)| (j, c(w))).collect())
         .collect();
-    ibumap_impl(&mut embd32, &graph32, &params.cast::<f32>(), field, verbose)?;
+    ibumap_impl(
+        &mut embd32,
+        &graph32,
+        &params.cast::<f32>(),
+        field,
+        lmc,
+        verbose,
+    )?;
     for (p, q) in embd.iter_mut().zip(&embd32) {
         for (v, &w) in p.iter_mut().zip(q) {
             *v = T::from_f32(w).unwrap();
@@ -485,21 +553,23 @@ where
 ///
 /// ### Params
 ///
-/// See [`optimise_embedding_ibumap`].
+/// See [`optimise_anchor_ibumap`].
 ///
 /// ### Returns
 ///
 /// See [`optimise_embedding_ibumap`].
 #[cfg(feature = "fft_tsne")]
-fn ibumap_impl<T>(
+fn ibumap_impl<T, D>(
     embd: &mut [Vec<T>],
     graph: &[Vec<(usize, T)>],
     params: &UmapOptimParams<T>,
     field: IbumapField,
+    mut lmc: Option<&mut LmcState<D>>,
     verbose: usize,
 ) -> Result<(), ManifoldsError>
 where
     T: ManifoldsFloat + FftFloat,
+    D: ManifoldsFloat,
 {
     let n = embd.len();
     let n_epochs = params.epochs(n);
@@ -575,6 +645,12 @@ where
             &mut rep,
         );
 
+        let lmc_ctx = lmc.as_deref_mut().and_then(|state| {
+            let decay = 1.0 - epoch as f64 / n_epochs as f64;
+            let ep = state.begin_epoch(|i| [xs[i], ys[i]], epoch, n_epochs, decay)?;
+            Some((&*state, ep))
+        });
+
         // one schedule slice per row, so rows advance theirs without locks
         let mut sched_rows: Vec<&mut [T]> = Vec::with_capacity(n);
         let mut rest = next_sample.as_mut_slice();
@@ -622,6 +698,11 @@ where
 
                 *x_out = xi + ax * damp[i] + rx;
                 *y_out = yi + ay * damp[i] + ry;
+                if let Some((state, ep)) = &lmc_ctx {
+                    let step = state.step(i, [xi, yi], ep);
+                    *x_out += step[0];
+                    *y_out += step[1];
+                }
             });
         std::mem::swap(&mut xs, &mut xs_new);
         std::mem::swap(&mut ys, &mut ys_new);
@@ -629,6 +710,12 @@ where
         if verbosity.normal_verbosity() && ((epoch + 1) % PRINT_EVERY == 0 || epoch + 1 == n_epochs)
         {
             println!("  Epoch {}/{}", epoch + 1, n_epochs);
+            if let Some((_, ep)) = &lmc_ctx {
+                println!(
+                    "    distance correlation {:.4} | RMS radius {:.2}",
+                    ep.corr, ep.radius
+                );
+            }
         }
     }
 

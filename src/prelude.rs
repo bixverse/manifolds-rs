@@ -25,6 +25,7 @@ pub use crate::utils::diffusions::PhateDiffusionParams;
 pub use crate::utils::diffusions::{parse_landmark_method, LandmarkMethod, PhateTime};
 pub use crate::utils::dreams::DreamsState;
 pub use crate::utils::input::{ManifoldsMatrix, MatInput};
+pub use crate::utils::lmc::{LmcParams, LmcState};
 pub use crate::utils::math::landmark_von_neumann_entropy;
 pub use crate::utils::potentials::calculate_potential;
 pub use crate::utils::traits::{AtomicFloat, ManifoldsFloat};

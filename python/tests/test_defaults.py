@@ -27,6 +27,8 @@ CASES = [
     ("TSNE", mf.TSNE, core.tsne),
     ("DensNE", mf.DensNE, core.densne),
     ("DREAMS", mf.DREAMS, core.dreams),
+    ("AnchorTSNE", mf.AnchorTSNE, core.anchor_tsne),
+    ("AnchorUMAP", mf.AnchorUMAP, core.anchor_umap),
     ("PHATE", mf.PHATE, core.phate),
     ("PaCMAP", mf.PaCMAP, core.pacmap),
     ("LocalMAP", mf.LocalMAP, core.localmap),
@@ -68,6 +70,16 @@ def test_phate_defaults_to_landmarks_above_their_count() -> None:
             getattr(core, "densmap_gpu", None),
         ),
         ("TSNEGpu", getattr(mf, "TSNEGpu", None), getattr(core, "tsne_gpu", None)),
+        (
+            "AnchorTSNEGpu",
+            getattr(mf, "AnchorTSNEGpu", None),
+            getattr(core, "anchor_tsne_gpu", None),
+        ),
+        (
+            "AnchorUMAPGpu",
+            getattr(mf, "AnchorUMAPGpu", None),
+            getattr(core, "anchor_umap_gpu", None),
+        ),
         ("PHATEGpu", getattr(mf, "PHATEGpu", None), getattr(core, "phate_gpu", None)),
     ],
 )

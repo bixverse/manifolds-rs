@@ -43,6 +43,9 @@ def test_mlx_knn_drops_self(ann: str, X: np.ndarray) -> None:
         ("TSNE", {"approx": "fft_3k_mlx"}),
         ("TSNE", {"approx": "fft_spline_mlx"}),
         ("DREAMS", {"approx": "fft_3k_mlx"}),
+        ("AnchorTSNE", {"approx": "fft_3k_mlx"}),
+        ("AnchorTSNE", {"approx": "fft_spline_mlx"}),
+        ("AnchorUMAP", {"optimiser": "ibumap_mlx"}),
     ],
 )
 def test_mlx_estimators_run(name: str, kwargs: dict, X32: np.ndarray) -> None:

@@ -1,9 +1,10 @@
 """Dimensionality reduction for single-cell and computational biology, in Rust.
 
-UMAP, densMAP, t-SNE, den-SNE, DREAMS, PHATE, PaCMAP, LocalMAP, diffusion maps,
-ForceAtlas2 and NCVis behind one estimator surface. UMAP, densMAP, t-SNE, DREAMS
-and PHATE have GPU variants, where the neighbour search and parts of the
-optimiser move to the device.
+UMAP, densMAP, anchor UMAP, t-SNE, den-SNE, DREAMS, anchor t-SNE, PHATE, PaCMAP,
+LocalMAP, diffusion maps, ForceAtlas2 and NCVis behind one estimator surface.
+UMAP, densMAP, anchor UMAP, t-SNE, DREAMS, anchor t-SNE and PHATE have GPU
+variants, where the neighbour search and parts of the optimiser move to the
+device.
 
     >>> import manifolds_rs as mf
     >>> X, labels = mf.datasets.clustered(20_000, dim=50, n_clusters=12)
@@ -56,6 +57,7 @@ from ._manifolds import (
 from ._params import (
     DensParams,
     Fa2Optim,
+    LmcParams,
     NcvisOptim,
     NeighbourParams,
     NeighbourParamsGpu,
@@ -70,6 +72,8 @@ from .embeddings import (
     PHATE,
     TSNE,
     UMAP,
+    AnchorTSNE,
+    AnchorUMAP,
     DensMAP,
     DensNE,
     DiffusionMaps,
@@ -85,6 +89,8 @@ __all__ = [
     "PHATE",
     "TSNE",
     "UMAP",
+    "AnchorTSNE",
+    "AnchorUMAP",
     "BaseEmbedding",
     "ConvergenceError",
     "DensMAP",
@@ -93,6 +99,7 @@ __all__ = [
     "DiffusionMaps",
     "Fa2Optim",
     "ForceAtlas2",
+    "LmcParams",
     "LocalMAP",
     "ManifoldsRsError",
     "NCVis",
@@ -143,6 +150,22 @@ def __getattr__(name: str) -> object:
 # so `mf.UMAPGpu` works, and `manifolds_rs.gpu` stays importable either way for
 # anyone who wants the ImportError to say why.
 if hasattr(_manifolds, "umap_gpu"):  # pragma: no cover - build-dependent
-    from .gpu import DensMAPGpu, DREAMSGpu, PHATEGpu, TSNEGpu, UMAPGpu
+    from .gpu import (
+        AnchorTSNEGpu,
+        AnchorUMAPGpu,
+        DensMAPGpu,
+        DREAMSGpu,
+        PHATEGpu,
+        TSNEGpu,
+        UMAPGpu,
+    )
 
-    __all__ += ["DREAMSGpu", "DensMAPGpu", "PHATEGpu", "TSNEGpu", "UMAPGpu"]
+    __all__ += [
+        "AnchorTSNEGpu",
+        "AnchorUMAPGpu",
+        "DREAMSGpu",
+        "DensMAPGpu",
+        "PHATEGpu",
+        "TSNEGpu",
+        "UMAPGpu",
+    ]

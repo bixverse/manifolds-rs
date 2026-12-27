@@ -3,6 +3,44 @@
 Changes to the `manifolds-rs` crate. The Python package `manifolds-rs` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.14.0
+
+**Breaking changes**
+
+- `BarnesHutTree::compute_repulsive_force` and `compute_fa2_repulsion` no longer
+  take a traversal stack. `Node` stores `width_sq` and `next` in place of
+  `first_child`, `child_count` and `level`.
+- `FftKernels3k` holds two force spectra and a separate `z_spectrum`.
+- `TsneOpt` gains the spline variants, so an exhaustive `match` needs new arms.
+- `ManifoldsError` gains `LmcInvalidParams` and `LmcDegenerateDistances`, so an
+  exhaustive `match` needs new arms.
+
+**Features**
+
+- New t-SNE repulsion, `"fft_spline"`: one FFT convolution on a cubic B-spline
+  mesh, closer to the exact forces than `"fft"` and `"fft_3k"`. On the CPU with
+  `fft_tsne`, `"fft_spline_gpu"` in `tsne_gpu` and `dreams_gpu`, and
+  `"fft_spline_mlx"` with MLX.
+- `anchor_tsne` and `anchor_umap`: t-SNE and UMAP with an extra term that keeps
+  the order of large distances, after [AnchorMap](https://github.com/jacobgil/anchormap).
+  `anchor_tsne` needs `fft_tsne` and an FFT repulsion, `anchor_umap` is 2D only.
+- `anchor_tsne_gpu` and `anchor_umap_gpu` run them on the device. With MLX the
+  `"fft_spline_mlx"`, `"fft_3k_mlx"` and `"ibumap_mlx"` keys work too.
+- `BarnesHutTree::compute_all_repulsive_forces` computes the forces on every
+  point of the tree at once.
+
+**Changes**
+
+- Barnes-Hut t-SNE, den-SNE and DREAMS traverse the tree for packets of
+  neighbouring points. Results differ at the same seed.
+- `"qd"` and ForceAtlas2 use the same new tree layout. Results at the same seed
+  differ by rounding.
+- `"fft"` and `"fft_3k"`, with the device versions of the latter, fit the grid
+  to the embedding more closely. Results differ at the same seed.
+- `"fft_3k_gpu"` and `"fft_3k_mlx"` relabel the points along a Hilbert curve
+  once after the early exaggeration, from 20k points. Results at the same seed
+  differ by rounding from that size up.
+
 ## 0.13.0
 
 **Breaking changes**

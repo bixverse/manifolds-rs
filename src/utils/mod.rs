@@ -7,6 +7,7 @@ pub mod density;
 pub mod diffusions;
 pub mod dreams;
 pub mod input;
+pub mod lmc;
 pub mod macros;
 pub mod math;
 pub mod potentials;

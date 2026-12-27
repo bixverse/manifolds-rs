@@ -1,10 +1,10 @@
 # %% [markdown]
-# # UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
+# # UMAP, anchor UMAP, densMAP, PaCMAP, LocalMAP, ForceAtlas2 and NCVis
 #
 # *Python port of the R vignettes [UMAP](https://gregorlueg.github.io/manifoldsR/articles/umap.html), [densMAP and den-SNE](https://gregorlueg.github.io/manifoldsR/articles/density_preserving.html), [PaCMAP](https://gregorlueg.github.io/manifoldsR/articles/pacmap.html) and [ForceAtlas2](https://gregorlueg.github.io/manifoldsR/articles/fa2.html). Original author: Gregor Lueg.*
 #
-# The graph layout family. [UMAP](https://arxiv.org/abs/1802.03426) and its
-# density-preserving sibling
+# The graph layout family. [UMAP](https://arxiv.org/abs/1802.03426), anchor UMAP
+# for the global arrangement, the density-preserving sibling
 # [densMAP](https://www.nature.com/articles/s41587-020-00801-7),
 # [PaCMAP](https://arxiv.org/abs/2012.04456) and its locally adjusted
 # successor [LocalMAP](https://arxiv.org/abs/2412.15426), Gephi's
@@ -526,6 +526,65 @@ panels(
 )
 
 # %% [markdown]
+# ## Anchor UMAP
+#
+# Want better global placement but would rather stay with UMAP? Anchor UMAP adds
+# the global term of [AnchorMap](https://github.com/jacobgil/anchormap): the
+# correlation between distances in the embedding and the ranks of the distances in
+# the input, from every point to 64 random landmarks. The
+# [t-SNE vignette](../tsne/#anchor-t-sne-no-reference-needed) has the formula.
+#
+# UMAP's step size shrinks to zero over the run. Clusters the term pushes into
+# each other only come apart again while the steps are still large, so here it is
+# off after 30% of the epochs (`LmcParams(end=...)`) and plain UMAP does the rest.
+#
+# It runs on ibUMAP by default; `optimiser="adam_parallel"` works too, the other
+# optimisers don't have the term. 2D only. `weight` defaults to `0.2` and is not on
+# the scale of the t-SNE one.
+
+# %%
+hier_anchor = {
+    "UMAP": hier["UMAP"],
+    "ibUMAP": mf.UMAP(optimiser="ibumap").fit_transform(X_hier),
+    "PaCMAP": hier["PaCMAP"],
+} | {
+    f"anchor UMAP, weight {w}": mf.AnchorUMAP(weight=w).fit_transform(X_hier)
+    for w in (0.05, 0.2, 1.0)
+}
+panels(hier_anchor, supergroup)
+
+# %%
+pl.DataFrame(
+    {
+        "method": list(hier_anchor),
+        "global": [
+            global_preservation(X_hier, e, subgroup) for e in hier_anchor.values()
+        ],
+        "local": [knn_preservation(X_hier, e) for e in hier_anchor.values()],
+    }
+).with_columns(pl.exclude("method").round(3))
+
+# %% [markdown]
+# The best global score on this page, and the local one barely moves at the
+# default. At `1.0` the clusters shrink to dots and you gain next to nothing. The
+# fair baseline is ibUMAP, since that is what runs underneath.
+#
+# On the trajectory it does not help:
+
+# %%
+panels(
+    {
+        "ibUMAP": mf.UMAP(optimiser="ibumap").fit_transform(X_traj)[order],
+        "anchor UMAP": mf.AnchorUMAP().fit_transform(X_traj)[order],
+    },
+    y_traj[order],
+)
+
+# %% [markdown]
+# The gap between the two halves stays and one branch tip comes off. For continua take
+# [anchor t-SNE](../tsne/#anchor-t-sne-no-reference-needed) or PHATE.
+
+# %% [markdown]
 # ## ForceAtlas2
 #
 # Gephi's force-directed layout, known in single cell from scanpy's
@@ -725,7 +784,7 @@ bench(mf.datasets.clustered(50_000)[0])
 # UMAP: against umap-learn's 0.6 default (recursive init plus Adam), our port
 # of the same thing is about 30 times faster, and our default parallel Adam runs
 # level with it. On the legacy SGD the gap is smaller, but still there.
-# ibUMAP on the CPU takes about twice as long as the parallel Adam at this size.
+# ibUMAP on the CPU takes about 1.6 times as long as the parallel Adam at this size.
 # PaCMAP and LocalMAP: a fraction of the reference package's time.
 # NCVis is the slowest of ours here. The kNN search and the PCA start are a
 # rounding error; the 50 epochs of hogwild SGD are the bill.

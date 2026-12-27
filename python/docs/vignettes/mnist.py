@@ -2,7 +2,7 @@
 # # Every method on MNIST
 #
 # The other vignettes run on synthetic data, because there you know what the
-# right answer looks like. This one is the opposite: all eleven methods on the
+# right answer looks like. This one is the opposite: all thirteen methods on the
 # 70,000 handwritten digits everyone has seen a hundred times, defaults
 # throughout, one picture each.
 #
@@ -46,10 +46,12 @@ ind, dist = mf.knn_graph(X, k=90, ann="kmknn")
 
 methods = {
     "UMAP": (mf.UMAP(), 15),
+    "anchor UMAP": (mf.AnchorUMAP(), 15),
     "densMAP": (mf.DensMAP(), 15),
     "t-SNE": (mf.TSNE(), 90),
     "den-SNE": (mf.DensNE(), 90),
     "DREAMS": (mf.DREAMS(), 90),
+    "anchor t-SNE": (mf.AnchorTSNE(), 90),
     "PaCMAP": (mf.PaCMAP(), 60),
     "LocalMAP": (mf.LocalMAP(), 60),
     "NCVis": (mf.NCVis(), 15),
@@ -69,8 +71,9 @@ embeddings = {"PCA": X[:, :2]} | {
 # shuffled, so no digit is always drawn on top
 order = np.random.default_rng(42).permutation(len(digit))
 
-fig, axes = plt.subplots(4, 3, figsize=(12, 16))
-for ax, (name, emb) in zip(axes.flat, embeddings.items(), strict=True):
+fig, axes = plt.subplots(5, 3, figsize=(12, 20))
+axes.flat[-1].axis("off")
+for ax, (name, emb) in zip(axes.flat, embeddings.items(), strict=False):
     points = ax.scatter(
         emb[order, 0], emb[order, 1], c=digit[order], s=0.5, cmap="tab10", alpha=0.5
     )
@@ -95,6 +98,9 @@ fig.tight_layout(rect=(0, 0.02, 1, 1))
 #   moves in the same direction, but at its default `lambda_` you have to squint.
 # - **DREAMS** pulls t-SNE towards the PCA panel, and pays for it here: several
 #   digits end up in pieces.
+# - **anchor UMAP** keeps the ten digits whole and moves them around a bit.
+#   **anchor t-SNE** holds together better than DREAMS, but not for free: the 0s
+#   come apart. `weight=0.003` keeps them in one piece on this data.
 # - **PaCMAP, LocalMAP and NCVis** leave the most white space. LocalMAP separates
 #   the groups PaCMAP leaves touching, which is what it was built for. NCVis
 #   cuts the 2s in two. It is also lock-free, so your panel will differ from

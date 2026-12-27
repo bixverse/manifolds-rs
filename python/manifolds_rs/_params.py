@@ -152,6 +152,16 @@ NO_DENSITY_OPTIMISERS: frozenset[str] = frozenset(
     }
 )
 
+#: Optimisers with a distance-correlation term, for anchor UMAP. The core
+#: rejects the others.
+ANCHOR_UMAP_OPTIMISERS: frozenset[str] = frozenset(
+    {"adam_parallel", "ibumap", "ibumap_moments"}
+) | (frozenset({"ibumap_mlx"}) if _MLX else frozenset())
+
+#: As `ANCHOR_UMAP_OPTIMISERS`, plus the device-resident one. Only
+#: `anchor_umap_gpu` accepts it.
+ANCHOR_UMAP_OPTIMISERS_GPU: frozenset[str] = ANCHOR_UMAP_OPTIMISERS | {"ibumap_gpu"}
+
 #: PaCMAP and LocalMAP optimisers, from `parse_pacmap_optimiser`.
 PACMAP_OPTIMISERS: frozenset[str] = frozenset({"adam", "adam_parallel"})
 
@@ -188,6 +198,19 @@ TSNE_APPROX: frozenset[str] = frozenset(
         "3-kernel",
     }
 ) | (frozenset({"fft_3k_mlx", "fft_spline_mlx"}) if _MLX else frozenset())
+
+#: As `TSNE_APPROX`, for anchor t-SNE: only the FFT optimisers have the
+#: distance-correlation term.
+ANCHOR_TSNE_APPROX: frozenset[str] = frozenset(
+    {"fft", "fft_3k", "fft_spline", "3-kernel"}
+) | (frozenset({"fft_3k_mlx", "fft_spline_mlx"}) if _MLX else frozenset())
+
+#: As `ANCHOR_TSNE_APPROX`, plus the device-resident FFT optimisers. Only
+#: `anchor_tsne_gpu` accepts them.
+ANCHOR_TSNE_APPROX_GPU: frozenset[str] = ANCHOR_TSNE_APPROX | {
+    "fft_3k_gpu",
+    "fft_spline_gpu",
+}
 
 #: As `TSNE_APPROX`, plus the device-resident FFT optimisers. Only
 #: `tsne_gpu` accepts them.
@@ -465,6 +488,28 @@ class DensParams:
 
     frac: int | float | None = None
     var_shift: int | float | None = None
+
+
+@dataclass(frozen=True)
+class LmcParams:
+    """Landmark distance-correlation knobs beyond the weight.
+
+    Attributes:
+        end: Fraction of the run after which the term is off. ``None`` gives
+            ``1.0`` for `AnchorTSNE` and ``0.3`` for `AnchorUMAP`, whose
+            clusters only separate again if the term stops early.
+        fade: Fraction of the run, up to `end`, over which the weight falls to
+            zero. ``None`` gives ``0.2`` for `AnchorTSNE` and ``0.1`` for
+            `AnchorUMAP`.
+        n_landmarks: Points every other point is compared with. Fewer are
+            cheaper, but the noise of the draw costs local structure.
+        refresh: Epochs a set of landmarks is kept.
+    """
+
+    end: int | float | None = None
+    fade: int | float | None = None
+    n_landmarks: int | None = None
+    refresh: int | None = None
 
 
 @dataclass(frozen=True)

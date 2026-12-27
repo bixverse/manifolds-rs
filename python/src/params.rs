@@ -15,15 +15,19 @@
 
 use manifolds_rs::prelude::*;
 use manifolds_rs::{
-    DensmapParams, DensneParams, DiffusionMapsParams, DreamsParams, Fa2Params, LocalMapParams,
-    NcvisParams, PacmapParams, PhateParams, TsneParams, UmapParams,
+    AnchorTsneParams, AnchorUmapParams, DensmapParams, DensneParams, DiffusionMapsParams,
+    DreamsParams, Fa2Params, LocalMapParams, NcvisParams, PacmapParams, PhateParams, TsneParams,
+    UmapParams,
 };
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 #[cfg(feature = "gpu")]
-use manifolds_rs::{DensmapParamsGpu, DreamsParamsGpu, TsneParamsGpu, UmapParamsGpu};
+use manifolds_rs::{
+    AnchorTsneParamsGpu, AnchorUmapParamsGpu, DensmapParamsGpu, DreamsParamsGpu, TsneParamsGpu,
+    UmapParamsGpu,
+};
 
 ///////////////
 // Extractor //
@@ -482,6 +486,29 @@ where
     r.finish()
 }
 
+/// Fill [`LmcParams`] from a dictionary.
+///
+/// ### Params
+///
+/// * `d` - The `lmc_params` group.
+/// * `p` - Struct holding the anchor t-SNE or anchor UMAP defaults, overwritten
+///   in place. The caller picks which.
+///
+/// ### Returns
+///
+/// Nothing, or the first bad or unknown key.
+pub(crate) fn fill_lmc<T>(d: &Bound<'_, PyDict>, p: &mut LmcParams<T>) -> PyResult<()>
+where
+    T: ManifoldsFloat,
+{
+    let mut r = Reader::new(d, "lmc_params");
+    set(&mut p.end, r.float::<T>("end")?);
+    set(&mut p.fade, r.float::<T>("fade")?);
+    set(&mut p.n_landmarks, r.get::<usize>("n_landmarks")?);
+    set(&mut p.refresh, r.get::<usize>("refresh")?);
+    r.finish()
+}
+
 /// Fill [`PhateDiffusionParams`] from a dictionary.
 ///
 /// `t` is the one field that is not a plain scalar: [`PhateTime`] is either
@@ -701,6 +728,53 @@ where
     let lambda = r.float::<T>("lambda")?;
     let mut p = DreamsParams::new_default_2d(perplexity, lambda);
     tsne_into(&mut r, &mut p.tsne_params)?;
+    r.finish()?;
+    Ok(p)
+}
+
+/// Build [`AnchorTsneParams`] from a dictionary.
+///
+/// ### Params
+///
+/// * `d` - The full parameter dictionary sent by the Python layer.
+///
+/// ### Returns
+///
+/// A fully specified parameter struct, or the first bad or unknown key.
+pub(crate) fn anchor_tsne<T>(d: &Bound<'_, PyDict>) -> PyResult<AnchorTsneParams<T>>
+where
+    T: ManifoldsFloat,
+{
+    let mut r = Reader::new(d, "AnchorTsneParams");
+    let perplexity = r.float::<T>("perplexity")?;
+    let weight = r.float::<T>("weight")?;
+    let mut p = AnchorTsneParams::new_default_2d(perplexity, weight);
+    tsne_into(&mut r, &mut p.tsne_params)?;
+    nested(&mut r, "lmc_params", &mut p.lmc_params, fill_lmc)?;
+    r.finish()?;
+    Ok(p)
+}
+
+/// Build [`AnchorUmapParams`] from a dictionary.
+///
+/// ### Params
+///
+/// * `d` - The full parameter dictionary sent by the Python layer.
+///
+/// ### Returns
+///
+/// A fully specified parameter struct, or the first bad or unknown key.
+pub(crate) fn anchor_umap<T>(d: &Bound<'_, PyDict>) -> PyResult<AnchorUmapParams<T>>
+where
+    T: ManifoldsFloat,
+{
+    let mut r = Reader::new(d, "AnchorUmapParams");
+    let min_dist = r.float::<T>("min_dist")?;
+    let spread = r.float::<T>("spread")?;
+    let weight = r.float::<T>("weight")?;
+    let mut p = AnchorUmapParams::new_default_2d(min_dist, spread, weight);
+    umap_into(&mut r, &mut p.umap_params)?;
+    nested(&mut r, "lmc_params", &mut p.lmc_params, fill_lmc)?;
     r.finish()?;
     Ok(p)
 }
@@ -1187,7 +1261,56 @@ where
     Ok(p)
 }
 
-/// Read the GPU t-SNE fields, shared by `tsne_gpu` and `dreams_gpu`.
+/// Build [`AnchorTsneParamsGpu`] from a dictionary.
+///
+/// ### Params
+///
+/// * `d` - The full parameter dictionary sent by the Python layer.
+///
+/// ### Returns
+///
+/// A fully specified parameter struct, or the first bad or unknown key.
+#[cfg(feature = "gpu")]
+pub(crate) fn anchor_tsne_gpu<T>(d: &Bound<'_, PyDict>) -> PyResult<AnchorTsneParamsGpu<T>>
+where
+    T: ManifoldsFloat,
+{
+    let mut r = Reader::new(d, "AnchorTsneParamsGpu");
+    let perplexity = r.float::<T>("perplexity")?;
+    let weight = r.float::<T>("weight")?;
+    let mut p = AnchorTsneParamsGpu::new_default_2d(perplexity, weight);
+    tsne_gpu_into(&mut r, &mut p.tsne_params)?;
+    nested(&mut r, "lmc_params", &mut p.lmc_params, fill_lmc)?;
+    r.finish()?;
+    Ok(p)
+}
+
+/// Build [`AnchorUmapParamsGpu`] from a dictionary.
+///
+/// ### Params
+///
+/// * `d` - The full parameter dictionary sent by the Python layer.
+///
+/// ### Returns
+///
+/// A fully specified parameter struct, or the first bad or unknown key.
+#[cfg(feature = "gpu")]
+pub(crate) fn anchor_umap_gpu<T>(d: &Bound<'_, PyDict>) -> PyResult<AnchorUmapParamsGpu<T>>
+where
+    T: ManifoldsFloat,
+{
+    let mut r = Reader::new(d, "AnchorUmapParamsGpu");
+    let min_dist = r.float::<T>("min_dist")?;
+    let spread = r.float::<T>("spread")?;
+    let weight = r.float::<T>("weight")?;
+    let mut p = AnchorUmapParamsGpu::new_default_2d(min_dist, spread, weight);
+    umap_gpu_into(&mut r, &mut p.umap_params)?;
+    nested(&mut r, "lmc_params", &mut p.lmc_params, fill_lmc)?;
+    r.finish()?;
+    Ok(p)
+}
+
+/// Read the GPU t-SNE fields, shared by the GPU t-SNE variants.
 ///
 /// ### Params
 ///
@@ -1212,7 +1335,7 @@ where
     Ok(())
 }
 
-/// Read the GPU UMAP fields, shared by `umap_gpu` and `densmap_gpu`.
+/// Read the GPU UMAP fields, shared by the GPU UMAP variants.
 ///
 /// ### Params
 ///
