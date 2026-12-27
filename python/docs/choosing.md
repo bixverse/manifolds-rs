@@ -104,6 +104,9 @@ quality knob. The optimiser is hogwild, so a fixed seed reproduces only with
 
 ## Cost
 
+Measured times and memory against umap-learn, openTSNE and pacmap, up to 500k points,
+are in the [benchmark](vignettes/benchmark.ipynb).
+
 Rough ordering on the same data, dominated by different things:
 
 - `TSNE`, `DensNE` and `ForceAtlas2` pay for the Barnes-Hut tree every epoch.

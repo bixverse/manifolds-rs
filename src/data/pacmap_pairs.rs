@@ -7,6 +7,8 @@
 //!
 //! [`PairCsr`] lays a pair set out per node for the fused Adam kernels.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use ann_search_rs::utils::dist::Dist;
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -34,6 +36,10 @@ const SCALE_END: usize = 6;
 
 /// Floor on the local scale, so that duplicated points do not divide by zero.
 const MIN_LOCAL_SCALE: f64 = 1e-10;
+
+/// Most parts the CSR build splits the pairs into. Each part holds one counter
+/// per node, so this caps the memory on machines with many threads. Not tuned.
+const CSR_MAX_PARTS: usize = 16;
 
 /////////////
 // Helpers //
@@ -78,7 +84,8 @@ impl PairCsr {
     ///
     /// The CSR, or `TooManyVertices` / `TooManyEdges` if it does not fit `u32`.
     pub fn from_pairs(pairs: &[(usize, usize)], n: usize) -> Result<Self, ManifoldsError> {
-        Self::build(|| pairs.iter().copied(), pairs.len(), n)
+        let parts: Vec<_> = pairs.chunks(part_size(pairs.len())).collect();
+        Self::build(&parts, |part| part.iter().copied(), pairs.len(), n)
     }
 
     /// Build the per-node layout from each node's own partners, without
@@ -94,28 +101,46 @@ impl PairCsr {
     /// The CSR, or a size error as for [`PairCsr::from_pairs`].
     pub fn from_rows(rows: &[Vec<usize>]) -> Result<Self, ManifoldsError> {
         let n_pairs = rows.iter().map(Vec::len).sum();
-        let pairs = || {
-            rows.iter()
-                .enumerate()
-                .flat_map(|(i, r)| r.iter().map(move |&j| (i, j)))
-        };
-        Self::build(pairs, n_pairs, rows.len())
+        let size = part_size(rows.len());
+        let parts: Vec<_> = rows.chunks(size).enumerate().collect();
+        Self::build(
+            &parts,
+            |&(p, part)| {
+                part.iter()
+                    .enumerate()
+                    .flat_map(move |(k, r)| r.iter().map(move |&j| (p * size + k, j)))
+            },
+            n_pairs,
+            rows.len(),
+        )
     }
 
-    /// Counting-sort the pairs into rows, in two passes over them.
+    /// Counting-sort the pairs into rows, in parallel over parts of the pair
+    /// list.
+    ///
+    /// Each part counts its entries per node; the running totals over parts
+    /// then give every part its own slots in each row. So the rows keep the
+    /// pair order, whatever the number of parts.
     ///
     /// ### Params
     ///
-    /// * `pairs` - Yields the pairs afresh on each call.
-    /// * `n_pairs` - Number of pairs it yields.
+    /// * `parts` - Consecutive parts of the pair list.
+    /// * `pairs` - Yields the pairs of a part afresh on each call.
+    /// * `n_pairs` - Number of pairs over all parts.
     /// * `n` - Number of nodes.
     ///
     /// ### Returns
     ///
     /// The CSR, or a size error.
-    fn build<F, I>(pairs: F, n_pairs: usize, n: usize) -> Result<Self, ManifoldsError>
+    fn build<'a, P, F, I>(
+        parts: &'a [P],
+        pairs: F,
+        n_pairs: usize,
+        n: usize,
+    ) -> Result<Self, ManifoldsError>
     where
-        F: Fn() -> I,
+        P: Sync,
+        F: Fn(&'a P) -> I + Sync,
         I: Iterator<Item = (usize, usize)>,
     {
         if n > u32::MAX as usize {
@@ -124,23 +149,42 @@ impl PairCsr {
         if 2 * n_pairs > u32::MAX as usize {
             return Err(ManifoldsError::TooManyEdges { n_edges: n_pairs });
         }
+        let mut cursors: Vec<Vec<u32>> = parts
+            .par_iter()
+            .map(|part| {
+                let mut counts = vec![0u32; n];
+                for (i, j) in pairs(part) {
+                    counts[i] += 1;
+                    counts[j] += 1;
+                }
+                counts
+            })
+            .collect();
         let mut indptr = vec![0u32; n + 1];
-        for (i, j) in pairs() {
-            indptr[i + 1] += 1;
-            indptr[j + 1] += 1;
-        }
+        let mut total = 0;
         for i in 0..n {
-            indptr[i + 1] += indptr[i];
+            for c in &mut cursors {
+                (c[i], total) = (total, total + c[i]);
+            }
+            indptr[i + 1] = total;
         }
-        let mut cursor: Vec<u32> = indptr[..n].to_vec();
-        let mut indices = vec![0u32; 2 * n_pairs];
-        for (i, j) in pairs() {
-            indices[cursor[i] as usize] = j as u32;
-            cursor[i] += 1;
-            indices[cursor[j] as usize] = i as u32;
-            cursor[j] += 1;
-        }
-        Ok(Self { indptr, indices })
+        // no two parts share a slot; the atomics only make the scatter safe
+        let indices: Vec<AtomicU32> = (0..2 * n_pairs)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        parts.par_iter().zip(&mut cursors).for_each(|(part, at)| {
+            for (i, j) in pairs(part) {
+                indices[at[i] as usize].store(j as u32, Ordering::Relaxed);
+                at[i] += 1;
+                indices[at[j] as usize].store(i as u32, Ordering::Relaxed);
+                at[j] += 1;
+            }
+        });
+        Ok(Self {
+            indptr,
+            indices: indices.into_iter().map(AtomicU32::into_inner).collect(),
+        })
     }
 
     /// Partners of node `i`.
@@ -156,6 +200,20 @@ impl PairCsr {
     pub fn row(&self, i: usize) -> &[u32] {
         &self.indices[self.indptr[i] as usize..self.indptr[i + 1] as usize]
     }
+}
+
+/// Length of the parts [`PairCsr`] builds from.
+///
+/// ### Params
+///
+/// * `len` - Number of items to split.
+///
+/// ### Returns
+///
+/// Items per part, at least 1.
+fn part_size(len: usize) -> usize {
+    len.div_ceil(rayon::current_num_threads().min(CSR_MAX_PARTS))
+        .max(1)
 }
 
 /// Distance between two rows, used to rank mid-near candidates.
@@ -367,7 +425,8 @@ where
             ranked.sort_unstable_by(|a, b| {
                 a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
             });
-            ranked.into_iter().take(n_near).map(|(_, j)| j).collect()
+            // `into_iter` would collect in place and keep the wide buffer
+            ranked.iter().take(n_near).map(|&(_, j)| j).collect()
         })
         .collect()
 }

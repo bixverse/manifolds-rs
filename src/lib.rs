@@ -4061,7 +4061,6 @@ const PACMAP_NORMALISE_MAX_DIM: usize = 100;
 /// ### Params
 ///
 /// * `data` - Input data, samples x features
-/// * `data_flat` - The same data, row-major
 /// * `n_dim` - Number of embedding dimensions
 /// * `scale` - Multiplier on the scores
 /// * `seed` - Random seed
@@ -4071,7 +4070,6 @@ const PACMAP_NORMALISE_MAX_DIM: usize = 100;
 /// The initial embedding, shape `[n_samples][n_dim]`.
 fn pacmap_pca_init<T>(
     data: MatRef<T>,
-    data_flat: &[T],
     n_dim: usize,
     scale: T,
     seed: u64,
@@ -4089,8 +4087,9 @@ where
     scores.iter_mut().for_each(|row| row.truncate(n_dim));
 
     let spread = if exact {
-        let (min, max) = data_flat
-            .iter()
+        let (min, max) = data
+            .row_iter()
+            .flat_map(|row| row.iter())
             .fold((T::infinity(), T::neg_infinity()), |(lo, hi), &x| {
                 (lo.min(x), hi.max(x))
             });
@@ -4256,6 +4255,55 @@ where
         }
     };
 
+    let near_neighbours = rank_near_neighbours(&knn_indices, &knn_dists, params_pacmap.n_near);
+
+    let init_type = parse_initialisation(&params_pacmap.initialisation, true, params_pacmap.range)
+        .unwrap_or_else(|| {
+            eprintln!(
+                "Warning: unknown initialisation provided: {:?}. Defaulting to PCA.",
+                params_pacmap.initialisation,
+            );
+            EmbdInit::PcaInit {
+                range: Some(T::from_f64(PACMAP_PCA_SCALE).unwrap()),
+                randomised: true,
+            }
+        });
+
+    if verbosity.normal_verbosity() {
+        println!(" Initialising via {} ...", params_pacmap.initialisation);
+    }
+
+    let start_init = Instant::now();
+
+    // Before the pairs, and without the kNN graph where the start allows it: the
+    // PCA works on f64 copies of the data.
+    let mut embd = match init_type {
+        EmbdInit::PcaInit { range, .. } => {
+            drop((knn_indices, knn_dists));
+            pacmap_pca_init(
+                data,
+                params_pacmap.n_dim,
+                range.unwrap_or_else(|| T::from_f64(PACMAP_PCA_SCALE).unwrap()),
+                seed as u64,
+            )?
+        }
+        _ => {
+            let dummy_graph = knn_to_coo_unweighted(&knn_indices);
+            drop((knn_indices, knn_dists));
+            initialise_embedding(
+                &init_type,
+                params_pacmap.n_dim,
+                seed as u64,
+                &dummy_graph,
+                data,
+            )?
+        }
+    };
+
+    if verbosity.normal_verbosity() {
+        println!(" ... initialised in {:.2?}", start_init.elapsed());
+    }
+
     if verbosity.normal_verbosity() {
         println!(" Building {} pairs ...", name);
     }
@@ -4264,7 +4312,6 @@ where
 
     let (data_flat, _, dim) = matrix_to_flat(data);
     let metric = parse_ann_dist(&params_pacmap.nn_params.dist_metric).unwrap_or_default();
-    let near_neighbours = rank_near_neighbours(&knn_indices, &knn_dists, params_pacmap.n_near);
 
     let pairs: PacmapPairs = construct_pacmap_pairs(
         &data_flat,
@@ -4287,48 +4334,6 @@ where
             pairs.mid_near.len().separate_with_underscores(),
             pairs.further.len().separate_with_underscores()
         );
-    }
-
-    let init_type = parse_initialisation(&params_pacmap.initialisation, true, params_pacmap.range)
-        .unwrap_or_else(|| {
-            eprintln!(
-                "Warning: unknown initialisation provided: {:?}. Defaulting to PCA.",
-                params_pacmap.initialisation,
-            );
-            EmbdInit::PcaInit {
-                range: Some(T::from_f64(PACMAP_PCA_SCALE).unwrap()),
-                randomised: true,
-            }
-        });
-
-    if verbosity.normal_verbosity() {
-        println!(" Initialising via {} ...", params_pacmap.initialisation);
-    }
-
-    let start_init = Instant::now();
-
-    let mut embd = match init_type {
-        EmbdInit::PcaInit { range, .. } => pacmap_pca_init(
-            data,
-            &data_flat,
-            params_pacmap.n_dim,
-            range.unwrap_or_else(|| T::from_f64(PACMAP_PCA_SCALE).unwrap()),
-            seed as u64,
-        )?,
-        _ => {
-            let dummy_graph = knn_to_coo_unweighted(&knn_indices);
-            initialise_embedding(
-                &init_type,
-                params_pacmap.n_dim,
-                seed as u64,
-                &dummy_graph,
-                data,
-            )?
-        }
-    };
-
-    if verbosity.normal_verbosity() {
-        println!(" ... initialised in {:.2?}", start_init.elapsed());
     }
 
     let optimiser = parse_pacmap_optimiser(&params_pacmap.optimiser).unwrap_or_default();

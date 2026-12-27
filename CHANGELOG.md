@@ -40,6 +40,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - `"fft_3k_gpu"` and `"fft_3k_mlx"` relabel the points along a Hilbert curve
   once after the early exaggeration, from 20k points. Results at the same seed
   differ by rounding from that size up.
+- `pacmap` and `localmap` are faster and need less memory. With
+  `"adam_parallel"`, results at the same seed differ by rounding.
 
 ## 0.13.0
 
