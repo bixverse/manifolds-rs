@@ -20,6 +20,9 @@ Requires `manifolds-rs` 0.14.0.
   Barnes-Hut (the default), `"fft"` and `"fft_3k"`, as do `"fft_3k_gpu"` and
   `"fft_3k_mlx"`. With `approx="qd"` and for `ForceAtlas2` the difference is
   rounding.
+- `PaCMAP` and `LocalMAP` are faster and need less memory. With
+  `optimiser="adam_parallel"` (the default), results at the same seed differ by
+  rounding.
 
 ## 0.10.0
 
