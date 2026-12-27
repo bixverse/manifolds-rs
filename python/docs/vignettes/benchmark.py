@@ -423,7 +423,51 @@ quality = pl.DataFrame(
 # - manifolds-rs 0.11.0 shortly before its release, umap-learn 0.6.0, openTSNE 1.0.4 and pacmap 0.9.1. The openTSNE wheel for
 #   macOS comes without OpenMP and runs on one thread, so we built it from source
 #   with OpenMP and FFTW. With the plain `pip install` on a Mac it's slower.
-# - The scores are averages over 10,000 cells, compared with all 500,000.
+# - The scores are averages over 10,000 points, compared with the whole data set.
 #
 # The code and the raw numbers, trustworthiness and centroid triplets included,
 # are in [`python/benchmarks`](https://github.com/bixverse/manifolds-rs/tree/main/python/benchmarks).
+#
+# ## Quality on the other data sets
+#
+# For reference, the same three scores on the other data sets. CPU versions only,
+# the GPU ones score about the same. Higher is better, but don't compare across
+# columns: the scores depend on the data and the number of points.
+#
+# **Neighbours kept**
+
+
+# %%
+def quality_elsewhere(column: str, name: str) -> GT:
+    """One score on the other data sets, per method, for the CPU versions."""
+    df = pl.DataFrame(
+        [
+            {"Method": family, "Version": label}
+            | {title: value(*data, method, column) for title, data in OTHERS.items()}
+            for family, spec in QUALITY.items()
+            for method, label in zip(spec[:2], list(STYLES)[:2], strict=True)
+            if method is not None
+        ]
+    )
+    return table(df, name).fmt_number(list(OTHERS), decimals=3)
+
+
+quality_elsewhere("knn_preservation", "others-neighbours")
+
+# %% [markdown]
+# **Distance score**
+
+# %%
+quality_elsewhere("distance_score", "others-distance")
+
+# %% [markdown]
+# **Global**
+
+# %%
+quality_elsewhere("distance_spearman", "others-global")
+
+# %% [markdown]
+# Much the same picture. The default `UMAP` keeps fewer neighbours than umap-learn
+# on every set, with the 0.6 Adam it keeps more on all but DBpedia. The anchor
+# versions beat the plain ones on global everywhere. What doesn't carry over is
+# t-SNE coming last on global: on the MNISTs and DBpedia it's ahead of UMAP.
