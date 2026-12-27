@@ -8,213 +8,162 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 **Breaking changes**
 
 - `BarnesHutTree::compute_repulsive_force` and `compute_fa2_repulsion` no longer
-  take a traversal stack. `Node` stores `width_sq` and `next` in place of
-  `first_child`, `child_count` and `level`.
-- `FftKernels3k` holds two force spectra and a separate `z_spectrum`.
-- `TsneOpt` gains the spline variants, so an exhaustive `match` needs new arms.
-- `ManifoldsError` gains `LmcInvalidParams` and `LmcDegenerateDistances`, so an
-  exhaustive `match` needs new arms.
+  take a traversal stack, and the fields of `Node` and `FftKernels3k` changed.
+- `TsneOpt` gains the spline variants, `ManifoldsError` gains `LmcInvalidParams`
+  and `LmcDegenerateDistances`. An exhaustive `match` needs new arms.
+- Unused public items removed:
+  - `FftGrid::contains_points`, `compute_bounds`, `from_embedding`, and
+    `choose_grid_size`
+  - `matrix_power_naive`, `sparse_ops::csr_row_to_dense`,
+    `CoordinateList::to_edge_list`, and `structures::to_dense` (use
+    `CompressedSparseData::to_dense`)
+  - `compute_smallest_eigenpairs_lanczos`, `compute_potential_distances`
+  - `PhateLandmarks::build` (use `build_with_backend`), `power`,
+    `power_optimal`, `interpolate`, and
+    `DiffusionMapsLandmarks::get_landmark_indices`
+  - the `n_edges` and `dens_enabled` fields of `UmapGpuState`
 
 **Features**
 
-- New t-SNE repulsion, `"fft_spline"`: one FFT convolution on a cubic B-spline
-  mesh, closer to the exact forces than `"fft"` and `"fft_3k"`. On the CPU with
-  `fft_tsne`, `"fft_spline_gpu"` in `tsne_gpu` and `dreams_gpu`, and
-  `"fft_spline_mlx"` with MLX.
-- `anchor_tsne` and `anchor_umap`: t-SNE and UMAP with an extra term that keeps
-  the order of large distances, after [AnchorMap](https://github.com/jacobgil/anchormap).
-  `anchor_tsne` needs `fft_tsne` and an FFT repulsion, `anchor_umap` is 2D only.
-- `anchor_tsne_gpu` and `anchor_umap_gpu` run them on the device. With MLX the
-  `"fft_spline_mlx"`, `"fft_3k_mlx"` and `"ibumap_mlx"` keys work too.
-- `BarnesHutTree::compute_all_repulsive_forces` computes the forces on every
-  point of the tree at once.
+- `anchor_tsne` and `anchor_umap`, with `_gpu` versions and MLX keys: t-SNE and
+  UMAP with an extra term that keeps the order of large distances, after
+  [AnchorMap](https://github.com/jacobgil/anchormap). 2D only.
+- New t-SNE repulsion `"fft_spline"`, with `"fft_spline_gpu"` and
+  `"fft_spline_mlx"`: closer to the exact forces than `"fft"` and `"fft_3k"`.
+- `BarnesHutTree::compute_all_repulsive_forces`: the forces on every point at
+  once.
 
 **Changes**
 
-- Barnes-Hut t-SNE, den-SNE and DREAMS traverse the tree for packets of
-  neighbouring points. Results differ at the same seed.
-- `"qd"` and ForceAtlas2 use the same new tree layout. Results at the same seed
-  differ by rounding.
-- `"fft"` and `"fft_3k"`, with the device versions of the latter, fit the grid
-  to the embedding more closely. Results differ at the same seed.
-- `"fft_3k_gpu"` and `"fft_3k_mlx"` relabel the points along a Hilbert curve
-  once after the early exaggeration, from 20k points. Results at the same seed
-  differ by rounding from that size up.
-- `pacmap` and `localmap` are faster and need less memory. With
-  `"adam_parallel"`, results at the same seed differ by rounding.
-- ann-search-rs 0.15.1. On x86-64, code running after a matrix product or
-  decomposition no longer slows down from vector state that faer leaves behind.
+- Faster Barnes-Hut t-SNE, den-SNE and DREAMS. Results differ at the same seed.
+- `"fft"`, `"fft_3k"`, `"fft_3k_gpu"` and `"fft_3k_mlx"` fit the grid more closely.
+  Results differ at the same seed.
+- PaCMAP and LocalMAP are faster and need less memory. Results at the same seed
+  differ by rounding, as they do for `"qd"` and ForceAtlas2.
+- ann-search-rs 0.15.1, which fixes a slowdown after matrix products on x86-64.
   Results unchanged at the same seed.
 
 ## 0.13.0
 
 **Breaking changes**
 
-- `UmapOptimParams::n_epochs` (and its argument in `UmapOptimParams::from_min_dist_spread`) is
-  now `Option<usize>`. `None`, the default, runs 500 epochs up to 10,000 nodes
-  and 200 above, as umap-learn and uwot; `UmapOptimParams::epochs` resolves it.
-  Results differ at the same seed above 10,000 nodes for every UMAP and densMAP
-  optimiser left on the default.
-- `ManifoldsError` gains `PcaTooManyComponents`, so an exhaustive `match` needs
-  a new arm.
+- `UmapOptimParams::n_epochs` is now `Option<usize>`, also in
+  `from_min_dist_spread`. `None`, the default, runs 500 epochs up to 10,000 nodes
+  and 200 above. Results differ at the same seed above 10,000 nodes.
+- `ManifoldsError` gains `PcaTooManyComponents`.
 
 **Changes**
 
-- `"adam_parallel"`, `"adam_gpu"` and `"adam_mlx"` draw edges and negatives
-  without per-edge or per-node sampling state. Both endpoints of an edge draw
-  negatives, each at half the rate, instead of only the lower-numbered one.
-  Results differ at the same seed.
-- The `"adam_v06"` optimisers size the hard-negative window from the data, so
-  hard negatives are on from 2,000 nodes. Results differ at the same seed.
-- The `"spectral"` initialisation reorders the graph before solving. Results
-  differ at the same seed.
-- The `"adam_v06"` optimisers start from the force-balance scale of the
-  initialisation, as umap-learn's `init_rescale="balance"`, and order the hard
-  negatives approximately above 262,144 nodes. Results differ at the same seed.
-- The `"adam_v06"` optimisers and `"adam_parallel"` give each direction of an
-  edge its own weight. Results differ at the same seed only with `mix_weight`
-  below 1.
+Results differ at the same seed for all of these:
+
+- `"adam_parallel"`, `"adam_gpu"` and `"adam_mlx"` sample edges and negatives
+  without stored state, and both ends of an edge draw negatives.
+- The `"adam_v06"` optimisers use hard negatives from 2,000 nodes and rescale the
+  initialisation as umap-learn's `init_rescale="balance"`.
+- The `"spectral"` initialisation reorders the graph before solving.
+- With `mix_weight` below 1, the `"adam_v06"` optimisers and `"adam_parallel"`
+  give each direction of an edge its own weight.
 
 **Fixes**
 
-- PCA with more components than samples or features returns an error instead of
-  panicking. PaCMAP and LocalMAP no longer panic on data with more than 100
-  features and fewer than 100 samples.
+- PCA with more components than samples or features returns an error. PaCMAP and
+  LocalMAP no longer panic on data with more than 100 features and fewer than
+  100 samples.
 - The `"adam_v06"` optimisers no longer collapse the embedding at `gamma = 0`.
-- Every parallel and device UMAP optimiser returns `GraphSizeMismatch` when the
-  graph and the embedding differ in length.
+- Parallel and device UMAP optimisers return `GraphSizeMismatch` when the graph
+  and the embedding differ in length.
 
 ## 0.12.0
 
 **Breaking changes**
 
-- `UmapOptimiser` and `UmapOptimiserGpu` gain the ibUMAP variants, so an
-  exhaustive `match` on either needs new arms.
+- `UmapOptimiser` and `UmapOptimiserGpu` gain the ibUMAP variants.
 - `NearestNeighbourParams::new` takes `nnd_n_clusters` after `nnd_n_trees`,
   `NearestNeighbourParamsGpu::new` takes `n_clusters` after `rho`.
 
 **Features**
 
-- New UMAP optimisers from ibUMAP: negative sampling replaced by a dense
-  repulsive field on an FFT grid. `"ibumap"` and `"ibumap_moments"` (the
-  paper's form of the field) on the CPU with `fft_tsne`, `"ibumap_gpu"` in
-  `umap_gpu`, and `"ibumap_mlx"` in `umap` and `umap_gpu` with MLX. 2D only, no densMAP.
-  Existing optimisers are unchanged.
-- `"adam_gpu"` and `"adam_mlx"` relabel nodes along a Hilbert curve from 100k
-  nodes (not with densMAP). Results at the same seed differ from that size up.
+- ibUMAP optimisers, a dense FFT repulsion in place of negative sampling:
+  `"ibumap"` and `"ibumap_moments"` (with `fft_tsne`), `"ibumap_gpu"` and
+  `"ibumap_mlx"`. 2D only, no densMAP.
 - `"nndescent_mlx"` splits data that outgrows the device into k-means clusters,
-  as `"nndescent_gpu"` already did. `n_clusters` (`nnd_n_clusters` on the CPU
-  params) forces the split; the partition trains with `k_means`. Without a
-  split the build is the same as before.
+  as `"nndescent_gpu"` already did. `n_clusters` / `nnd_n_clusters` force it.
 
 **Changes**
 
-- ann-search-rs 0.15.0. IVF, KmKNN and spectral landmarks with up to 200
-  centroids, and `"nndescent_gpu"` on data large enough to split, can differ at
-  the same seed. Other kNN backends can differ by ulps.
-- The `"spectral"` initialisation now converges on large graphs. Results differ
-  at the same seed for every method that uses it: UMAP, densMAP and ForceAtlas2
-  by default.
-- `"spectral"` symmetrises directed graphs first. Affects PaCMAP, LocalMAP and
-  UMAP with `mix_weight` below 1.
+- `"spectral"` converges on large graphs and symmetrises directed ones first.
+  Results differ at the same seed for every method that uses it.
+- `"adam_gpu"` and `"adam_mlx"` relabel nodes from 100k up (not with densMAP).
+  Results differ at the same seed from that size.
+- ann-search-rs 0.15.0. IVF, KmKNN, spectral landmarks and split
+  `"nndescent_gpu"` builds can differ at the same seed.
 
 ## 0.11.0
 
 **Breaking changes**
 
-- `NearestNeighbourParams::new` takes trailing `pipnn: Option<PipnnParams>`
-  and `pipnn_ef_search`. `NearestNeighbourParamsGpu::new` takes trailing
-  `pipnn` and `beam_width`.
+- `NearestNeighbourParams::new` takes trailing `pipnn` and `pipnn_ef_search`,
+  `NearestNeighbourParamsGpu::new` trailing `pipnn` and `beam_width`.
 
 **Features**
 
-- New kNN backends `"pipnn"` (CPU), `"pipnn_gpu"` (wgpu) and `"pipnn_mlx"`
-  (MLX), from ann-search-rs: a lower-memory alternative to NN-Descent. The
-  device ones build the graph on the CPU and beam-search it on the device.
-  Euclidean and cosine only. `pipnn_ef_search` (default 64) sets the CPU beam,
-  `beam_width` the device one. `PipnnParams` is in the prelude.
-- ann-search-rs 0.14.0. Existing backends give the same results at the same
-  seed.
+- kNN backends `"pipnn"`, `"pipnn_gpu"` and `"pipnn_mlx"`: a lower-memory
+  alternative to NN-Descent. Euclidean and cosine only.
+- ann-search-rs 0.14.0. Existing backends unchanged at the same seed.
 
 ## 0.10.3
 
-- New optimiser `"adam_v06_mlx"`: the umap-learn 0.6 Adam on MLX (Apple
-  Silicon, `f32`). Existing optimisers are unchanged.
+- New optimiser `"adam_v06_mlx"`: the umap-learn 0.6 Adam on MLX.
 
 ## 0.10.2
 
-- `ncvis` takes `initialisation = "ncvis"`, the original NCVis start: uniform
-  noise smoothed over the kNN graph in 20 passes. PCA stays the default, so
-  results at the same seed are unchanged.
+- `ncvis` takes `initialisation = "ncvis"`, the original NCVis start. PCA stays
+  the default.
 
 ## 0.10.1
 
-- Fix: `umap_gpu` and `densmap_gpu` with the `"adam_gpu"` optimiser printed
-  every epoch at once at verbosity 1 and only then ran them. Prints now track
-  the device. Same results at the same seed.
-- The `"adam_v06"` and `"adam_v06_gpu"` optimisers print their epochs at
-  verbosity 1 and 2. `optimise_embedding_adam_v06` and
-  `optimise_embedding_adam_v06_gpu` take a trailing `verbose` argument.
+- Fix: `"adam_gpu"` printed every epoch at once at verbosity 1, before running
+  them. Same results at the same seed.
+- The `"adam_v06"` optimisers print their epochs. `optimise_embedding_adam_v06`
+  and its `_gpu` version take a trailing `verbose`.
 
 ## 0.10.0
 
 **Breaking changes**
 
-- The `(a, b)` curve fit behind `min_dist` / `spread` runs 1000 steps
-  instead of 300 and now reaches the least-squares optimum. Slightly different
-  `a` and `b`, so different coordinates at the same seed: UMAP, densMAP,
-  `umap_gpu`, `densmap_gpu` and parametric UMAP.
-- The fuzzy graph's bandwidth search targets `log2(k + 1)` as uwot and
-  umap-learn do, not `ln(k)`. Different coordinates than 0.9.1 at the same seed:
-  UMAP, densMAP, `umap_gpu`, `densmap_gpu`, parametric UMAP and ForceAtlas2.
-- ann-search-rs 0.13.1. IVF and KmKNN (CPU, wgpu, MLX) train their centroids
-  with e-means, and the NN-Descent graphs are built differently, so every
-  embedding gets a different kNN graph at the same seed. Recall is the same or
-  better.
-- PHATE and diffusion maps pick their spectral landmarks with e-means instead
-  of Lloyd's. Different coordinates at the same seed.
-- A `k_means` argument on `NearestNeighbourParams::new`,
-  `NearestNeighbourParamsGpu::new` (after `n_probes`), `PhateDiffusionParams::new`,
-  `DiffusionMapsParams::new`, `PhateLandmarks::build`, `build_with_backend` and
-  `DiffusionMapsLandmarks::build`. Struct literals of the four params need the
-  new field or `..Default::default()`.
-- An `nnd_n_trees` argument on `NearestNeighbourParams::new` (after `delta`).
-  Struct literals need the new `nnd_n_trees` and `external_knn` fields or
-  `..Default::default()`.
+Different coordinates than 0.9.1 at the same seed for every embedding:
 
-**New**
+- The `min_dist` / `spread` curve fit runs to convergence (UMAP family).
+- The fuzzy graph's bandwidth search targets `log2(k + 1)`, as uwot and
+  umap-learn (UMAP family, ForceAtlas2).
+- ann-search-rs 0.13.1: IVF and KmKNN train with e-means, NN-Descent builds its
+  graph differently. PHATE and diffusion maps pick spectral landmarks with e-means.
 
-- `ncvis`: NCVis, Hogwild noise-contrastive SGD on the unweighted kNN graph,
-  with the NCVis+ defaults (PCA start, `min_dist` 0.001, learning rate 2, 10
-  negatives per edge). Reproducible at a fixed seed only on a one-thread pool.
-- `k_means` on `NearestNeighbourParams` and `NearestNeighbourParamsGpu`:
-  `"emeans"` (default) or `"lloyd"` for the IVF and KmKNN centroids.
-- `nnd_n_trees` on `NearestNeighbourParams`: the number of trees seeding the
-  NN-Descent graph. `None` keeps the default, so same results at the same seed.
-- `ExternalKnn` on `NearestNeighbourParams`: plug in a kNN backend from outside
-  the crate, picked by its `ann_type` name.
-- `k_means` on `PhateDiffusionParams` and `DiffusionMapsParams`: the same
-  switch for the spectral landmark selection.
-- `optimiser = "adam_v06"`: the umap-learn 0.6 Adam for UMAP (CPU only, not with
-  densMAP).
-- `initialisation = "recursive"`: the umap-learn 0.6 recursive label propagation
-  initialisation, for UMAP and densMAP.
-- `optimiser = "adam_v06_gpu"` for `umap_gpu`: the umap-learn 0.6 Adam on the
-  device. `umap_gpu` also takes the CPU `"adam_v06"`. `densmap_gpu` rejects
-  both.
-- LocalMAP: `localmap` and `LocalMapParams`.
-- Faster parallel Adam for UMAP and densMAP, and faster PaCMAP. Same
-  coordinates as before at the same seed.
+Signatures:
+
+- `k_means` on `NearestNeighbourParams::new`, `NearestNeighbourParamsGpu::new`
+  (after `n_probes`), `PhateDiffusionParams::new`, `DiffusionMapsParams::new`,
+  `PhateLandmarks::build`, `build_with_backend` and
+  `DiffusionMapsLandmarks::build`. `"lloyd"` brings the old behaviour back.
+- `nnd_n_trees` on `NearestNeighbourParams::new` (after `delta`). Struct literals
+  need the new fields, `external_knn` included, or `..Default::default()`.
+
+**Features**
+
+- `ncvis`: NCVis with the NCVis+ defaults. Reproducible only on a one-thread pool.
+- `localmap`: LocalMAP.
+- `"adam_v06"` and `"adam_v06_gpu"`: the umap-learn 0.6 Adam. Not with densMAP.
+- `initialisation = "recursive"`: the umap-learn 0.6 recursive initialisation,
+  for UMAP and densMAP.
+- `ExternalKnn` on `NearestNeighbourParams`: plug in your own kNN backend.
+- Faster parallel Adam and PaCMAP. Same coordinates at the same seed.
 
 ## 0.9.1
 
-- Fix: the automatic `t` of PHATE and diffusion maps from 5000 points up used
-  only the top 100 singular values and picked far too large a `t`. It now uses
-  stochastic Lanczos quadrature over the whole spectrum. Coordinates differ from
-  0.9.0 at the same seed unless `t` is pinned, as do `f32` runs below 5000
-  points.
-- Faster `t` selection below 5000 points and faster spectral landmark selection
-  for diffusion maps.
+- Fix: the automatic `t` of PHATE and diffusion maps was far too large from 5000
+  points up. Coordinates differ at the same seed unless `t` is pinned, as do
+  `f32` runs below 5000 points.
+- Faster `t` selection and spectral landmark selection for diffusion maps.
 
 ## 0.9.0
 
@@ -225,122 +174,81 @@ UMAP, UMAP and densMAP with `"sgd"`, diffusion maps with spectral landmarks,
 `f32` classic MDS, `f32` PCA initialisation and every `f64` run on an
 approximate kNN backend.
 
-- Linear algebra runs in `f64`. `compute_largest_eigenpairs_lanczos`,
-  `compute_smallest_eigenpairs_lanczos`, `eigendecompose`, `randomised_svd` and
-  `sparse_randomised_svd` return `f64`, and `randomised_svd` and
+- Linear algebra runs in `f64`: the Lanczos functions, `eigendecompose`,
+  `randomised_svd` and `sparse_randomised_svd` return it, `randomised_svd` and
   `compute_landmark_embedding` take it.
-- `run_ann_search` searches in `f32` on every CPU backend bar `"exhaustive"`,
-  which stays in `T` for ground truth. Distances come back as `T`.
+- `run_ann_search` searches in `f32` on every CPU backend bar `"exhaustive"`.
 - PaCMAP follows the reference.
   - `learning_rate` defaults to `1.0` (was `0.01`), `ann_type` to `"ivf"` (was
     `"nndescent"`).
-  - Near pairs are the best `n_near` of an `n_near + 50` wide search by locally
-    scaled distance. A precomputed graph needs at least `n_near` neighbours and
-    should be `n_near + 50` wide.
-  - Mid-near pairs are the second closest of six random points. Further pairs
-    exclude the near pairs.
-  - PCA initialisation is the PC scores times `range` (`None` means `0.01`), so
-    the ratio between components survives.
-  - The Adam epsilon is no longer scaled by the bias correction.
+  - Near, mid-near and further pairs are sampled as in the reference. A precomputed
+    graph should be `n_near + 50` wide and needs at least `n_near`.
+  - PCA initialisation is the PC scores times `range` (`None` means `0.01`).
   - `PacmapParams` drops `mn_candidate_start` and `mn_candidate_end`,
     `construct_pacmap_pairs` takes the data and a metric, and
     `NotEnoughNeighbours` carries `n_near`.
 - PHATE follows the reference.
-  - `n_landmarks` defaults to `PHATE_DEFAULT_LANDMARKS` (2048), was `None`.
-  - `ann_type` defaults to `"ivf"` (was `"nndescent"`).
-  - The kNN search is `6k + 5` wide (`phate_search_width`), and neighbours past
-    `k` join the kernel while their affinity clears `thresh`. Build a
-    precomputed graph that wide.
-  - The kernel has a unit diagonal, and the landmark operator sums the kernel,
-    not `P`.
-  - A zero entry of `P^t` has log potential `-ln(1e-7)`, not `0`.
-  - SGD-MDS runs 300 iterations below 1000 points, 500 below 5000, 800 otherwise.
+  - `n_landmarks` defaults to 2048 (was `None`), `ann_type` to `"ivf"` (was
+    `"nndescent"`).
+  - The kNN search is `6k + 5` wide (`phate_search_width`). Build a precomputed
+    graph that wide.
+  - Kernel diagonal, landmark operator, log potential of zero entries and the
+    SGD-MDS iterations match the original.
 - Renames: `ann_params` is `nn_params` (`PhateParams`, `DiffusionMapsParams`),
   `randomised_init` is `randomised` (t-SNE family, `Fa2Params`), `optimiser_type`
   is `optimiser` (`PacmapParams`), `umap_graph_params` is `graph_params` (UMAP
   family, `ParametricUmapParams`), `parse_initilisation` is
   `parse_initialisation`, `SpareMatrixMustBeSquare` is `SparseMatrixMustBeSquare`
   and `PHATE_DEFAULT_N_SVD` is `LANDMARK_DEFAULT_N_SVD`.
-- Diffusion maps use `LANDMARK_DEFAULT_N_SVD` too: spectral landmarks with
-  `n_svd = None` take 100 singular vectors, was 10.
-- Parametric UMAP has one default curve, fitted to `DEFAULT_MIN_DIST` (0.5) and
-  `DEFAULT_SPREAD` as for UMAP. It was `a = 1.5, b = 0.9` in
-  `TrainParametricParams::default_2d` and `min_dist = 0.1` in
-  `ParametricUmapParams::new_default_2d`.
-- UMAP, densMAP, ForceAtlas2, parametric UMAP, their GPU variants and
-  `construct_*_graph` helpers cut a precomputed kNN graph wider than `k` to `k`,
-  with a warning on stderr. They used every neighbour given.
-- Errors, not panics: Manhattan distance in PHATE and landmark diffusion maps
-  (`MetricNotSupported`), `"fft"` and `"fft_3k"` without `fft_tsne`
-  (`TsneOptimiserNeedsFft`).
-- One verbosity grammar. Level 1 prints `Running <name> on <n> samples ...`,
-  timed stages, epochs every 50 and `... finished <name> in`. Level 2 adds
-  parameters, landmark selection, kNN internals and the GPU UMAP gradient norm.
-  Unknown-parameter warnings go to stderr. `train_parametric_umap` takes
-  `Verbosity`, not `bool`.
-- `"sgd"` applies an edge's negative samples as one step and takes `x^b` from
-  a lookup table.
+- Diffusion maps with spectral landmarks and `n_svd = None` take 100 singular
+  vectors, was 10.
+- Parametric UMAP defaults to `min_dist` 0.5, as UMAP.
+- UMAP, densMAP, ForceAtlas2 and parametric UMAP cut a precomputed graph wider
+  than `k` to `k`, with a warning. They used every neighbour given.
+- Errors, not panics: Manhattan distance in PHATE and landmark diffusion maps,
+  `"fft"` and `"fft_3k"` without `fft_tsne`.
+- `train_parametric_umap` takes `Verbosity`, not `bool`. Unknown-parameter
+  warnings go to stderr.
 - `ManifoldsFloat` requires `AtomicFloat`. Only matters if you implement it
   yourself.
 
 **Features**
 
-- `phate_gpu`: PHATE with the kNN search and, for spectral landmarks, the
-  randomised SVD and k-means on a cubecl device, in `f32`.
-- `landmark_method = "spectral_mlx"` for `phate` and `phate_gpu`: the landmark
-  SVD and k-means on MLX, in `f32`. Both backends draw the CPU sketch, so the
-  singular vectors match the CPU up to `f32` rounding.
-- `PhateLandmarks::build_with_backend` and `SpectralBackend`. `build` stays on
-  the CPU.
-- `"sgd_parallel"` (`optimise_embedding_sgd_parallel`): `"sgd"` run lock-free
-  over all threads. Not reproducible run to run.
+- `phate_gpu`: PHATE with the kNN search and the spectral landmark selection on
+  the device.
+- `landmark_method = "spectral_mlx"` for `phate` and `phate_gpu`.
+- `PhateLandmarks::build_with_backend` and `SpectralBackend`.
+- `"sgd_parallel"`: lock-free `"sgd"`. Not reproducible run to run.
+- Faster `"sgd"`, PHATE, and scattered reads in SGD, parallel Adam, FFT t-SNE and
+  den-SNE.
 
-**Performance**
+**Fixes**
 
-- PHATE powers the landmark operator as a dense matrix (`dense_matrix_power`,
-  `PhateLandmarks::power_dense`). The sparse randomised SVD uses Cholesky QR for
-  all but the last power iteration.
-- `"sgd"` is about 2.4x faster.
-- Software prefetch on aarch64 and x86_64 for scattered reads: SGD and parallel Adam
-  negative samples, FFT t-SNE charge spreading, den-SNE attraction.
-
-**Bug fixes**
-
-- PCA initialisation centres and decomposes in `f64`. In `f32` it collapsed large
-  layouts onto a few points.
-- PaCMAP no longer compresses the layout. Mid-near pairs were kNN slots 4 to 8,
-  so already near pairs.
-- Spectral landmark selection works at scale: seven power iterations on the
-  symmetrically normalised kernel, was two on the raw one.
-- PHATE honours `n_svd` and, with landmarks, `mds_iter`.
-- PHATE drops empty landmarks instead of keeping them as zero rows.
+- `f32` PCA initialisation no longer collapses large layouts.
+- PaCMAP no longer compresses the layout.
+- Spectral landmark selection works at scale.
+- PHATE honours `n_svd` and, with landmarks, `mds_iter`, and drops empty
+  landmarks.
 
 ## 0.8.0
 
 **Breaking changes**
 
-- Spectral init, PHATE and diffusion maps give different coordinates than
-  0.7.x at the same seed (new eigensolver). Still bit-identical per seed.
-- New `ManifoldsError::TooManyVertices` and `TooManyEdges` variants.
-- `ann-search-rs` 0.12.0. NN-Descent (CPU, wgpu, MLX) builds the kNN graph
-  directly, no index and no query. Dropped from `NearestNeighbourParams`:
-  `diversify_prob`, `ef_budget`, `extract_knn`. Dropped from
-  `NearestNeighbourParamsGpu`: `k`, `beam_width`, `max_beam_iters`,
+- Spectral init, PHATE and diffusion maps have a new eigensolver. Different
+  coordinates at the same seed.
+- kNN defaults follow `k`: `"ivf"` for the t-SNE family (`"ivf_gpu"` on the GPU),
+  `"nndescent"` for the rest. Different embeddings at the same seed.
+- ann-search-rs 0.12.0. NN-Descent returns the graph it builds. Dropped from
+  `NearestNeighbourParams`: `diversify_prob`, `ef_budget`, `extract_knn`. Dropped
+  from `NearestNeighbourParamsGpu`: `k`, `beam_width`, `max_beam_iters`,
   `n_entry_points`, `extract_knn`.
-- kNN defaults follow `k`: `"nndescent"` for UMAP, densMAP, PHATE, PaCMAP,
-  diffusion maps, ForceAtlas2 and parametric UMAP; `"ivf"` for tSNE, densNE
-  and DREAMS; `"ivf_gpu"` for GPU tSNE. Different embeddings at the same seed.
+- New `ManifoldsError::TooManyVertices` and `TooManyEdges`.
 - `Verbosity` is now the `ann-search-rs` one, re-exported from the prelude.
-  Level 1 also prints the kNN build and query, level 2 the index internals.
 
-**Performance**
+**Features**
 
-- Spectral init uses about half the memory on connected graphs and a quarter
-  on disconnected ones.
-- Lanczos is now thick-restarted with a bounded basis (Wu & Simon, 2000).
-  `lanczos_thick_restart` and `LanczosParams` are public.
-- UMAP optimisers use 25-40% less memory. Parallel Adam is ~5% slower.
-- Leaner tSNE optimisers and graph symmetrisation. Same embeddings per seed.
+- `lanczos_thick_restart` and `LanczosParams` are public.
+- Less memory for spectral init, UMAP and t-SNE. Same t-SNE embeddings per seed.
 
 ## 0.7.3
 
@@ -412,330 +320,61 @@ approximate kNN backend.
 
 - `TsneOptimParams` has a new `max_depth` field.
 
-## 0.5.4
-
-**Features**
-
-- `ann-search-rs` 0.9.1 with improved k-means and Accelerate on macOS.
-
-## 0.5.3
-
-**Features**
-
-- Three-kernel FFT t-SNE, on CPU and GPU.
-
-## 0.5.2
-
-**Features**
-
-- Faster FFT t-SNE.
-
-## 0.5.1
-
-**Features**
-
-- ForceAtlas2 via `forceatlas2()` and `forceatlas2_from_graph()`.
-
-**Breaking changes**
-
-- `bh_tree`: `Node::count` is now `Node::mass`, and `BarnesHutTree::rebuild()`
-  takes an extra `masses` argument.
-
-## 0.5.0
-
-**Features**
-
-- `ann-search-rs` bumped to recent major version.
-
-## 0.4.1
-
-**Features**
-
-- avx2 and avx512 properly enabled from `ann-search-rs = "0.8.3"` without any
-  compile flags.
-
-## 0.4.0
-
-**Features**
-
-- Speed improvements taken from `ann-search-rs = "0.8.0"`
-- The NNDescent (GPU and CPU) have now the options to directly extract the kNN
-  graph without any beam search. This is faster, but can yield a slightly worse
-  graph. Think Recall ~ 0.98 vs Recall ~ 0.99/1.00 compared against exhaustive
-  query.
-
-**Breaking changes**
-
-- The Euclidean distance used to return squared Euclidean. This has now been
-  changed it the kNN backends will automatically transform the squared L2
-  distance to L2.
-
-## 0.3.15
-
-**Feature**
-
-- Faster UMAP, tSNE and PHATE graph generation.
-
-## 0.3.14
-
-**Feature:**
-
-- Version bump to the latest `ann-search-rs` with faster GPU-acceleration for
-  the vector searches.
-
-## 0.3.13
-
-**Feature:**
-
-- GPU pieces now depend on `cubecl-utils-rs` which unifies all of the cubecl
-  utilties scattered across different crates.
-- GPU-accelerated Adam optimiser for Umap is also updated to now use that one.
-
-## 0.3.12
-
-**Feature:**
-
-- Improved spectral initialisation via better layout and parallelisation in
-  some parts.
-- Improved GPU-accelerated Adam optimiser for even faster UMAP performance.
-
-## 0.3.11
-
-**Feature:**
-
-- Implementations of dens-map and dens-sne, density-preserving versions of
-  UMAP and tSNE, see [Narayan et al.](https://www.nature.com/articles/s41587-020-00801-7)
-
-## 0.3.10
-
-**Feature:**
-
-- Version update on `ann-search-rs` to profit from faster GPU-acceleration.
-
-## 0.3.9
-
-**Fix:**
-
-- Version bump to latest `ann-search-rs` that will ensure that the IVF indices
-  do return the expected k neighbours and will query more lists.
-
-## 0.3.8
-
-**Fix:**
-
-- The forwarding of parameters was not behaving for the NNDescent wrapper. This
-  is fixed now.
-
-## 0.3.7
-
-**Features:**
-
-- Performance improvements for BH and FFT-accelerate tSNE.
-
-## 0.3.6
-
-**Fix:**
-
-- Incorrect PacMAP implementation: gradients were wrongly calculated and one of
-  of the parameters was wrongly propagated. This has been fixed now.
-
-## 0.3.5
-
-**Features:**
-
-- GPU-accelerated Adam optimiser for UMAP.
-- GPU-accelerated kNN searches pass through `fp32` forced to avoid issues with
-  wgpu not supporting `fp64`.
-
-## 0.3.4
-
-**Features:**
-
-- Serialisation added to the trained parametric UMAP model.
-
-## 0.3.3
-
-**Fix:**
-
-- Version bump to the latest `ann-search-rs` (to version `"0.4.3"`) to avoid the
-  weird bug between wgpu <> metal affecting the CAGRA approximate nearest
-  neighbour search.
-
-## 0.3.2
-
-**Features:**
-
-- Added the option for late exaggeration to tSNE to keep structure on data sets
-  with large N.
-
-**Fix:**
-
-- Numerical stability problems for very large data sets with tSNE when the input
-  is `fp32`. It now casts to `fp64` independent at specific points to avoid
-  collapsing embeddings (at least to some extent. Larger data sets should use
-  `fp64` generally speaking.)
-
-## 0.3.1
-
-**Features:**
-
-- Breaking change in terms of how the verbosity parameter is supplied (`usize`
-  with options `0`, `1` or `2`, instead of a `bool`) given more finegrained
-  control over verbosity.
-- Reduced number of k means clustering iterations for the landmark approach ->
-  approximation anyways and exact centroids are not needed here.
-- Pull in the fixes for GPU-based methods when dimensionality is very high.
-- More errors over panics.
-
-## 0.3.0
-
-**Features:**
-
-- Version updates for `ann-search-rs` and better errors across the board
-- Better default LR based on a heuristic. and optional late exaggeration rate
-  for tSNE.
-- Updated interfaces for the parameters which breaks old interfaces, but is more
-  Rust idiomatic.
-- Better spectral initialisation on disconnected graphs, akin to the
-  scikit-learn approach.
-
-## 0.2.4
-
-**Features:**
-
-- Version bump on `burn`.
-- Removed unnecessary warning from tSNE.
-
-## 0.2.3
-
-**Features:**
-
-- Version bump on `ann-search-rs`.
-
-## 0.2.2
-
-**Features:**
-
-- Fixed the broken `gpu` feature flag and modified CI/CD to spot this earlier
-
-## 0.2.1
-
-(Yanked - broken `gpu` feature)
-
-**Features:**
-
-- Diffusion maps added.
-- Better error handling added.
-
-## 0.2.0
-
-**Features:**
-
-- GPU-accelerated kNN searches available -> supporting a GPU-accelerated version
-  of UMAP and tSNE.
-- Added KmKnn nearest neighbour search as a default.
-
-## 0.1.15
-
-**Features:**
-
-- Fix: IVF approximate nearest neighbour search can actually be used now.
-
-## 0.1.14
-
-**Features:**
-
-- Version bump to latest version of `ann-search-rs`
-
-## 0.1.13
-
-**Features:**
-
-- Faster parametric UMAP implementation with less data shuffling between CPU
-  and GPU.
-
-## 0.1.12
-
-**Features:**
-
-- Version bump of `ann-search-rs` that has faster Annoy and IVF.
-
-## 0.1.11
-
-**Fix:**
-
-- Version bump of `ann-search-rs` to an unyanked version.
-
-## 0.1.10
-
-*(Yanked due to version problem with `ann-search-rs -> enforced MiMalloc as
-allocator without the user having a choice.)*
-
-**Features:**
-
-- IVF index added
-- Version bump of `ann-search-rs` to take advantage of faster kNN searches
-  for various indices.
-
-## 0.1.9
-
-**Features:**
-
-- PaCMAP implemented
-
-## 0.1.8
-
-**Features:**
-
-- PHATE implemented
-- Improvements on the UMAP optimisers to be even faster
-- Improvements on the tSNE optimisers to be even faster
-
-## 0.1.7
-
-**Features:**
-
-NA
-
-**Fixes:**
-
-- Hotfix from ann-search-rs with avx512 instructions
-
-## 0.1.6
-
-**Features:**
-
-- Function can take pre-computed kNN graphs
-
-## 0.1.5
-
-**Features:**
-
-- Function can take pre-computed kNN graphs
-
-## 0.1.4
-
-**Features:**
-
-- Parametric UMAP added
-
-## 0.1.3
-
-**Features:**
-
-- tSNE added (FFT and BH versions)
-- Fixes to the optimisers
-
-## 0.1.2
-
-<span style="color:red">Yanked!</span>
-
-## 0.1.1
-
-**Features:**
-
-- Initial UMAP with SGD
-
-## 0.1.0
-
-<span style="color:red">Yanked!</span>
+## 0.5.x
+
+- **0.5.4**: ann-search-rs 0.9.1, with improved k-means and Accelerate on macOS.
+- **0.5.3**: three-kernel FFT t-SNE, on CPU and GPU.
+- **0.5.2**: faster FFT t-SNE.
+- **0.5.1**: ForceAtlas2. Breaking: `Node::count` is now `Node::mass`, and
+  `BarnesHutTree::rebuild()` takes an extra `masses` argument.
+- **0.5.0**: ann-search-rs major version bump.
+
+## 0.4.x
+
+- **0.4.1**: AVX2 and AVX-512 without compile flags, from ann-search-rs 0.8.3.
+- **0.4.0**: ann-search-rs 0.8.0. NN-Descent can return its graph without a beam
+  search. Breaking: Euclidean kNN distances are L2, not squared L2.
+
+## 0.3.x
+
+- **0.3.15**: faster UMAP, t-SNE and PHATE graph generation.
+- **0.3.14**, **0.3.10**: faster GPU kNN searches from ann-search-rs.
+- **0.3.13**: GPU code uses `cubecl-utils-rs`.
+- **0.3.12**: better spectral initialisation, faster GPU Adam.
+- **0.3.11**: densMAP and den-SNE, after
+  [Narayan et al.](https://www.nature.com/articles/s41587-020-00801-7)
+- **0.3.9**: fix, IVF returns the expected `k` neighbours.
+- **0.3.8**: fix, parameters reach NN-Descent.
+- **0.3.7**: faster Barnes-Hut and FFT t-SNE.
+- **0.3.6**: fix, PaCMAP had wrong gradients and a wrongly passed parameter.
+- **0.3.5**: GPU Adam for UMAP. GPU kNN searches run in `f32`.
+- **0.3.4**: trained parametric UMAP models serialise.
+- **0.3.3**: ann-search-rs 0.4.3, which fixes the CAGRA search on Metal.
+- **0.3.2**: late exaggeration for t-SNE. Fix: `f32` t-SNE is stable on very large
+  data.
+- **0.3.1**: more errors over panics. Breaking: verbosity is a `usize` (`0`, `1`,
+  `2`), not a `bool`.
+- **0.3.0**: new default t-SNE learning rate, better spectral initialisation on
+  disconnected graphs. Breaking: reworked parameter structs.
+
+## 0.2.x
+
+- **0.2.4**, **0.2.3**: `burn` and ann-search-rs bumps.
+- **0.2.2**: fix, the `gpu` feature builds.
+- **0.2.1** (yanked, broken `gpu` feature): diffusion maps.
+- **0.2.0**: GPU kNN for UMAP and t-SNE. KmKNN added, as the default.
+
+## 0.1.x
+
+- **0.1.15**: fix, the IVF search is usable.
+- **0.1.14**, **0.1.12**, **0.1.11**: ann-search-rs bumps.
+- **0.1.13**: faster parametric UMAP.
+- **0.1.10** (yanked, enforced MiMalloc): IVF index.
+- **0.1.9**: PaCMAP.
+- **0.1.8**: PHATE, faster UMAP and t-SNE optimisers.
+- **0.1.7**: AVX-512 hotfix from ann-search-rs.
+- **0.1.6**, **0.1.5**: precomputed kNN graphs.
+- **0.1.4**: parametric UMAP.
+- **0.1.3**: t-SNE, Barnes-Hut and FFT.
+- **0.1.1**: first UMAP, with SGD.
+- **0.1.2**, **0.1.0**: yanked.
