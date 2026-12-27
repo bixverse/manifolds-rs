@@ -97,7 +97,7 @@ def test_gpu_defaults_match_the_core(
     default. Feeding both the same graph makes the optimiser the only moving
     part, and that half is deterministic.
 
-    The cost is that this variant no longer covers the `NeighbourParamsGpu`
+    The cost is that this variant does not cover the `NeighbourParamsGpu`
     defaults or the GPU `ann` strings, only the ones the optimiser reads.
     """
     ind = np.ascontiguousarray(knn[0])

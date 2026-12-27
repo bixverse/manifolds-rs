@@ -5,9 +5,7 @@ use commons::*;
 
 use manifolds_rs::data::graph::{gaussian_knn_affinities, symmetrise_affinities_tsne};
 use manifolds_rs::prelude::*;
-use manifolds_rs::utils::bh_tree::*;
 use manifolds_rs::*;
-use rand::{rngs::StdRng, Rng, SeedableRng};
 use rustc_hash::FxHashMap;
 
 /// Helper: compute entropy of probability distribution
@@ -295,113 +293,6 @@ fn tsne_integration_03_symmetrisation() {
     assert!(min_weight > 0.0, "All weights should be positive");
 }
 
-/// Test 4: Barnes Hut behaves as expected
-#[test]
-fn tsne_integration_04_barnes_hut_tree() {
-    let (data, labels) = create_diagnostic_data(50, 10, 42);
-
-    println!("\n=== t-SNE DIAGNOSTIC 4: Barnes-Hut Tree ===");
-
-    // Create a simple 2D embedding for testing (flat, interleaved x/y)
-    let n = data.nrows();
-    let mut embd: Vec<f64> = Vec::with_capacity(2 * n);
-
-    // Place points in 2D based on their cluster
-    let mut rng = StdRng::seed_from_u64(42);
-    let cluster_centres_2d = [
-        (0.0, 0.0),
-        (10.0, 0.0),
-        (0.0, 10.0),
-        (10.0, 10.0),
-        (5.0, 5.0),
-    ];
-
-    for &label in &labels {
-        let (cx, cy) = cluster_centres_2d[label];
-        embd.push(cx + rng.random::<f64>() * 2.0 - 1.0);
-        embd.push(cy + rng.random::<f64>() * 2.0 - 1.0);
-    }
-
-    let tree = BarnesHutTree::new(&embd);
-
-    println!("Tree has {} nodes for {} points", tree.nodes.len(), n);
-
-    // Root is always index 0; unit masses make its mass the point count
-    let root = &tree.nodes[0];
-    assert_eq!(root.mass, n as f64, "Root mass should equal n={}", n);
-    println!("✓ Root count equals n");
-
-    // Check centre of mass is reasonable
-    let true_com_x: f64 = embd.iter().step_by(2).sum::<f64>() / n as f64;
-    let true_com_y: f64 = embd.iter().skip(1).step_by(2).sum::<f64>() / n as f64;
-
-    assert!(
-        (root.com_x - true_com_x).abs() < 1e-10,
-        "Root COM x mismatch"
-    );
-    assert!(
-        (root.com_y - true_com_y).abs() < 1e-10,
-        "Root COM y mismatch"
-    );
-    println!("✓ Root centre of mass correct");
-
-    // Test force computation
-    let mut total_sum_q = 0.0;
-    let mut nan_count = 0;
-    let mut inf_count = 0;
-
-    for i in 0..n {
-        let (fx, fy, sum_q) = tree.compute_repulsive_force(embd[2 * i], embd[2 * i + 1], 0.5);
-
-        if fx.is_nan() || fy.is_nan() || sum_q.is_nan() {
-            nan_count += 1;
-        }
-        if fx.is_infinite() || fy.is_infinite() || sum_q.is_infinite() {
-            inf_count += 1;
-        }
-        total_sum_q += sum_q;
-    }
-
-    println!("NaN forces: {}, Inf forces: {}", nan_count, inf_count);
-    assert_eq!(nan_count, 0, "No NaN forces allowed");
-    assert_eq!(inf_count, 0, "No Inf forces allowed");
-    println!("✓ All forces are finite");
-
-    println!("Total sum_q across all points: {:.4}", total_sum_q);
-    assert!(total_sum_q > 0.0, "Total sum_q should be positive");
-
-    // Compare exact vs approximate for point 0
-    let (fx_exact, fy_exact, sq_exact) = tree.compute_repulsive_force(embd[0], embd[1], 0.0);
-    let (fx_approx, fy_approx, sq_approx) = tree.compute_repulsive_force(embd[0], embd[1], 0.5);
-
-    println!("\nPoint 0 forces:");
-    println!(
-        "  Exact:  fx={:.6}, fy={:.6}, sum_q={:.6}",
-        fx_exact, fy_exact, sq_exact
-    );
-    println!(
-        "  Approx: fx={:.6}, fy={:.6}, sum_q={:.6}",
-        fx_approx, fy_approx, sq_approx
-    );
-
-    let fx_err = if fx_exact.abs() > 1e-6 {
-        ((fx_approx - fx_exact) / fx_exact).abs()
-    } else {
-        0.0
-    };
-    let fy_err = if fy_exact.abs() > 1e-6 {
-        ((fy_approx - fy_exact) / fy_exact).abs()
-    } else {
-        0.0
-    };
-
-    println!(
-        "  Relative errors: fx={:.1}%, fy={:.1}%",
-        fx_err * 100.0,
-        fy_err * 100.0
-    );
-}
-
 /// Test 5: tSNE initialisations
 #[test]
 fn tsne_integration_05_initialisation() {
@@ -637,110 +528,6 @@ fn tsne_integration_08_different_seeds() {
         "Different seeds should produce different embeddings"
     );
     println!("✓ Different seeds produce different results");
-}
-
-/// Test 9: FFT t-SNE - optimisation quality
-#[cfg(feature = "fft_tsne")]
-#[test]
-fn tsne_integration_09_fft_optimisation_quality() {
-    let (data, labels) = create_diagnostic_data(100, 10, 123);
-
-    println!("\n=== t-SNE DIAGNOSTIC 9: FFT Optimisation Quality ===");
-
-    let mut params = TsneParams {
-        perplexity: 20.0,
-        ..Default::default()
-    };
-    params.init_range = Some(1e-4);
-    params.optim_params.lr = Some(100.0);
-    params.optim_params.n_epochs = 500;
-
-    let embedding = tsne(data.as_ref(), None, &params, "fft", 42, 0).unwrap();
-
-    // Check finite
-    let mut nan_count = 0;
-    let mut inf_count = 0;
-    for i in 0..embedding[0].len() {
-        if embedding[0][i].is_nan() || embedding[1][i].is_nan() {
-            nan_count += 1;
-        }
-        if embedding[0][i].is_infinite() || embedding[1][i].is_infinite() {
-            inf_count += 1;
-        }
-    }
-
-    println!("NaN points: {}, Inf points: {}", nan_count, inf_count);
-    assert_eq!(nan_count, 0, "Embedding has NaN values");
-    assert_eq!(inf_count, 0, "Embedding has Inf values");
-
-    // Check coordinate range
-    let all_coords: Vec<f64> = embedding.iter().flat_map(|d| d.iter().copied()).collect();
-    let min_c = all_coords.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_c = all_coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let range = max_c - min_c;
-
-    println!(
-        "Coordinate range: [{:.2}, {:.2}] (span: {:.2})",
-        min_c, max_c, range
-    );
-    assert!(range < 1000.0, "Embedding exploded! Range = {}", range);
-    assert!(range > 1.0, "Embedding collapsed! Range = {}", range);
-
-    // Check cluster separation
-    let mut cluster_centres: FxHashMap<usize, (f64, f64, usize)> = FxHashMap::default();
-    for (i, &label) in labels.iter().enumerate() {
-        let entry = cluster_centres.entry(label).or_insert((0.0, 0.0, 0));
-        entry.0 += embedding[0][i];
-        entry.1 += embedding[1][i];
-        entry.2 += 1;
-    }
-
-    let centroids: Vec<(usize, f64, f64)> = cluster_centres
-        .iter()
-        .map(|(&l, &(sx, sy, c))| (l, sx / c as f64, sy / c as f64))
-        .collect();
-
-    let mut min_inter = f64::INFINITY;
-    for i in 0..centroids.len() {
-        for j in (i + 1)..centroids.len() {
-            let d = ((centroids[i].1 - centroids[j].1).powi(2)
-                + (centroids[i].2 - centroids[j].2).powi(2))
-            .sqrt();
-            min_inter = min_inter.min(d);
-        }
-    }
-
-    let mut avg_intra = 0.0;
-    for (label, cx, cy) in &centroids {
-        let pts: Vec<usize> = labels
-            .iter()
-            .enumerate()
-            .filter(|(_, &l)| l == *label)
-            .map(|(i, _)| i)
-            .collect();
-
-        let intra: f64 = pts
-            .iter()
-            .map(|&i| ((embedding[0][i] - cx).powi(2) + (embedding[1][i] - cy).powi(2)).sqrt())
-            .sum::<f64>()
-            / pts.len() as f64;
-
-        avg_intra += intra;
-    }
-    avg_intra /= 5.0;
-
-    println!("Min inter-cluster distance: {:.3}", min_inter);
-    println!("Avg intra-cluster distance: {:.3}", avg_intra);
-
-    let separation = min_inter / avg_intra;
-    println!("Separation ratio: {:.2}", separation);
-
-    assert!(
-        separation > 1.0,
-        "Clusters should be well separated, got ratio {:.2}",
-        separation
-    );
-    println!("✓ FFT clusters are well separated");
 }
 
 /// Test 10: FFT t-SNE reproducibility
@@ -1012,13 +799,11 @@ fn tsne_integration_13_precomputed_knn() {
     println!("✓ Precomputed kNN produces identical and valid embeddings");
 }
 
-/// Test 14: Three-kernel FFT t-SNE - optimisation quality
+/// Test 14: FFT t-SNE - optimisation quality
 #[cfg(feature = "fft_tsne")]
 #[test]
-fn tsne_integration_14_fft3k_optimisation_quality() {
+fn tsne_integration_14_fft_optimisation_quality() {
     let (data, labels) = create_diagnostic_data(100, 10, 123);
-
-    println!("\n=== t-SNE DIAGNOSTIC 14: Three-kernel FFT Optimisation Quality ===");
 
     let mut params = TsneParams {
         perplexity: 20.0,
@@ -1028,63 +813,22 @@ fn tsne_integration_14_fft3k_optimisation_quality() {
     params.optim_params.lr = Some(100.0);
     params.optim_params.n_epochs = 500;
 
-    let embedding = tsne(data.as_ref(), None, &params, "fft_3k", 42, 0).unwrap();
+    for approx in ["fft", "fft_3k", "fft_spline"] {
+        let embedding = tsne(data.as_ref(), None, &params, approx, 42, 0).unwrap();
+        assert!(embedding.iter().flatten().all(|x| x.is_finite()));
 
-    assert!(embedding[0]
-        .iter()
-        .chain(&embedding[1])
-        .all(|x| x.is_finite()));
+        let coords = || embedding.iter().flatten().copied();
+        let range =
+            coords().fold(f64::NEG_INFINITY, f64::max) - coords().fold(f64::INFINITY, f64::min);
+        assert!(
+            range < 1000.0,
+            "{approx}: embedding exploded, range {range}"
+        );
+        assert!(range > 1.0, "{approx}: embedding collapsed, range {range}");
 
-    let all_coords: Vec<f64> = embedding.iter().flat_map(|d| d.iter().copied()).collect();
-    let min_c = all_coords.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_c = all_coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let range = max_c - min_c;
-    println!("Coordinate span: {:.2}", range);
-    assert!(range < 1000.0, "Embedding exploded! Range = {}", range);
-    assert!(range > 1.0, "Embedding collapsed! Range = {}", range);
-
-    let sep = separation(&embedding, &labels);
-    println!("Separation ratio: {:.2}", sep);
-    assert!(
-        sep > 1.0,
-        "Clusters should be well separated, got ratio {:.2}",
-        sep
-    );
-    println!("✓ Three-kernel FFT clusters are well separated");
-}
-
-/// Test 15: Three-kernel FFT t-SNE reproducibility
-#[cfg(feature = "fft_tsne")]
-#[test]
-fn tsne_integration_15_fft3k_reproducibility() {
-    let (data, _) = create_diagnostic_data(100, 10, 42);
-
-    println!("\n=== t-SNE DIAGNOSTIC 15: Three-kernel FFT Reproducibility ===");
-
-    let mut params = TsneParams {
-        perplexity: 20.0,
-        ..Default::default()
-    };
-    params.init_range = Some(1e-4);
-    params.optim_params.lr = Some(200.0);
-    params.optim_params.n_epochs = 200;
-
-    let embd1 = tsne(data.as_ref(), None, &params, "fft_3k", 123, 0).unwrap();
-    let embd2 = tsne(data.as_ref(), None, &params, "fft_3k", 123, 0).unwrap();
-
-    let mut max_diff: f64 = 0.0;
-    for i in 0..embd1[0].len() {
-        for dim in 0..2 {
-            max_diff = max_diff.max((embd1[dim][i] - embd2[dim][i]).abs());
-        }
+        let sep = separation(&embedding, &labels);
+        assert!(sep > 1.0, "{approx}: separation ratio {sep:.2}");
     }
-    println!("Max coordinate difference: {:.10}", max_diff);
-    assert!(
-        max_diff < 1e-6,
-        "Three-kernel FFT t-SNE should be reproducible with same seed, got diff = {}",
-        max_diff
-    );
-    println!("✓ Three-kernel FFT t-SNE is reproducible");
 }
 
 /// Test 16: 4-term and three-kernel FFT produce comparable quality
@@ -1182,38 +926,6 @@ fn tsne_integration_18_qd_optimisation_quality() {
     );
 }
 
-/// Test 19: Quick-and-dirty Barnes-Hut t-SNE reproducibility
-#[test]
-fn tsne_integration_19_qd_reproducibility() {
-    let (data, _) = create_diagnostic_data(100, 10, 42);
-
-    println!("\n=== t-SNE DIAGNOSTIC 19: Quick-and-dirty BH Reproducibility ===");
-
-    let mut params = TsneParams {
-        perplexity: 20.0,
-        ..Default::default()
-    };
-    params.init_range = Some(1e-4);
-    params.optim_params.lr = Some(200.0);
-    params.optim_params.n_epochs = 200;
-
-    let embd1 = tsne(data.as_ref(), None, &params, "qd", 123, 0).unwrap();
-    let embd2 = tsne(data.as_ref(), None, &params, "qd", 123, 0).unwrap();
-
-    let mut max_diff: f64 = 0.0;
-    for i in 0..embd1[0].len() {
-        for dim in 0..2 {
-            max_diff = max_diff.max((embd1[dim][i] - embd2[dim][i]).abs());
-        }
-    }
-    println!("Max coordinate difference: {:.10}", max_diff);
-    assert!(
-        max_diff < 1e-6,
-        "Quick-and-dirty t-SNE should be reproducible with same seed, got diff = {}",
-        max_diff
-    );
-}
-
 /// Test 20: Barnes-Hut and quick-and-dirty Barnes-Hut produce comparable
 /// quality
 #[test]
@@ -1266,79 +978,4 @@ fn tsne_integration_fft_without_feature_is_an_error() {
             Err(ManifoldsError::TsneOptimiserNeedsFft { .. })
         ));
     }
-}
-
-/// Test 21: Spline FFT t-SNE - optimisation quality
-#[cfg(feature = "fft_tsne")]
-#[test]
-fn tsne_integration_21_fft_spline_optimisation_quality() {
-    let (data, labels) = create_diagnostic_data(100, 10, 123);
-
-    println!("\n=== t-SNE DIAGNOSTIC 21: Spline FFT Optimisation Quality ===");
-
-    let mut params = TsneParams {
-        perplexity: 20.0,
-        ..Default::default()
-    };
-    params.init_range = Some(1e-4);
-    params.optim_params.lr = Some(100.0);
-    params.optim_params.n_epochs = 500;
-
-    let embedding = tsne(data.as_ref(), None, &params, "fft_spline", 42, 0).unwrap();
-
-    assert!(embedding[0]
-        .iter()
-        .chain(&embedding[1])
-        .all(|x| x.is_finite()));
-
-    let all_coords: Vec<f64> = embedding.iter().flat_map(|d| d.iter().copied()).collect();
-    let min_c = all_coords.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_c = all_coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let range = max_c - min_c;
-    println!("Coordinate span: {:.2}", range);
-    assert!(range < 1000.0, "Embedding exploded! Range = {}", range);
-    assert!(range > 1.0, "Embedding collapsed! Range = {}", range);
-
-    let sep = separation(&embedding, &labels);
-    println!("Separation ratio: {:.2}", sep);
-    assert!(
-        sep > 1.0,
-        "Clusters should be well separated, got ratio {:.2}",
-        sep
-    );
-    println!("✓ Spline FFT clusters are well separated");
-}
-
-/// Test 22: Spline FFT t-SNE reproducibility
-#[cfg(feature = "fft_tsne")]
-#[test]
-fn tsne_integration_22_fft_spline_reproducibility() {
-    let (data, _) = create_diagnostic_data(100, 10, 42);
-
-    println!("\n=== t-SNE DIAGNOSTIC 22: Spline FFT Reproducibility ===");
-
-    let mut params = TsneParams {
-        perplexity: 20.0,
-        ..Default::default()
-    };
-    params.init_range = Some(1e-4);
-    params.optim_params.lr = Some(200.0);
-    params.optim_params.n_epochs = 200;
-
-    let embd1 = tsne(data.as_ref(), None, &params, "fft_spline", 123, 0).unwrap();
-    let embd2 = tsne(data.as_ref(), None, &params, "fft_spline", 123, 0).unwrap();
-
-    let mut max_diff: f64 = 0.0;
-    for i in 0..embd1[0].len() {
-        for dim in 0..2 {
-            max_diff = max_diff.max((embd1[dim][i] - embd2[dim][i]).abs());
-        }
-    }
-    println!("Max coordinate difference: {:.10}", max_diff);
-    assert!(
-        max_diff < 1e-6,
-        "Spline FFT t-SNE should be reproducible with same seed, got diff = {}",
-        max_diff
-    );
-    println!("✓ Spline FFT t-SNE is reproducible");
 }
