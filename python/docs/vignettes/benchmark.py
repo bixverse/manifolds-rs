@@ -12,14 +12,11 @@
 # cores and 64 GB. Expect different ratios on yours.
 
 # %%
+import math
+
 import matplotlib.pyplot as plt
 import polars as pl
-
-pl.Config.set_tbl_rows(40)
-pl.Config.set_tbl_cols(20)
-pl.Config.set_tbl_hide_column_data_types(True)
-pl.Config.set_tbl_hide_dataframe_shape(True)
-pl.Config.set_fmt_str_lengths(60)
+from great_tables import GT, loc, style
 
 KEYS = ["dataset", "size", "method", "seed"]
 
@@ -61,6 +58,48 @@ def value(dataset: str, size: int, method: str, column: str) -> float | None:
         pl.col("method") == method,
     )
     return hit[column].item() if hit.height else None
+
+
+def table(df: pl.DataFrame, name: str, *, grouped: bool = True) -> GT:
+    """A table that takes its colours from the page, ours in bold if grouped."""
+    gt = GT(
+        df,
+        id=name,
+        rowname_col="Version" if grouped else "Method",
+        groupname_col="Method" if grouped else None,
+    )
+    if grouped:
+        ours = pl.col("Version").str.starts_with("manifolds-rs")
+        gt = gt.tab_style(
+            style.text(weight="bold"), [loc.stub(ours), loc.body(rows=ours)]
+        )
+    return (
+        gt.sub_missing(missing_text="")
+        .tab_options(
+            row_group_as_column=grouped,
+            table_background_color="transparent",
+            table_font_names="inherit",
+            table_font_size="13px",
+            data_row_padding="4px",
+        )
+        .opt_css(
+            f"#{name} table, #{name} table * {{ color: inherit !important; "
+            "border-color: rgba(128, 128, 128, 0.35) !important; "
+            "white-space: nowrap; } "
+            f"#{name} .gt_col_heading {{ white-space: normal !important; }}"
+        )
+    )
+
+
+def shade(gt: GT, df: pl.DataFrame, columns: list[str]) -> GT:
+    """Shade speed-ups in blue, on a log scale that is full at 40x."""
+    for column in columns:
+        for row, ratio in enumerate(df[column]):
+            if ratio is not None and ratio > 1:
+                alpha = 0.45 * min(math.log(ratio) / math.log(40), 1)
+                fill = style.fill(f"rgba(37, 125, 224, {alpha:.2f})")
+                gt = gt.tab_style(fill, loc.body(column, [row]))
+    return gt
 
 
 # %% [markdown]
@@ -144,10 +183,10 @@ cold = (
 def fresh(size: int, method: str) -> float | None:
     """Median seconds of a fresh session, `None` where it did not run."""
     hit = cold.filter(pl.col("size") == size, pl.col("method") == method)
-    return round(hit["seconds"].item(), 1) if hit.height else None
+    return hit["seconds"].item() if hit.height else None
 
 
-pl.DataFrame(
+fresh_sessions = pl.DataFrame(
     [
         {"Method": family, "Version": label}
         | {f"{n // 1000}k": fresh(n, method) for n in SIZES}
@@ -155,6 +194,11 @@ pl.DataFrame(
         for method, label in zip(methods, STYLES, strict=True)
         if method is not None and not label.endswith("GPU")
     ]
+)
+(
+    table(fresh_sessions, "fresh-sessions")
+    .tab_spanner("Seconds, by number of cells", ["10k", "50k", "100k", "500k"])
+    .fmt_number(["10k", "50k", "100k", "500k"], decimals=1)
 )
 
 # %% [markdown]
@@ -188,13 +232,19 @@ for family, methods in FAMILIES.items():
             {
                 "Method": family,
                 "Version": label,
-                "Seconds": round(seconds, 1),
-                "Speed-up": f"{base / seconds:.1f}x",
-                "CPU seconds": round(value("mouse", 500_000, method, "cpu_seconds")),
-                "Memory (GB)": round(value("mouse", 500_000, method, "memory_gb"), 1),
+                "Seconds": seconds,
+                "Speed-up": None if method == methods[0] else base / seconds,
+                "CPU seconds": value("mouse", 500_000, method, "cpu_seconds"),
+                "Memory (GB)": value("mouse", 500_000, method, "memory_gb"),
             }
         )
-pl.DataFrame(rows)
+resources = pl.DataFrame(rows)
+(
+    shade(table(resources, "resources"), resources, ["Speed-up"])
+    .fmt_number(["Seconds", "Memory (GB)"], decimals=1)
+    .fmt_number("Speed-up", decimals=1, pattern="{x}x")
+    .fmt_number("CPU seconds", decimals=0)
+)
 
 # %% [markdown]
 # The speed isn't only threading. We burn fewer CPU seconds than the reference in
@@ -228,16 +278,20 @@ def against_reference(column: str, *, speed_up: bool) -> pl.DataFrame:
         for title, (dataset, size) in OTHERS.items():
             theirs = value(dataset, size, reference, column)
             mine = value(dataset, size, own, column)
-            ratio = theirs / mine if speed_up else mine / theirs
-            row[title] = f"{ratio:.1f}x" if speed_up else f"{ratio:.2f}x"
+            row[title] = theirs / mine if speed_up else mine / theirs
         rows.append(row)
     return pl.DataFrame(rows)
 
 
-against_reference("seconds", speed_up=True)
+speed_ups = against_reference("seconds", speed_up=True)
+shade(table(speed_ups, "speed-ups", grouped=False), speed_ups, list(OTHERS)).fmt_number(
+    list(OTHERS), decimals=1, pattern="{x}x"
+)
 
 # %%
-against_reference("memory_gb", speed_up=False)
+table(
+    against_reference("memory_gb", speed_up=False), "memory", grouped=False
+).fmt_number(list(OTHERS), decimals=2, pattern="{x}x")
 
 # %% [markdown]
 # ## Are the embeddings any good?
@@ -254,41 +308,96 @@ against_reference("memory_gb", speed_up=False)
 # - **Global**: the Spearman correlation of a million pairwise distances before
 #   and after.
 
+#
+# Up is better in both panels. On the left so is right, on the right so is left.
+# A line joins the versions of one method. Neighbours kept and seconds are on log axes.
+
 # %%
+# Reference, ours on the CPU, ours on the GPU, then the label offsets in points: on
+# the left from our CPU version, on the right from the fastest version.
 QUALITY = {
-    "umap-learn": "umap-learn",
-    "UMAP": "UMAP",
-    "UMAP GPU": "UMAPGpu",
-    "umap-learn v06": "umap-learn, 0.6 Adam",
-    "UMAP v06": "UMAP, 0.6 Adam",
-    "UMAP v06 GPU": "UMAPGpu, 0.6 Adam",
-    "anchor UMAP": "AnchorUMAP",
-    "anchor UMAP GPU": "AnchorUMAPGpu",
-    "openTSNE FFT": "openTSNE, FFT",
-    "t-SNE": "TSNE, FFT",
-    "t-SNE GPU": "TSNEGpu",
-    "DREAMS": "DREAMS",
-    "DREAMS GPU": "DREAMSGpu",
-    "anchor t-SNE": "AnchorTSNE",
-    "anchor t-SNE GPU": "AnchorTSNEGpu",
-    "pacmap PaCMAP": "pacmap, PaCMAP",
-    "PaCMAP": "PaCMAP",
-    "pacmap LocalMAP": "pacmap, LocalMAP",
-    "LocalMAP": "LocalMAP",
-    "NCVis": "NCVis",
+    "UMAP": ("umap-learn", "UMAP", "UMAP GPU", (0, -17), (-8, -3)),
+    "UMAP, 0.6 Adam": ("umap-learn v06", "UMAP v06", "UMAP v06 GPU", (0, -25), (-8, 0)),
+    "Anchor UMAP": (None, "anchor UMAP", "anchor UMAP GPU", (0, 10), (-8, -6)),
+    "t-SNE, FFT": ("openTSNE FFT", "t-SNE", "t-SNE GPU", (0, -17), (-8, 0)),
+    "Anchor t-SNE": (None, "anchor t-SNE", "anchor t-SNE GPU", (0, 10), (-8, -6)),
+    "DREAMS": (None, "DREAMS", "DREAMS GPU", (0, 10), (-8, -3)),
+    "PaCMAP": ("pacmap PaCMAP", "PaCMAP", None, (0, -17), (-8, -3)),
+    "LocalMAP": ("pacmap LocalMAP", "LocalMAP", None, (0, 10), (-8, 3)),
+    "NCVis": (None, "NCVis", None, (0, 10), (-8, -3)),
 }
 
-pl.DataFrame(
+fig, axes = plt.subplots(1, 2, figsize=(11, 6), sharey=True)
+for ax, column, panel in zip(
+    axes, ("distance_spearman", "seconds"), (3, 4), strict=True
+):
+    for family, spec in QUALITY.items():
+        points = [
+            (
+                value("mouse", 500_000, method, column),
+                value("mouse", 500_000, method, "knn_preservation"),
+                look,
+            )
+            for method, look in zip(spec[:3], STYLES.values(), strict=True)
+            if method is not None
+        ]
+        ax.plot([x for x, _, _ in points], [y for _, y, _ in points], color="#b8b8b8")
+        for x, y, (colour, marker) in points:
+            ax.scatter(x, y, s=62, color=colour, marker=marker, ec="white", zorder=3)
+        on_left = column == "distance_spearman"
+        own = value("mouse", 500_000, spec[1], column)
+        ax.annotate(
+            family,
+            next(p[:2] for p in points if p[0] == own) if on_left else min(points)[:2],
+            xytext=spec[panel],
+            textcoords="offset points",
+            ha="center" if on_left else "right",
+            color="#444444",
+            fontsize=9,
+        )
+    ax.set_yscale("log")
+    ax.set_ylim(0.026, 0.19)
+    ax.set_yticks([0.03, 0.05, 0.1, 0.15], ["0.03", "0.05", "0.10", "0.15"])
+    ax.minorticks_off()
+    ax.grid(color="#e6e6e6", lw=0.8)
+    ax.set_axisbelow(True)
+    ax.spines[["top", "right"]].set_visible(False)
+axes[0].set(xlabel="Global", ylabel="Neighbours kept", xlim=(0.48, 0.9))
+axes[0].set_title("Local against global structure", loc="left", fontsize=11)
+axes[1].set(xlabel="Seconds", xscale="log", xlim=(1, 300))
+axes[1].set_xticks([1, 3, 10, 30, 100], ["1", "3", "10", "30", "100"])
+axes[1].set_title("Local structure against run time", loc="left", fontsize=11)
+axes[1].minorticks_off()
+handles = [
+    plt.Line2D([], [], color=c, marker=m, lw=0, ms=7, label=label)
+    for label, (c, m) in STYLES.items()
+]
+fig.legend(handles=handles, loc="upper center", ncols=3, frameon=False)
+fig.tight_layout(rect=(0, 0, 1, 0.94))
+
+# %% [markdown]
+# The same numbers, with the distance score:
+
+# %%
+quality = pl.DataFrame(
     [
         {
-            "Method": title,
-            "Seconds": round(value("mouse", 500_000, m, "seconds"), 1),
-            "Neighbours kept": round(value("mouse", 500_000, m, "knn_preservation"), 3),
-            "Distance score": round(value("mouse", 500_000, m, "distance_score"), 3),
-            "Global": round(value("mouse", 500_000, m, "distance_spearman"), 3),
+            "Method": family,
+            "Version": label,
+            "Seconds": value("mouse", 500_000, method, "seconds"),
+            "Neighbours kept": value("mouse", 500_000, method, "knn_preservation"),
+            "Distance score": value("mouse", 500_000, method, "distance_score"),
+            "Global": value("mouse", 500_000, method, "distance_spearman"),
         }
-        for m, title in QUALITY.items()
+        for family, spec in QUALITY.items()
+        for method, label in zip(spec[:3], STYLES, strict=True)
+        if method is not None
     ]
+)
+(
+    table(quality, "quality")
+    .fmt_number("Seconds", decimals=1)
+    .fmt_number(["Neighbours kept", "Distance score", "Global"], decimals=3)
 )
 
 # %% [markdown]
