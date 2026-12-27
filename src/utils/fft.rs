@@ -109,7 +109,7 @@ impl<T: FftFloat> FftPlans<T> {
     /// ### Returns
     ///
     /// Number of complex values.
-    fn scratch_len(&self) -> usize {
+    pub(crate) fn scratch_len(&self) -> usize {
         self.r2c
             .get_scratch_len()
             .max(self.c2r.get_scratch_len())
@@ -126,7 +126,12 @@ impl<T: FftFloat> FftPlans<T> {
     /// * `output` - Half spectrum, length `n_fft / 2 + 1`
     /// * `scratch` - At least [`FftPlans::scratch_len`]
     #[inline]
-    fn r2c(&self, input: &mut [T], output: &mut [Complex<T>], scratch: &mut [Complex<T>]) {
+    pub(crate) fn r2c(
+        &self,
+        input: &mut [T],
+        output: &mut [Complex<T>],
+        scratch: &mut [Complex<T>],
+    ) {
         self.r2c
             .process_with_scratch(input, output, scratch)
             .expect("r2c buffer lengths fixed at lane creation");
@@ -144,7 +149,12 @@ impl<T: FftFloat> FftPlans<T> {
     /// * `output` - Real row, length `n_fft`
     /// * `scratch` - At least [`FftPlans::scratch_len`]
     #[inline]
-    fn c2r(&self, input: &mut [Complex<T>], output: &mut [T], scratch: &mut [Complex<T>]) {
+    pub(crate) fn c2r(
+        &self,
+        input: &mut [Complex<T>],
+        output: &mut [T],
+        scratch: &mut [Complex<T>],
+    ) {
         let last = input.len() - 1;
         input[0].im = T::zero();
         input[last].im = T::zero();
@@ -170,7 +180,7 @@ impl<T: FftFloat> FftPlans<T> {
 ///
 /// Spectrum in column-major `[k][u]` layout, `k < n_fft / 2 + 1`,
 /// `u < n_fft`, multiplied by `norm`.
-fn r2c_2d_transposed<T: FftFloat>(
+pub(crate) fn r2c_2d_transposed<T: FftFloat>(
     real: &[T],
     n_fft: usize,
     plans: &FftPlans<T>,
@@ -980,13 +990,17 @@ pub fn n_body_fft_2d<T: FftFloat>(
 /// Pre-computed spectra of the three kernels `q`, `q^2 dx`, `q^2 dy` with
 /// `q = 1 / (1 + |d|^2)` and `d` the target-minus-source offset.
 ///
-/// Convolving a unit charge grid with these gives `Z_i` and the repulsive
-/// force components directly, so nothing is reconstructed from absolute
-/// coordinates and nothing cancels.
+/// Convolving a unit charge grid with the last two gives the repulsive force
+/// components directly, so nothing is reconstructed from absolute coordinates
+/// and nothing cancels. `Z` needs `q` only as a quadratic form in the charges,
+/// which is a sum over the spectrum rather than a third inverse transform.
 pub struct FftKernels3k<T: FftFloat> {
-    /// Spectra for `[q, q^2 dx, q^2 dy]`, each column-major `[k][u]`,
-    /// pre-scaled by `1 / n_fft^2`
-    pub spectra: [Vec<Complex<T>>; 3],
+    /// Real spectrum of `q` centred on offset zero, column-major `[k][u]`,
+    /// pre-scaled by `1 / n_fft^2`. Empty when `Z` is not needed
+    pub z_spectrum: Vec<T>,
+    /// Spectra for `[q^2 dx, q^2 dy]`, each column-major `[k][u]`, pre-scaled
+    /// by `1 / n_fft^2`
+    pub spectra: [Vec<Complex<T>>; 2],
 }
 
 impl<T: FftFloat> FftKernels3k<T> {
@@ -1000,13 +1014,76 @@ impl<T: FftFloat> FftKernels3k<T> {
     ///
     /// The three spectra.
     pub fn new(grid: &FftGrid<T>) -> Self {
+        let [q, fx, fy] = kernel_spectra(grid, |q_x, q_y| {
+            let q = T::one() / (T::one() + q_x * q_x + q_y * q_y);
+            [q, q * q * q_x, q * q * q_y]
+        });
         Self {
-            spectra: kernel_spectra(grid, |q_x, q_y| {
-                let q = T::one() / (T::one() + q_x * q_x + q_y * q_y);
-                [q, q * q * q_x, q * q * q_y]
-            }),
+            z_spectrum: centred_spectrum(&q, grid.n_fft, grid.global_x_coords.len()),
+            spectra: [fx, fy],
         }
     }
+}
+
+/// Undo the offset of an even kernel's spectrum from [`kernel_spectra`].
+///
+/// The kernels are stored with offset zero at node `(m, m)`, a phase of
+/// `exp(-2 pi i m (u + k) / n_fft)`. Without it the spectrum of an even kernel
+/// is real.
+///
+/// ### Params
+///
+/// * `spec` - Spectrum, column-major `[k][u]`
+/// * `n_fft` - FFT length per axis
+/// * `m` - Grid nodes per axis
+///
+/// ### Returns
+///
+/// The real spectrum, same layout.
+fn centred_spectrum<T: FftFloat>(spec: &[Complex<T>], n_fft: usize, m: usize) -> Vec<T> {
+    let phases: Vec<Complex<T>> = (0..n_fft)
+        .map(|j| {
+            let angle = std::f64::consts::TAU * ((m * j) % n_fft) as f64 / n_fft as f64;
+            Complex::new(
+                T::from_f64(angle.cos()).unwrap(),
+                T::from_f64(angle.sin()).unwrap(),
+            )
+        })
+        .collect();
+
+    let mut out = vec![T::zero(); spec.len()];
+    out.par_chunks_mut(n_fft)
+        .zip(spec.par_chunks(n_fft))
+        .enumerate()
+        .for_each(|(k, (out, col))| {
+            for (u, (o, &v)) in out.iter_mut().zip(col).enumerate() {
+                let phase = phases[(u + k) % n_fft];
+                *o = v.re * phase.re - v.im * phase.im;
+            }
+        });
+    out
+}
+
+/// One column's share of `sum |w_hat|^2 q_hat`, accumulated in `f64`.
+///
+/// ### Params
+///
+/// * `charges` - Charge spectrum along the column
+/// * `kernel` - Real kernel spectrum along the column
+///
+/// ### Returns
+///
+/// The sum over the column.
+#[inline]
+fn spectral_energy<T: FftFloat>(charges: &[Complex<T>], kernel: &[T]) -> f64 {
+    let mut acc = [0.0f64; 4];
+    for (c, k) in charges.chunks(4).zip(kernel.chunks(4)) {
+        for ((a, w), &q) in acc.iter_mut().zip(c).zip(k) {
+            let term = (w.re * w.re + w.im * w.im) * q;
+            *a += term.to_f64().expect("floats convert to f64");
+        }
+    }
+    acc.iter().sum()
 }
 
 /// Spectra of `K` translation-invariant kernels on a grid's node offsets.
@@ -1098,7 +1175,7 @@ pub struct FftWorkspace3k<T: FftFloat> {
     y_weights: Vec<T>,
     /// Unit-charge grid, length `m^2`
     w: Vec<T>,
-    /// Convolved grids, kernel-minor, length `3 m^2`
+    /// Convolved grids, kernel-minor, length `2 m^2`
     y_tilde: Vec<T>,
     /// Counting-sort bucket starts over box rows
     row_starts: Vec<u32>,
@@ -1135,10 +1212,11 @@ impl<T: FftFloat> FftWorkspace3k<T> {
 
 /// Repulsion via three kernels against a unit charge grid.
 ///
-/// Returns, per point, `Z_i = sum_j q_ij` (self term included),
-/// `sum_j q_ij^2 (x_i - x_j)` and `sum_j q_ij^2 (y_i - y_j)`. One forward
-/// transform of the charge grid feeds three kernel multiplies and inverse
-/// transforms.
+/// Writes, per point, `sum_j q_ij^2 (x_i - x_j)` and `sum_j q_ij^2 (y_i - y_j)`.
+/// One forward transform of the charge grid feeds two kernel multiplies and
+/// inverse transforms. By Parseval, `Z = w^T Q w` over the charge grid `w` is
+/// a sum over the charge spectrum, equal up to rounding to interpolating
+/// `sum_j q_ij` at every point and adding up.
 ///
 /// ### Params
 ///
@@ -1147,7 +1225,12 @@ impl<T: FftFloat> FftWorkspace3k<T> {
 /// * `grid` - FFT grid
 /// * `kernels` - Spectra built from the same grid
 /// * `ws` - Workspace built with the grid's `n_fft`
-/// * `out` - Output, length `3 n_points`, `[z, fx, fy]` per point
+/// * `out` - Output, length `2 n_points`, `[fx, fy]` per point
+///
+/// ### Returns
+///
+/// `Z = sum_ij q_ij`, self terms included; zero if `kernels.z_spectrum` is
+/// empty.
 pub fn n_body_fft_2d_3k<T: FftFloat>(
     xs: &[T],
     ys: &[T],
@@ -1155,7 +1238,7 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
     kernels: &FftKernels3k<T>,
     ws: &mut FftWorkspace3k<T>,
     out: &mut [T],
-) {
+) -> f64 {
     let n_points = xs.len();
     let n_interp = grid.n_interp_points;
     let n_boxes = grid.n_boxes_per_dim;
@@ -1164,7 +1247,7 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
     let n_half = n_fft / 2 + 1;
 
     assert_eq!(ws.n_fft, grid.n_fft, "Workspace n_fft does not match grid");
-    assert_eq!(out.len(), n_points * 3, "Output buffer size mismatch");
+    assert_eq!(out.len(), n_points * 2, "Output buffer size mismatch");
 
     if ws.box_data.len() != n_points {
         ws.box_data.resize(n_points, ((0, 0), T::zero(), T::zero()));
@@ -1174,11 +1257,11 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
     }
     if ws.w.len() != m * m {
         ws.w.resize(m * m, T::zero());
-        ws.y_tilde.resize(3 * m * m, T::zero());
+        ws.y_tilde.resize(2 * m * m, T::zero());
         ws.spec_rows
             .resize(m * n_half, Complex::new(T::zero(), T::zero()));
         ws.spec_cols
-            .resize(3 * n_half * m, Complex::new(T::zero(), T::zero()));
+            .resize(2 * n_half * m, Complex::new(T::zero(), T::zero()));
     }
     if ws.lanes.is_empty() {
         let plans = FftPlans::new(n_fft);
@@ -1281,13 +1364,14 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
 
     // per column: one forward c2c, then per kernel a multiply and backward
     // c2c, keeping the lower half
-    {
+    let z_cols: Vec<f64> = {
         let spec_rows = &ws.spec_rows;
         let spectra = &kernels.spectra;
+        let z_spectrum = &kernels.z_spectrum;
         ws.spec_cols
-            .par_chunks_mut(3 * m)
+            .par_chunks_mut(2 * m)
             .enumerate()
-            .for_each(|(k, out_col)| {
+            .map(|(k, out_col)| {
                 let mut guard = lock_lane(lanes);
                 let lane = &mut *guard;
                 for r in 0..m {
@@ -1300,9 +1384,17 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
                     &mut lane.scratch,
                 );
 
+                let z = if z_spectrum.is_empty() {
+                    0.0
+                } else {
+                    // the half spectrum stands in for its mirror image too
+                    let weight = if k == 0 || k == n_half - 1 { 1.0 } else { 2.0 };
+                    weight * spectral_energy(&lane.col_b, &z_spectrum[k * n_fft..(k + 1) * n_fft])
+                };
+
                 // col_a is rewritten per kernel; the out-of-place inverse
                 // clobbers its input, never col_b
-                for t in 0..3 {
+                for t in 0..2 {
                     let kern = &spectra[t][k * n_fft..(k + 1) * n_fft];
                     for ((a, &b), &kv) in lane.col_a.iter_mut().zip(&lane.col_b).zip(kern) {
                         *a = b * kv;
@@ -1314,26 +1406,28 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
                     );
                     out_col[t * m..(t + 1) * m].copy_from_slice(&lane.col_c[m..2 * m]);
                 }
-            });
-    }
+                z
+            })
+            .collect()
+    };
 
     // inverse c2r over the kept rows, kernel-minor compact output
     {
         let spec_cols = &ws.spec_cols;
         ws.y_tilde
-            .par_chunks_mut(3 * m)
+            .par_chunks_mut(2 * m)
             .enumerate()
             .for_each(|(gy, row_out)| {
                 let mut guard = lock_lane(lanes);
                 let lane = &mut *guard;
-                for t in 0..3 {
+                for t in 0..2 {
                     for k in 0..n_half {
-                        lane.row_spec[k] = spec_cols[(k * 3 + t) * m + gy];
+                        lane.row_spec[k] = spec_cols[(k * 2 + t) * m + gy];
                     }
                     lane.plans
                         .c2r(&mut lane.row_spec, &mut lane.row_out, &mut lane.scratch);
                     for gx in 0..m {
-                        row_out[gx * 3 + t] = lane.row_out[m + gx];
+                        row_out[gx * 2 + t] = lane.row_out[m + gx];
                     }
                 }
             });
@@ -1345,8 +1439,8 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
         let x_weights = &ws.x_weights;
         let y_weights = &ws.y_weights;
         let y_tilde = &ws.y_tilde;
-        out.par_chunks_mut(3).enumerate().for_each(|(i, o)| {
-            let (mut z, mut fx, mut fy) = (T::zero(), T::zero(), T::zero());
+        out.par_chunks_mut(2).enumerate().for_each(|(i, o)| {
+            let (mut fx, mut fy) = (T::zero(), T::zero());
             let ((box_y, box_x), _, _) = box_data[i];
             let wi = i * n_interp;
             for iy in 0..n_interp {
@@ -1355,17 +1449,18 @@ pub fn n_body_fft_2d_3k<T: FftFloat>(
                 for ix in 0..n_interp {
                     let gx = box_x * n_interp + ix;
                     let wt = wy * x_weights[wi + ix];
-                    let g = (gy * m + gx) * 3;
-                    z = z + wt * y_tilde[g];
-                    fx = fx + wt * y_tilde[g + 1];
-                    fy = fy + wt * y_tilde[g + 2];
+                    let g = (gy * m + gx) * 2;
+                    fx = fx + wt * y_tilde[g];
+                    fy = fy + wt * y_tilde[g + 1];
                 }
             }
-            o[0] = z;
-            o[1] = fx;
-            o[2] = fy;
+            o[0] = fx;
+            o[1] = fy;
         });
     }
+
+    // summed in column order, so Z does not depend on the thread count
+    z_cols.iter().sum()
 }
 
 ///////////
@@ -1687,10 +1782,8 @@ mod tests {
         let mut ws = FftWorkspace3k::new(grid.n_fft);
         let xs: Vec<f64> = embd.iter().map(|p| p[0]).collect();
         let ys: Vec<f64> = embd.iter().map(|p| p[1]).collect();
-        let mut out = vec![0.0; n * 3];
-        n_body_fft_2d_3k(&xs, &ys, &grid, &kernels, &mut ws, &mut out);
-
-        let z: f64 = (0..n).map(|i| out[i * 3]).sum::<f64>() - n as f64;
+        let mut out = vec![0.0; n * 2];
+        let z = n_body_fft_2d_3k(&xs, &ys, &grid, &kernels, &mut ws, &mut out) - n as f64;
         let z_rel_err = (z - direct_z).abs() / direct_z.abs();
         assert!(
             z_rel_err < 0.05,
@@ -1698,8 +1791,8 @@ mod tests {
         );
 
         for i in 0..n {
-            let fx = out[i * 3 + 1] / z;
-            let fy = out[i * 3 + 2] / z;
+            let fx = out[i * 2] / z;
+            let fy = out[i * 2 + 1] / z;
             let force_mag = (direct_fx[i].powi(2) + direct_fy[i].powi(2))
                 .sqrt()
                 .max(1e-10);
@@ -1748,9 +1841,8 @@ mod tests {
 
         let kernels = FftKernels3k::new(&grid);
         let mut ws3 = FftWorkspace3k::new(grid.n_fft);
-        let mut out = vec![0.0; n * 3];
-        n_body_fft_2d_3k(&xs, &ys, &grid, &kernels, &mut ws3, &mut out);
-        let z3: f64 = (0..n).map(|i| out[i * 3]).sum::<f64>() - n as f64;
+        let mut out = vec![0.0; n * 2];
+        let z3 = n_body_fft_2d_3k(&xs, &ys, &grid, &kernels, &mut ws3, &mut out) - n as f64;
 
         assert!((z3 - z4).abs() / z4 < 1e-2, "Z: 3-kernel {z3}, 4-term {z4}");
 
@@ -1758,7 +1850,7 @@ mod tests {
         for i in 0..n {
             let f4x = xs[i] * pot[i * 4] - pot[i * 4 + 1];
             let f4y = ys[i] * pot[i * 4] - pot[i * 4 + 2];
-            num += (out[i * 3 + 1] - f4x).powi(2) + (out[i * 3 + 2] - f4y).powi(2);
+            num += (out[i * 2] - f4x).powi(2) + (out[i * 2 + 1] - f4y).powi(2);
             den += f4x * f4x + f4y * f4y;
         }
         let rel_rms = (num / den).sqrt();
@@ -1766,6 +1858,31 @@ mod tests {
             rel_rms < 0.05,
             "Force relative RMS between formulations: {rel_rms}"
         );
+    }
+
+    #[test]
+    fn test_3k_spectral_z_matches_interpolated() {
+        let xs: Vec<f64> = (0..200).map(|i| (i as f64 * 0.7).sin() * 9.0).collect();
+        let ys: Vec<f64> = (0..200).map(|i| (i as f64 * 1.3).cos() * 9.0).collect();
+        // 2m = 126 and 150 pad to 128 and 192: both a slight and a wide shift
+        for n_boxes in [21, 25] {
+            let mut grid = FftGrid::<f64>::new_geometry(-10.0, 10.0, n_boxes, 3);
+            let mut ws3 = FftWorkspace3k::new(grid.n_fft);
+            let mut out = vec![0.0; 400];
+            let kernels = FftKernels3k::new(&grid);
+            let z = n_body_fft_2d_3k(&xs, &ys, &grid, &kernels, &mut ws3, &mut out);
+
+            let [q] = kernel_spectra(&grid, |dx, dy| [1.0 / (1.0 + dx * dx + dy * dy)]);
+            grid.fft_kernel = q;
+            let mut ws = FftWorkspace::new(grid.n_fft);
+            let mut pot = vec![0.0; 200];
+            n_body_fft_2d(&xs, &ys, &[1.0; 200], 1, &grid, &mut ws, &mut pot);
+            let interpolated: f64 = pot.iter().sum();
+            assert!(
+                (z - interpolated).abs() < 1e-9 * interpolated,
+                "{z} vs {interpolated}"
+            );
+        }
     }
 
     #[test]

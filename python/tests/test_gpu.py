@@ -162,18 +162,20 @@ def test_gpu_and_cpu_umap_agree_on_a_shared_graph(X32: np.ndarray) -> None:
     assert np.corrcoef(cpu_d, gpu_d)[0, 1] > 0.7
 
 
-def test_fft_3k_gpu_separates_clusters(
+@pytest.mark.parametrize("approx", ["fft_3k_gpu", "fft_spline_gpu"])
+def test_fft_gpu_separates_clusters(
+    approx: str,
     clustered: tuple[np.ndarray, np.ndarray],
 ) -> None:
-    """The device-resident optimiser, past early exaggeration."""
+    """The device-resident optimisers, past early exaggeration."""
     X, labels = clustered
-    embedding = mf.TSNEGpu(n_epochs=300, approx="fft_3k_gpu").fit_transform(X)
+    embedding = mf.TSNEGpu(n_epochs=300, approx=approx).fit_transform(X)
     assert np.isfinite(embedding).all()
     assert separation(embedding, labels) > 1.0
 
 
 @pytest.mark.parametrize("name", ["TSNEGpu", "DREAMSGpu"])
-@pytest.mark.parametrize("approx", ["fft", "fft_3k"])
+@pytest.mark.parametrize("approx", ["fft", "fft_3k", "fft_spline"])
 def test_gpu_knn_with_cpu_fft_optimiser(
     name: str, approx: str, X32: np.ndarray
 ) -> None:

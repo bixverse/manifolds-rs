@@ -340,6 +340,7 @@ impl Kernels {
                 "manifolds_ibumap_count",
                 &["pos", "gu", "fp"],
                 &["box_count"],
+                "",
                 COUNT_SOURCE,
             ),
             grid: MetalKernel::new(

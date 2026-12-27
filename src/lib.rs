@@ -989,7 +989,8 @@ where
 /// * `params` - t-SNE parameters controlling algorithm behaviour
 /// * `approx_type` - Type of approximation to use for repulsive forces.
 ///   Options: `"barnes_hut" | "bh"`, `"bh_qd" | "qd"`, `"fft"`,
-///   `"fft_3k" | "3-kernel"`, and with the `mlx` feature `"fft_3k_mlx"`
+///   `"fft_3k" | "3-kernel"`, `"fft_spline"`, and with the `mlx` feature
+///   `"fft_3k_mlx"` and `"fft_spline_mlx"`
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -1003,8 +1004,8 @@ where
 /// ### Errors
 ///
 /// [`ManifoldsError::IncorrectDim`] if `n_dim` is not 2 and
-/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for `"fft_3k_gpu"`, which only
-/// [`tsne_gpu`] can run. Without the `fft_tsne` feature, `"fft"` and `"fft_3k"`
+/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for the `_gpu` optimisers, which only
+/// `tsne_gpu` can run. Without the `fft_tsne` feature, `"fft"` and `"fft_3k"`
 /// return [`ManifoldsError::TsneOptimiserNeedsFft`].
 ///
 /// ### References
@@ -1054,7 +1055,8 @@ where
 /// * `data` - Input data matrix (samples × features)
 /// * `precomputed_knn` - Precomputed k-nearest neighbours and distances
 /// * `params` - t-SNE parameters
-/// * `approx_type` - `"barnes_hut" | "bh"`, `"fft"` or `"fft_3k" | "3-kernel"`
+/// * `approx_type` - `"barnes_hut" | "bh"`, `"fft"`, `"fft_3k" | "3-kernel"` or
+///   `"fft_spline"`
 /// * `dens_params` - Density knobs for den-SNE, or `None` for plain t-SNE
 /// * `dreams_lambda` - DREAMS regularisation strength, or `None` for no
 ///   regulariser. When set, the embedding is initialised from the reference
@@ -1264,7 +1266,24 @@ where
                 verbose,
             )?;
         }
-        TsneOpt::Fft3KernelGpu => {
+        #[cfg(feature = "fft_tsne")]
+        TsneOpt::FftSpline => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dens_state.as_ref(),
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
+        TsneOpt::Fft3KernelGpu | TsneOpt::FftSplineGpu => {
             return Err(ManifoldsError::TsneOptimiserNeedsGpu {
                 name: approx_type.to_string(),
             });
@@ -1283,6 +1302,27 @@ where
                 );
             }
             optimise_fft3k_tsne_mlx(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
+        #[cfg(mlx_available)]
+        TsneOpt::FftSplineMlx => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::DensityNotSupported {
+                    name: approx_type.to_string(),
+                });
+            }
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via MLX spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne_mlx(
                 &mut embd,
                 &params.optim_params,
                 &graph,
@@ -1342,7 +1382,8 @@ where
 /// * `params` - t-SNE parameters controlling algorithm behaviour
 /// * `approx_type` - Type of approximation to use for repulsive forces.
 ///   Options: `"barnes_hut" | "bh"`, `"bh_qd" | "qd"`, and with the `mlx`
-///   feature `"fft_3k_mlx"`. `"fft"` and `"fft_3k"` need `fft_tsne`.
+///   feature `"fft_3k_mlx"` and `"fft_spline_mlx"`. `"fft"`, `"fft_3k"` and
+///   `"fft_spline"` need `fft_tsne`.
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -1356,8 +1397,8 @@ where
 /// ### Errors
 ///
 /// [`ManifoldsError::IncorrectDim`] if `n_dim` is not 2 and
-/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for `"fft_3k_gpu"`, which only
-/// [`tsne_gpu`] can run. Without the `fft_tsne` feature, `"fft"` and `"fft_3k"`
+/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for the `_gpu` optimisers, which only
+/// `tsne_gpu` can run. Without the `fft_tsne` feature, `"fft"` and `"fft_3k"`
 /// return [`ManifoldsError::TsneOptimiserNeedsFft`].
 ///
 /// ### References
@@ -1584,12 +1625,12 @@ where
             );
         }
         #[cfg(not(feature = "fft_tsne"))]
-        TsneOpt::Fft | TsneOpt::Fft3Kernel => {
+        TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline => {
             return Err(ManifoldsError::TsneOptimiserNeedsFft {
                 name: approx_type.to_string(),
             });
         }
-        TsneOpt::Fft3KernelGpu => {
+        TsneOpt::Fft3KernelGpu | TsneOpt::FftSplineGpu => {
             return Err(ManifoldsError::TsneOptimiserNeedsGpu {
                 name: approx_type.to_string(),
             });
@@ -1608,6 +1649,27 @@ where
                 );
             }
             optimise_fft3k_tsne_mlx(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
+        #[cfg(mlx_available)]
+        TsneOpt::FftSplineMlx => {
+            if dens_state.is_some() {
+                return Err(ManifoldsError::DensityNotSupported {
+                    name: approx_type.to_string(),
+                });
+            }
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via MLX spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne_mlx(
                 &mut embd,
                 &params.optim_params,
                 &graph,
@@ -1900,7 +1962,7 @@ where
 /// * `params` - den-SNE parameters
 /// * `approx_type` - Type of approximation to use for repulsive forces.
 ///   Options: `"barnes_hut" | "bh"`, `"bh_qd" | "qd"`, `"fft"`,
-///   `"fft_3k" | "3-kernel"`
+///   `"fft_3k" | "3-kernel"`, `"fft_spline"`
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -2138,8 +2200,8 @@ where
 /// * `params` - DREAMS parameters
 /// * `approx_type` - Type of approximation to use for repulsive forces.
 ///   Options: `"barnes_hut" | "bh"`, `"bh_qd" | "qd"`, with the `fft_tsne`
-///   feature `"fft"`, `"fft_3k" | "3-kernel"`, and with the `mlx` feature
-///   `"fft_3k_mlx"`
+///   feature `"fft"`, `"fft_3k" | "3-kernel"`, `"fft_spline"`, and with the
+///   `mlx` feature `"fft_3k_mlx"` and `"fft_spline_mlx"`
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -2229,8 +2291,8 @@ where
 /// * `params` - DREAMS parameters
 /// * `approx_type` - Type of approximation to use for repulsive forces.
 ///   Options: `"barnes_hut" | "bh"`, `"bh_qd" | "qd"`, with the `fft_tsne`
-///   feature `"fft"`, `"fft_3k" | "3-kernel"`, and with the `mlx` feature
-///   `"fft_3k_mlx"`
+///   feature `"fft"`, `"fft_3k" | "3-kernel"`, `"fft_spline"`, and with the
+///   `mlx` feature `"fft_3k_mlx"` and `"fft_spline_mlx"`
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -6505,7 +6567,8 @@ where
 /// Run t-SNE with GPU-accelerated nearest neighbour search (FFT build)
 ///
 /// Identical to `tsne` except the kNN graph is constructed on the GPU. The
-/// optimiser stays on the CPU unless `approx_type` is `"fft_3k_gpu"`.
+/// optimiser stays on the CPU unless `approx_type` is `"fft_3k_gpu"` or
+/// `"fft_spline_gpu"`.
 ///
 /// ### Params
 ///
@@ -6516,9 +6579,10 @@ where
 ///   excluding self
 /// * `params` - GPU t-SNE parameters
 /// * `approx_type` - Repulsive-force approximation: `"barnes_hut" | "bh"`,
-///   `"bh_qd" | "qd"`, `"fft"`, `"fft_3k" | "3-kernel"`, `"fft_3k_gpu"`
-///   (optimiser on the GPU as well) or, with the `mlx` feature,
-///   `"fft_3k_mlx"` (optimiser on MLX, kNN still on wgpu)
+///   `"bh_qd" | "qd"`, `"fft"`, `"fft_3k" | "3-kernel"`, `"fft_spline"`,
+///   `"fft_3k_gpu"`, `"fft_spline_gpu"` (optimiser on the GPU as well) or, with
+///   the `mlx` feature, `"fft_3k_mlx"`, `"fft_spline_mlx"`
+///   (optimiser on MLX, kNN still on wgpu)
 /// * `device` - GPU device to use
 /// * `seed` - Random seed
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -6743,6 +6807,22 @@ where
                 verbose,
             )?;
         }
+        TsneOpt::FftSpline => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                None,
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
         TsneOpt::Fft3KernelGpu => {
             if verbosity.normal_verbosity() {
                 println!(
@@ -6751,6 +6831,22 @@ where
                 );
             }
             optimise_fft3k_tsne_gpu::<T>(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dreams_state.as_ref(),
+                device,
+                verbose,
+            )?;
+        }
+        TsneOpt::FftSplineGpu => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via GPU spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne_gpu::<T>(
                 &mut embd,
                 &params.optim_params,
                 &graph,
@@ -6768,6 +6864,22 @@ where
                 );
             }
             optimise_fft3k_tsne_mlx(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
+        #[cfg(mlx_available)]
+        TsneOpt::FftSplineMlx => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via MLX spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne_mlx(
                 &mut embd,
                 &params.optim_params,
                 &graph,
@@ -6797,7 +6909,7 @@ where
 /// Run DREAMS with GPU-accelerated nearest neighbour search
 ///
 /// Same as [`dreams`], with the kNN graph built on the GPU. Pass
-/// `approx_type = "fft_3k_gpu"` to run the optimiser, regulariser included,
+/// `approx_type = "fft_3k_gpu"` or `"fft_spline_gpu"` to run the optimiser, regulariser included,
 /// on the GPU as well; the other approximations optimise on the CPU.
 ///
 /// ### Params
@@ -6878,8 +6990,8 @@ where
 ///   excluding self
 /// * `params` - GPU t-SNE parameters
 /// * `approx_type` - Repulsive-force approximation: `"barnes_hut" | "bh"`,
-///   `"bh_qd" | "qd"`, `"fft_3k_gpu"` or, with the `mlx` feature,
-///   `"fft_3k_mlx"`
+///   `"bh_qd" | "qd"`, `"fft_3k_gpu"`, `"fft_spline_gpu"` or, with the `mlx`
+///   feature, `"fft_3k_mlx"`, `"fft_spline_mlx"`
 /// * `device` - GPU device to use
 /// * `seed` - Random seed
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -7072,7 +7184,7 @@ where
                 verbose,
             );
         }
-        TsneOpt::Fft | TsneOpt::Fft3Kernel => {
+        TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline => {
             return Err(ManifoldsError::TsneOptimiserNeedsFft {
                 name: approx_type.to_string(),
             });
@@ -7093,6 +7205,22 @@ where
                 verbose,
             )?;
         }
+        TsneOpt::FftSplineGpu => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via GPU spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne_gpu::<T>(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dreams_state.as_ref(),
+                device,
+                verbose,
+            )?;
+        }
         #[cfg(mlx_available)]
         TsneOpt::Fft3KernelMlx => {
             if verbosity.normal_verbosity() {
@@ -7102,6 +7230,22 @@ where
                 );
             }
             optimise_fft3k_tsne_mlx(
+                &mut embd,
+                &params.optim_params,
+                &graph,
+                dreams_state.as_ref(),
+                verbose,
+            )?;
+        }
+        #[cfg(mlx_available)]
+        TsneOpt::FftSplineMlx => {
+            if verbosity.normal_verbosity() {
+                println!(
+                    " Optimising via MLX spline FFT t-SNE ({} epochs) ...",
+                    params.optim_params.n_epochs
+                );
+            }
+            optimise_fft_spline_tsne_mlx(
                 &mut embd,
                 &params.optim_params,
                 &graph,
@@ -7131,7 +7275,7 @@ where
 /// Run DREAMS with GPU-accelerated nearest neighbour search
 ///
 /// Same as [`dreams`], with the kNN graph built on the GPU. Pass
-/// `approx_type = "fft_3k_gpu"` to run the optimiser, regulariser included,
+/// `approx_type = "fft_3k_gpu"` or `"fft_spline_gpu"` to run the optimiser, regulariser included,
 /// on the GPU as well; the other approximations optimise on the CPU.
 ///
 /// ### Params

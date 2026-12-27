@@ -11,12 +11,12 @@ use crate::prelude::*;
 use crate::utils::bh_tree::*;
 use crate::utils::density::*;
 use crate::utils::dreams::*;
-#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-use crate::utils::math::choose_grid_size;
 use crate::utils::prefetch::prefetch_read;
 
 #[cfg(feature = "fft_tsne")]
 use crate::utils::fft::*;
+#[cfg(feature = "fft_tsne")]
+use crate::utils::fft_spline::SplineMesh;
 
 //////////
 // tSNE //
@@ -65,25 +65,42 @@ const ATTR_PREFETCH_DIST: usize = 8;
 /// qdtsne recommends 7 to 10. A shallower tree is faster and coarser.
 pub(crate) const TSNE_QD_MAX_DEPTH: usize = 7;
 
-/// Cap on `n_boxes` per dimension in the FFT grid. FFT cost per epoch is
-/// O(n_boxes^2 log n_boxes); without a cap, n_boxes grows with the embedding
-/// span and per-epoch cost blows up. Box width adapts upward once this cap
-/// binds, keeping the grid covering the embedding.
+/// Box counts per dimension the FFT grid may use. FFT cost grows with the
+/// square of the box count; the last entry caps it, and boxes widen beyond.
+///
+/// All odd, so the origin sits mid-box. The interpolant jumps at box edges, and
+/// an edge through the centre can trap an embedding initialised much smaller
+/// than one box. With three interpolation points these are the largest odd
+/// counts whose zero-padded length fits 384, 512, 768 and 1024, so hardly any
+/// of the transform is spent on padding.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_MAX_BOXES: usize = 140;
+const TSNE_FFT_BOXES: [usize; 4] = [63, 85, 127, 169];
 
-/// Lower bound on the FFT box width (the original fixed value).
+/// Box width the grid aims for (FIt-SNE default). Interpolation error grows
+/// quickly once boxes are wider than the kernel.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_MIN_BOX_WIDTH: f64 = 1.0;
+const TSNE_FFT_BOX_WIDTH: f64 = 1.0;
 
-/// Minimum number of FFT boxes per dimension (FIt-SNE default).
+/// Smallest half-width of the grid. Fitting tighter gains no accuracy worth
+/// having, while an embedding expanding out of early exaggeration would outrun
+/// the grid between the extent checks of the device optimisers.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_MIN_INTERVALS: usize = 50;
+const TSNE_FFT_MIN_HALF: f64 = 8.0;
 
-/// Headroom added to the grid bounds once the box-cap regime is active, so
-/// the embedding can move between rebuilds.
+/// Headroom of the grid over the embedding, relative to its extent, so the
+/// embedding can grow between kernel rebuilds.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) const TSNE_FFT_GRID_MARGIN: f64 = 0.3;
+const TSNE_FFT_GRID_MARGIN: f64 = 0.1;
+
+/// Rebuild once a fresh grid would be narrower than this fraction of the
+/// current one. Well below one, so a fluctuating extent does not trigger it.
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+const TSNE_FFT_SHRINK: f64 = 0.7;
+
+/// Transform length of the spline mesh per box of [`fft_grid_geometry`]. The
+/// same as the box grid at three interpolation points, whatever that is set to.
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+pub(crate) const TSNE_SPLINE_FFT_PER_BOX: usize = 6;
 
 ////////////////
 // Structures //
@@ -208,15 +225,25 @@ pub enum TsneOpt {
     BarnesHut,
     /// FFT-accelerated version with three kernels (`q`, `q^2 dx`, `q^2 dy`)
     /// against a unit charge instead of the 4-term expansion. One forward and
-    /// three inverse transforms instead of four each. Requires `fft_tsne`.
+    /// two inverse transforms instead of four each. Requires `fft_tsne`.
     Fft3Kernel,
+    /// FFT-accelerated version on a cubic B-spline mesh: one potential, whose
+    /// gradient is the force, with one forward and one inverse transform.
+    /// Requires `fft_tsne`.
+    FftSpline,
     /// Device-resident three-kernel FFT version. Only through `tsne_gpu`;
     /// requires `gpu` but not `fft_tsne`.
     Fft3KernelGpu,
+    /// Device-resident spline FFT version. Only through `tsne_gpu`; requires
+    /// `gpu` but not `fft_tsne`.
+    FftSplineGpu,
     /// Three-kernel FFT version on MLX (Apple Silicon, `mlx` feature). Works
     /// from both `tsne` and `tsne_gpu`; no den-SNE.
     #[cfg(mlx_available)]
     Fft3KernelMlx,
+    /// Spline FFT version on MLX. Same restrictions as `Fft3KernelMlx`.
+    #[cfg(mlx_available)]
+    FftSplineMlx,
     /// Quick-and-dirty Barnes-Hut (qdtsne): tree depth capped at
     /// `max_depth` plus the leaf approximation, so repulsion is computed once
     /// per leaf rather than once per point.
@@ -229,7 +256,8 @@ pub enum TsneOpt {
 ///
 /// * `s` - String defining the optimiser. Accepts `"barnes hut"`,
 ///   `"barnes_hut"`, `"barnes-hut"`, `"bh"`, `"fft"`, `"fft_3k"` /
-///   `"3-kernel"`, `"fft_3k_gpu"`, `"fft_3k_mlx"` (MLX builds only), or
+///   `"3-kernel"`, `"fft_spline"`, `"fft_3k_gpu"`, `"fft_spline_gpu"`,
+///   `"fft_3k_mlx"` and `"fft_spline_mlx"` (MLX builds only), or
 ///   `"bh_qd"` / `"qd"`.
 ///
 /// ### Returns
@@ -240,9 +268,13 @@ pub fn parse_tsne_optimiser(s: &str) -> Option<TsneOpt> {
         "barnes hut" | "barnes_hut" | "barnes-hut" | "bh" => Some(TsneOpt::BarnesHut),
         "fft" => Some(TsneOpt::Fft),
         "fft_3k" | "3-kernel" => Some(TsneOpt::Fft3Kernel),
+        "fft_spline" => Some(TsneOpt::FftSpline),
         "fft_3k_gpu" => Some(TsneOpt::Fft3KernelGpu),
+        "fft_spline_gpu" => Some(TsneOpt::FftSplineGpu),
         #[cfg(mlx_available)]
         "fft_3k_mlx" => Some(TsneOpt::Fft3KernelMlx),
+        #[cfg(mlx_available)]
+        "fft_spline_mlx" => Some(TsneOpt::FftSplineMlx),
         "bh_qd" | "qd" => Some(TsneOpt::BarnesHutQd),
         _ => None,
     }
@@ -791,17 +823,7 @@ fn optimise_bh_tsne_impl<T>(
                 *slot = bh_tree.point_force_from_leaf(i, pos[2 * i], pos[2 * i + 1], &leaf_forces);
             });
         } else {
-            rep_forces.par_iter_mut().enumerate().for_each_init(
-                || Vec::with_capacity(128),
-                |stack, (i, slot)| {
-                    *slot = bh_tree.compute_repulsive_force(
-                        pos[2 * i],
-                        pos[2 * i + 1],
-                        params.theta,
-                        stack,
-                    );
-                },
-            );
+            bh_tree.compute_all_repulsive_forces(&pos, params.theta, &mut rep_forces);
         }
 
         // global normalisation constant, accumulated in f64 (to avoid weirdness)
@@ -1003,37 +1025,48 @@ where
 
 /// Compute FFT grid geometry for a given embedding half-span.
 ///
-/// Below the box cap, `box_width` is fixed at `TSNE_FFT_MIN_BOX_WIDTH` and
-/// `n_boxes` grows with the embedding span. Once `n_boxes` would exceed
-/// `TSNE_FFT_MAX_BOXES`, the box count is clamped and `box_width` grows
-/// instead, keeping the grid covering the embedding plus
-/// `TSNE_FFT_GRID_MARGIN` headroom.
+/// The square grid is fitted to the embedding plus `TSNE_FFT_GRID_MARGIN`, no
+/// narrower than `TSNE_FFT_MIN_HALF`, and uses the smallest entry of
+/// `TSNE_FFT_BOXES` that keeps boxes within `TSNE_FFT_BOX_WIDTH`. Past the last
+/// entry the boxes widen instead.
 ///
 /// ### Params
 ///
 /// * `half_span` - Half the current embedding extent (max absolute coordinate
 ///   across both axes).
-/// * `min_intervals` - Minimum number of boxes per dimension.
 ///
 /// ### Returns
 ///
-/// `(n_boxes, box_width, grid_half)` where `grid_half` is the half-width of
-/// the square grid in embedding coordinates.
+/// `(n_boxes, grid_half)` where `grid_half` is the half-width of the square
+/// grid in embedding coordinates.
 #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
-pub(crate) fn fft_grid_geometry(half_span: f64, min_intervals: usize) -> (usize, f64, f64) {
-    let span = 2.0 * half_span * 1.05;
+pub(crate) fn fft_grid_geometry(half_span: f64) -> (usize, f64) {
+    let half = (half_span * (1.0 + TSNE_FFT_GRID_MARGIN)).max(TSNE_FFT_MIN_HALF);
+    let [.., cap] = TSNE_FFT_BOXES;
+    let n_boxes = TSNE_FFT_BOXES
+        .into_iter()
+        .find(|&nb| 2.0 * half <= nb as f64 * TSNE_FFT_BOX_WIDTH)
+        .unwrap_or(cap);
+    (n_boxes, half)
+}
 
-    let n_boxes_unconstrained = choose_grid_size(0.0, span, TSNE_FFT_MIN_BOX_WIDTH, min_intervals);
-
-    if n_boxes_unconstrained <= TSNE_FFT_MAX_BOXES {
-        let half = n_boxes_unconstrained as f64 * TSNE_FFT_MIN_BOX_WIDTH / 2.0;
-        (n_boxes_unconstrained, TSNE_FFT_MIN_BOX_WIDTH, half)
-    } else {
-        let grown_half = half_span * (1.05 + TSNE_FFT_GRID_MARGIN);
-        let bw = (grown_half * 2.0 / TSNE_FFT_MAX_BOXES as f64).max(TSNE_FFT_MIN_BOX_WIDTH);
-        let half = TSNE_FFT_MAX_BOXES as f64 * bw / 2.0;
-        (TSNE_FFT_MAX_BOXES, bw, half)
-    }
+/// Whether an FFT grid no longer suits the embedding.
+///
+/// ### Params
+///
+/// * `half_span` - Max absolute coordinate of the embedding
+/// * `n_boxes` - Boxes per dimension of the current grid
+/// * `grid_half` - Half-width of the current grid
+///
+/// ### Returns
+///
+/// `true` if the embedding came within one box of the edge, or shrank so far
+/// that a fresh grid would be much finer.
+#[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+pub(crate) fn fft_grid_is_stale(half_span: f64, n_boxes: usize, grid_half: f64) -> bool {
+    let box_width = 2.0 * grid_half / n_boxes as f64;
+    half_span >= grid_half - box_width
+        || fft_grid_geometry(half_span).1 < TSNE_FFT_SHRINK * grid_half
 }
 
 /// Optimise a 2D embedding using FFT-accelerated t-SNE.
@@ -1078,7 +1111,15 @@ pub fn optimise_fft_tsne<T>(
 where
     T: FftFloat + ManifoldsFloat,
 {
-    optimise_fft_tsne_impl(embd, params, graph, dens, dreams, verbose, false)
+    optimise_fft_tsne_impl(
+        embd,
+        params,
+        graph,
+        dens,
+        dreams,
+        verbose,
+        FftRepulsion::FourTerm,
+    )
 }
 
 /// Optimise a 2D embedding using three-kernel FFT-accelerated t-SNE.
@@ -1086,7 +1127,7 @@ where
 /// Same optimiser as [`optimise_fft_tsne`], but the repulsion convolves a
 /// unit charge grid with three kernels (`q`, `q^2 dx`, `q^2 dy`) instead of
 /// four charges with `q^2`. Gives `Z` and the repulsive forces directly, with
-/// one forward and three inverse transforms per epoch instead of four each.
+/// one forward and two inverse transforms per epoch instead of four each.
 ///
 /// ### Params
 ///
@@ -1115,7 +1156,78 @@ pub fn optimise_fft3k_tsne<T>(
 where
     T: FftFloat + ManifoldsFloat,
 {
-    optimise_fft_tsne_impl(embd, params, graph, dens, dreams, verbose, true)
+    optimise_fft_tsne_impl(
+        embd,
+        params,
+        graph,
+        dens,
+        dreams,
+        verbose,
+        FftRepulsion::ThreeKernel,
+    )
+}
+
+/// Optimise a 2D embedding using spline FFT-accelerated t-SNE.
+///
+/// Same optimiser as [`optimise_fft_tsne`], but the charges are spread onto a
+/// mesh with cubic B-splines and convolved with `q` alone. The potential gives
+/// `Z` and its gradient the repulsive forces, with one forward and one inverse
+/// transform per epoch. The splines are smooth across cells, unlike the
+/// box-wise interpolation of the other FFT variants.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding coordinates, shape `[n_samples][2]`
+///   (modified in place).
+/// * `params` - Optimisation hyperparameters. `n_interp_points` is not used.
+/// * `graph` - Sparse high-dimensional affinities in coordinate-list format.
+/// * `dens` - Density-preserving state for den-SNE, or `None` for plain tSNE.
+/// * `dreams` - DREAMS regulariser state, or `None` for plain tSNE. When set,
+///   active in every epoch, early exaggeration included.
+/// * `verbose` - Verbosity level: `0` silent, `1` normal, `2` detailed.
+///
+/// ### Returns
+///
+/// `Ok(())` on success, or `Err(ManifoldsError::IncorrectDim)` if the
+/// embedding is not 2D.
+///
+/// ### References
+///
+/// Essmann et al., Journal of Chemical Physics, 1995 (smooth particle mesh
+/// Ewald).
+#[cfg(feature = "fft_tsne")]
+pub fn optimise_fft_spline_tsne<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    dens: Option<&DensState<T>>,
+    dreams: Option<&DreamsState<T>>,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: FftFloat + ManifoldsFloat,
+{
+    optimise_fft_tsne_impl(
+        embd,
+        params,
+        graph,
+        dens,
+        dreams,
+        verbose,
+        FftRepulsion::Spline,
+    )
+}
+
+/// How the FFT optimiser computes the repulsion.
+#[cfg(feature = "fft_tsne")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FftRepulsion {
+    /// Four charges against `q^2`
+    FourTerm,
+    /// Unit charge against `q`, `q^2 dx` and `q^2 dy`
+    ThreeKernel,
+    /// Unit charge against `q` on a spline mesh
+    Spline,
 }
 
 /// Shared FFT t-SNE optimiser loop.
@@ -1129,8 +1241,7 @@ where
 /// * `dreams` - DREAMS regulariser state, or `None` for plain tSNE. When set,
 ///   active in every epoch, early exaggeration included.
 /// * `verbose` - Verbosity level
-/// * `three_kernel` - Use the three-kernel repulsion instead of the 4-term
-///   expansion
+/// * `repulsion` - Repulsion variant
 ///
 /// ### Returns
 ///
@@ -1144,7 +1255,7 @@ fn optimise_fft_tsne_impl<T>(
     dens: Option<&DensState<T>>,
     dreams: Option<&DreamsState<T>>,
     verbose: usize,
-    three_kernel: bool,
+    repulsion: FftRepulsion,
 ) -> Result<(), ManifoldsError>
 where
     T: FftFloat + ManifoldsFloat,
@@ -1159,9 +1270,10 @@ where
         return Err(ManifoldsError::IncorrectDim { n_dim });
     }
 
-    // 4-term: potentials of charges (1, x, y, x^2 + y^2); three-kernel:
-    // (Z_i, fx_i, fy_i) directly
-    let n_terms = if three_kernel { 3 } else { 4 };
+    // 4-term: potentials of charges (1, x, y, x^2 + y^2); the others give
+    // (fx_i, fy_i) directly
+    let four_term = repulsion == FftRepulsion::FourTerm;
+    let n_terms = if four_term { 4 } else { 2 };
 
     let initial_momentum = T::from_f64(TSNE_INITIAL_MOMENTUM).unwrap();
     let final_momentum = T::from_f64(TSNE_FINAL_MOMENTUM).unwrap();
@@ -1174,7 +1286,7 @@ where
     let csr = AttrCsr::from_coo(graph);
 
     // pre-allocated FFT-side buffers and position snapshot.
-    let mut charges = vec![T::zero(); if three_kernel { 0 } else { n * n_terms }];
+    let mut charges = vec![T::zero(); if four_term { n * n_terms } else { 0 }];
     let mut potentials = vec![T::zero(); n * n_terms];
     let mut xs = vec![T::zero(); n];
     let mut ys = vec![T::zero(); n];
@@ -1185,9 +1297,10 @@ where
     let mut attr = vec![T::zero(); n * n_dim];
     let mut dens_scratch = dens.map(|_| DensScratch::<T>::new(n));
 
-    let min_intervals = TSNE_FFT_MIN_INTERVALS;
-    let mut cached_n_boxes: usize = 0;
+    // (n_boxes, half-width) of `grid`
+    let mut geom: Option<(usize, f64)> = None;
     let mut grid: Option<FftGrid<T>> = None;
+    let mut mesh: Option<SplineMesh<T>> = None;
     let mut workspace: Option<FftWorkspace<T>> = None;
     let mut kernels_3k: Option<FftKernels3k<T>> = None;
     let mut workspace_3k: Option<FftWorkspace3k<T>> = None;
@@ -1222,41 +1335,34 @@ where
             .abs()
             .max(max_val.to_f64().unwrap().abs());
 
-        let (n_boxes, _box_width, grid_half) = fft_grid_geometry(half_span, min_intervals);
-
-        let needs_rebuild = match grid.as_ref() {
-            None => true,
-            Some(_) if cached_n_boxes != n_boxes => true,
-            Some(g) => {
-                let coord_max =
-                    g.coord_min + g.box_width * T::from_usize(g.n_boxes_per_dim).unwrap();
-                let safe_max = coord_max - g.box_width;
-                let safe_min = g.coord_min + g.box_width;
-                let max_abs = T::from_f64(half_span).unwrap();
-                max_abs >= safe_max || -max_abs <= safe_min
-            }
-        };
-
-        if needs_rebuild {
+        if geom.is_none_or(|(nb, half)| fft_grid_is_stale(half_span, nb, half)) {
+            let (n_boxes, grid_half) = fft_grid_geometry(half_span);
+            let resized = geom.is_none_or(|(nb, _)| nb != n_boxes);
             let half = T::from_f64(grid_half).unwrap();
-            let new_grid = if three_kernel {
-                FftGrid::new_geometry(-half, half, n_boxes, params.n_interp_points)
-            } else {
-                FftGrid::new(-half, half, n_boxes, params.n_interp_points)
-            };
-            if three_kernel {
-                kernels_3k = Some(FftKernels3k::new(&new_grid));
-                if cached_n_boxes != n_boxes {
-                    workspace_3k = Some(FftWorkspace3k::new(new_grid.n_fft));
+            let ni = params.n_interp_points;
+            match repulsion {
+                FftRepulsion::FourTerm => {
+                    let new_grid = FftGrid::new(-half, half, n_boxes, ni);
+                    if resized {
+                        workspace = Some(FftWorkspace::new(new_grid.n_fft));
+                    }
+                    grid = Some(new_grid);
                 }
-            } else if cached_n_boxes != n_boxes {
-                workspace = Some(FftWorkspace::new(new_grid.n_fft));
+                FftRepulsion::ThreeKernel => {
+                    let new_grid = FftGrid::new_geometry(-half, half, n_boxes, ni);
+                    kernels_3k = Some(FftKernels3k::new(&new_grid));
+                    if resized {
+                        workspace_3k = Some(FftWorkspace3k::new(new_grid.n_fft));
+                    }
+                    grid = Some(new_grid);
+                }
+                FftRepulsion::Spline => {
+                    let n_fft = fft_len(TSNE_SPLINE_FFT_PER_BOX * n_boxes);
+                    mesh = Some(SplineMesh::new(grid_half, n_fft));
+                }
             }
-            grid = Some(new_grid);
-            cached_n_boxes = n_boxes;
+            geom = Some((n_boxes, grid_half));
         }
-
-        let grid_ref = grid.as_ref().unwrap();
 
         let momentum = if epoch < TSNE_MOMENTUM_SWITCH_ITER {
             initial_momentum
@@ -1269,65 +1375,59 @@ where
             params.get_late_exag_factor()
         };
 
-        if three_kernel {
-            n_body_fft_2d_3k(
+        // Z in f64; subtract n to remove the diagonal q_ii = 1 contribution.
+        let sum_q = match repulsion {
+            FftRepulsion::Spline => mesh.as_mut().unwrap().repulsion(&xs, &ys, &mut potentials),
+            FftRepulsion::ThreeKernel => n_body_fft_2d_3k(
                 &xs,
                 &ys,
-                grid_ref,
+                grid.as_ref().unwrap(),
                 kernels_3k.as_ref().unwrap(),
                 workspace_3k.as_mut().unwrap(),
                 &mut potentials,
-            );
-        } else {
-            // fill charges.
-            charges
-                .par_chunks_mut(n_terms)
-                .enumerate()
-                .for_each(|(i, chunk)| {
-                    let x = xs[i];
-                    let y = ys[i];
-                    chunk[0] = T::one();
-                    chunk[1] = x;
-                    chunk[2] = y;
-                    chunk[3] = x * x + y * y;
-                });
+            ),
+            FftRepulsion::FourTerm => {
+                // fill charges.
+                charges
+                    .par_chunks_mut(n_terms)
+                    .enumerate()
+                    .for_each(|(i, chunk)| {
+                        let x = xs[i];
+                        let y = ys[i];
+                        chunk[0] = T::one();
+                        chunk[1] = x;
+                        chunk[2] = y;
+                        chunk[3] = x * x + y * y;
+                    });
 
-            // zero potentials and run the FFT-accelerated convolution.
-            for v in potentials.iter_mut() {
-                *v = T::zero();
+                // zero potentials and run the FFT-accelerated convolution.
+                for v in potentials.iter_mut() {
+                    *v = T::zero();
+                }
+                n_body_fft_2d(
+                    &xs,
+                    &ys,
+                    &charges,
+                    n_terms,
+                    grid.as_ref().unwrap(),
+                    workspace.as_mut().unwrap(),
+                    &mut potentials,
+                );
+
+                (0..n)
+                    .map(|i| {
+                        let idx = i * n_terms;
+                        let phi1 = potentials[idx].to_f64().unwrap();
+                        let phi2 = potentials[idx + 1].to_f64().unwrap();
+                        let phi3 = potentials[idx + 2].to_f64().unwrap();
+                        let phi4 = potentials[idx + 3].to_f64().unwrap();
+                        let x = xs[i].to_f64().unwrap();
+                        let y = ys[i].to_f64().unwrap();
+                        (1.0 + x * x + y * y) * phi1 - 2.0 * (x * phi2 + y * phi3) + phi4
+                    })
+                    .sum::<f64>()
             }
-            n_body_fft_2d(
-                &xs,
-                &ys,
-                &charges,
-                n_terms,
-                grid_ref,
-                workspace.as_mut().unwrap(),
-                &mut potentials,
-            );
-        }
-
-        // Z in f64; subtract n to remove the diagonal q_ii = 1 contribution.
-        let sum_q: f64 = if three_kernel {
-            (0..n)
-                .map(|i| potentials[i * n_terms].to_f64().unwrap())
-                .sum::<f64>()
-                - n as f64
-        } else {
-            (0..n)
-                .map(|i| {
-                    let idx = i * n_terms;
-                    let phi1 = potentials[idx].to_f64().unwrap();
-                    let phi2 = potentials[idx + 1].to_f64().unwrap();
-                    let phi3 = potentials[idx + 2].to_f64().unwrap();
-                    let phi4 = potentials[idx + 3].to_f64().unwrap();
-                    let x = xs[i].to_f64().unwrap();
-                    let y = ys[i].to_f64().unwrap();
-                    (1.0 + x * x + y * y) * phi1 - 2.0 * (x * phi2 + y * phi3) + phi4
-                })
-                .sum::<f64>()
-                - n as f64
-        };
+        } - n as f64;
 
         let sum_q_safe = if sum_q > TSNE_EPS { sum_q } else { 1.0 };
 
@@ -1355,13 +1455,13 @@ where
                 let x = xs[i];
                 let y = ys[i];
 
-                // repulsive forces, normalised in f64. The three-kernel path
-                // returns them directly; the 4-term path reconstructs them.
+                // repulsive forces, normalised in f64. Only the 4-term path has
+                // to reconstruct them.
                 let pot_idx = i * n_terms;
-                let (raw_x, raw_y) = if three_kernel {
+                let (raw_x, raw_y) = if !four_term {
                     (
+                        potentials[pot_idx].to_f64().unwrap(),
                         potentials[pot_idx + 1].to_f64().unwrap(),
-                        potentials[pot_idx + 2].to_f64().unwrap(),
                     )
                 } else {
                     let phi1 = potentials[pot_idx].to_f64().unwrap();
@@ -1420,7 +1520,7 @@ where
                 epoch + 1,
                 params.n_epochs,
                 (sum_q.round() as i64).separate_with_underscores(),
-                n_boxes,
+                geom.unwrap().0,
             );
         }
     }
@@ -1491,6 +1591,23 @@ mod test_tsne_optimiser {
         // At a large lr, the cap scales with it.
         let cap_large: f64 = step_cap_from_lr(40_000.0);
         assert_relative_eq!(cap_large, 40_000.0 * TSNE_MAX_STEP_FRACTION);
+    }
+
+    #[cfg(any(feature = "fft_tsne", feature = "gpu", mlx_available))]
+    #[test]
+    fn test_fft_grid_fits_and_goes_stale() {
+        for half_span in [0.0, 1e-4, 5.0, 28.0, 40.0, 60.0, 200.0] {
+            let (nb, half) = fft_grid_geometry(half_span);
+            assert!(TSNE_FFT_BOXES.contains(&nb) && nb % 2 == 1);
+            assert!(half >= TSNE_FFT_MIN_HALF && half > half_span);
+            let width = 2.0 * half / nb as f64;
+            assert!(width <= TSNE_FFT_BOX_WIDTH || nb == 169, "width {width}");
+            assert!(!fft_grid_is_stale(half_span, nb, half), "fresh {half_span}");
+            assert!(fft_grid_is_stale(half, nb, half), "outgrown {half_span}");
+        }
+        let (nb, half) = fft_grid_geometry(60.0);
+        assert!(!fft_grid_is_stale(55.0, nb, half));
+        assert!(fft_grid_is_stale(20.0, nb, half));
     }
 
     #[test]

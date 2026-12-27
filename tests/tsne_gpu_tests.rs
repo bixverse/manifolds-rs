@@ -483,9 +483,9 @@ fn tsne_gpu_integration_08_bh_vs_fft() {
     );
 }
 
-/// Test 9: Device-resident three-kernel FFT optimisation quality
+/// Test 9: Device-resident FFT optimisation quality, both variants
 #[test]
-fn tsne_gpu_integration_09_fft3k_gpu_quality() {
+fn tsne_gpu_integration_09_fft_gpu_quality() {
     let (data, labels) = create_diagnostic_data(100, 10, 123);
     let data = mat_to_f32(data);
 
@@ -499,23 +499,25 @@ fn tsne_gpu_integration_09_fft3k_gpu_quality() {
     params.optim_params.lr = Some(100.0);
     params.optim_params.n_epochs = 500;
 
-    let embedding = tsne_gpu::<f32>(
-        data.as_ref(),
-        None,
-        &params,
-        "fft_3k_gpu",
-        device.clone().into(),
-        42,
-        0,
-    )
-    .unwrap();
+    for approx in ["fft_3k_gpu", "fft_spline_gpu"] {
+        let embedding = tsne_gpu::<f32>(
+            data.as_ref(),
+            None,
+            &params,
+            approx,
+            device.clone().into(),
+            42,
+            0,
+        )
+        .unwrap();
 
-    assert!(embedding[0].iter().all(|x| x.is_finite()));
-    assert!(embedding[1].iter().all(|x| x.is_finite()));
+        assert!(embedding[0].iter().all(|x| x.is_finite()));
+        assert!(embedding[1].iter().all(|x| x.is_finite()));
 
-    let sep = compute_separation(&embedding, &labels);
-    println!("GPU three-kernel FFT separation ratio: {:.2}", sep);
-    assert!(sep > 1.0);
+        let sep = compute_separation(&embedding, &labels);
+        println!("{approx} separation ratio: {sep:.2}");
+        assert!(sep > 1.0, "{approx}");
+    }
 }
 
 /// Test 10: Device-resident three-kernel FFT structural consistency across runs

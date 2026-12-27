@@ -1,4 +1,5 @@
-//! Three-kernel FFT t-SNE (and DREAMS) on MLX. Same schedule, grid geometry,
+//! FFT t-SNE (and DREAMS) on MLX, three-kernel as described here or spline,
+//! see [`super::tsne_spline_mlx`]. Same schedule, grid geometry,
 //! update rule and bucketing as the cubecl version in
 //! `training::tsne_optimiser_gpu`: atomic box counting, a single-threadgroup
 //! scan and a scatter, and per-threadgroup partials for `Z`, the recentring
@@ -7,16 +8,18 @@
 //!
 //! The atomic ranks make the in-box point order, and so the splat summation
 //! order, vary between runs: results are not bit-reproducible, as on cubecl.
+//! Large runs relabel the points once, see `training::tsne_relabel`.
 //!
 //! MLX's own ops only do the convolution: `rfft2`, one broadcast complex
-//! multiply against the three cached kernel spectra and a batched `irfft2`.
-//! All `f32`.
+//! multiply against the two cached force spectra and a batched `irfft2`. `Z`
+//! is a sum over the charge spectrum. All `f32`.
 
-use crate::data::graph::coo_to_adjacency_list;
 use crate::data::structures::*;
 use crate::mlx::ffi::*;
+use crate::mlx::tsne_spline_mlx::{spline_repulsion, SplineGrid, SplineKernels};
 use crate::prelude::*;
 use crate::training::tsne_optimiser::*;
+use crate::training::tsne_relabel::{layout_order, permute_pairs, relabel_epoch, DeviceCsr};
 
 ////////////
 // Consts //
@@ -24,7 +27,7 @@ use crate::training::tsne_optimiser::*;
 
 /// Threads per threadgroup for every kernel here. Not tuned on MLX. The
 /// reduction kernels assume a multiple of 32.
-const TSNE_MLX_THREADGROUP: usize = 256;
+pub(crate) const TSNE_MLX_THREADGROUP: usize = 256;
 
 /// Epochs between extent readbacks. Same as the cubecl path.
 const GRID_CHECK_INTERVAL: usize = 10;
@@ -64,7 +67,7 @@ inline float lagrange_basis(float t, int k) {
 /// Box id and Lagrange weights per point. A point past the grid edge between
 /// extent checks snaps to the edge instead of extrapolating the weights.
 ///
-/// Template int: `NI`. `gu = [n, nb, nf, n_groups]`, `gp = [coord_min,
+/// Template int: `NI`. `gu = [n, nb, nf, n_groups, n_zp]`, `gp = [coord_min,
 /// box_width]`.
 const PREP_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
@@ -88,7 +91,7 @@ const PREP_SOURCE: &str = r#"
 /// Rank of every point inside its box, counting the boxes as it goes. Atomic
 /// kernel, outputs zero-filled; the rank order is whatever the atomics give.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const COUNT_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
     if (i >= gu[0]) return;
@@ -100,7 +103,7 @@ const COUNT_SOURCE: &str = r#"
 /// threadgroup. Each thread sums a contiguous chunk, the chunk sums are
 /// scanned with SIMD prefix sums, then each thread writes its chunk.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const SCAN_SOURCE: &str = r#"
     uint t = thread_position_in_threadgroup.x;
     uint len = gu[1] * gu[1];
@@ -133,7 +136,7 @@ const SCAN_SOURCE: &str = r#"
 
 /// Scatter point indices into box order.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const SCATTER_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
     if (i >= gu[0]) return;
@@ -170,7 +173,7 @@ inline float tg_max(float v, threadgroup float* sh, uint sg, uint lane, uint nsg
 /// once rather than once per node, and every lane keeps all `NI^2` node sums
 /// in registers before a `simd_sum` per node.
 ///
-/// Template int: `NI`. `gu = [n, nb, nf, n_groups]`.
+/// Template int: `NI`. `gu = [n, nb, nf, n_groups, n_zp]`.
 const SPLAT_SOURCE: &str = r#"
     uint b = thread_position_in_grid.x / 32;
     uint lane = thread_index_in_simdgroup;
@@ -198,45 +201,56 @@ const SPLAT_SOURCE: &str = r#"
     }
 "#;
 
-/// Interpolate `Z_i` and the raw repulsion per point from the three
-/// convolved grids `conv = [q, q^2 dx, q^2 dy]`. Writes one partial of
-/// `sum_i (Z_i - 1)`, the self term removed, per threadgroup.
+/// Per-threadgroup partials of `Z`, self terms included, as a sum over the
+/// charge spectrum (Parseval). The half spectrum stands in for its mirror
+/// image, so every column bar the first and the Nyquist one counts twice.
 ///
-/// Template int: `NI`. `gu = [n, nb, nf, n_groups]`.
-const GATHER_SOURCE: &str = r#"
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
+const ENERGY_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
-    uint n = gu[0];
-    float zc = 0.0f;
-    if (i < n) {
-        uint nb = gu[1];
-        uint nf = gu[2];
-        uint nn = nf * nf;
-        uint m = nb * NI;
-        uint b = box_id[i];
-        uint by = b / nb;
-        uint bx = b % nb;
-        float z = 0.0f;
-        float fx = 0.0f;
-        float fy = 0.0f;
-        for (int iy = 0; iy < NI; iy++) {
-            float w_y = wy[i * NI + iy];
-            uint row = (m + by * NI + iy) * nf + m + bx * NI;
-            for (int ix = 0; ix < NI; ix++) {
-                float w = w_y * wx[i * NI + ix];
-                uint o = row + ix;
-                z += w * conv[o];
-                fx += w * conv[nn + o];
-                fy += w * conv[2 * nn + o];
-            }
-        }
-        rep[2 * i] = fx;
-        rep[2 * i + 1] = fy;
-        zc = z - 1.0f;
+    uint nf = gu[2];
+    uint nh = nf / 2 + 1;
+    float v = 0.0f;
+    if (i < nf * nh) {
+        uint c = i % nh;
+        float re = spec[i].real;
+        float im = spec[i].imag;
+        v = (c == 0 || c == nh - 1 ? 1.0f : 2.0f) * (re * re + im * im) * qspec[i].real;
     }
     threadgroup float sh[32];
-    float tot = tg_sum(zc, sh, simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
+    float tot = tg_sum(v, sh, simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
                        simdgroups_per_threadgroup);
     if (thread_position_in_threadgroup.x == 0) zp[threadgroup_position_in_grid.x] = tot;
+"#;
+
+/// Interpolate the raw repulsion per point from the two convolved grids
+/// `conv = [q^2 dx, q^2 dy]`.
+///
+/// Template int: `NI`. `gu = [n, nb, nf, n_groups, n_zp]`.
+const GATHER_SOURCE: &str = r#"
+    uint i = thread_position_in_grid.x;
+    if (i >= gu[0]) return;
+    uint nb = gu[1];
+    uint nf = gu[2];
+    uint nn = nf * nf;
+    uint m = nb * NI;
+    uint b = box_id[i];
+    uint by = b / nb;
+    uint bx = b % nb;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    for (int iy = 0; iy < NI; iy++) {
+        float w_y = wy[i * NI + iy];
+        uint row = (m + by * NI + iy) * nf + m + bx * NI;
+        for (int ix = 0; ix < NI; ix++) {
+            float w = w_y * wx[i * NI + ix];
+            uint o = row + ix;
+            fx += w * conv[o];
+            fy += w * conv[nn + o];
+        }
+    }
+    rep[2 * i] = fx;
+    rep[2 * i + 1] = fy;
 "#;
 
 /// Attraction over the CSR graph fused with the Jacobs gains, momentum, step
@@ -247,7 +261,7 @@ const GATHER_SOURCE: &str = r#"
 /// `||Y||^2` partials of the incoming positions) itself, which saves a
 /// launch, and writes one partial of the new positions for the recentring.
 ///
-/// Template int: `DREAMS` (0 or 1). `gu = [n, nb, nf, n_groups]`. `fp =
+/// Template int: `DREAMS` (0 or 1). `gu = [n, nb, nf, n_groups, n_zp]`. `fp =
 /// [exag, lr, momentum, min_gain, max_step, z_floor, inv_ref_norm,
 /// dreams_keep, dreams_coef]`.
 const UPDATE_SOURCE: &str = r#"
@@ -262,8 +276,9 @@ const UPDATE_SOURCE: &str = r#"
     threadgroup float sh[32];
 
     float zacc = 0.0f;
-    for (uint k = t; k < n_groups; k += tpg) zacc += zp[k];
-    float z_raw = tg_sum(zacc, sh, sg, lane, nsg);
+    for (uint k = t; k < gu[4]; k += tpg) zacc += zp[k];
+    // drop the self terms q_ii = 1
+    float z_raw = tg_sum(zacc, sh, sg, lane, nsg) - (float)n;
     float zz = z_raw > fp[5] ? z_raw : 1.0f;
     float alpha = 0.0f;
     if (DREAMS) {
@@ -361,7 +376,7 @@ const UPDATE_SOURCE: &str = r#"
 /// coordinate and `sum x^2 + y^2` (the DREAMS scale of the next epoch).
 /// Every threadgroup reduces the position partials itself.
 ///
-/// `gu = [n, nb, nf, n_groups]`.
+/// `gu = [n, nb, nf, n_groups, n_zp]`.
 const RECENTRE_SOURCE: &str = r#"
     uint i = thread_position_in_grid.x;
     uint t = thread_position_in_threadgroup.x;
@@ -428,7 +443,7 @@ impl GridGeometry {
     ///
     /// The geometry.
     fn for_extent(half_span: f64, ni: usize) -> Self {
-        let (n_boxes, _, half) = fft_grid_geometry(half_span, TSNE_FFT_MIN_INTERVALS);
+        let (n_boxes, half) = fft_grid_geometry(half_span);
         Self {
             n_fft: (2 * ni * n_boxes).next_power_of_two(),
             n_boxes,
@@ -440,40 +455,31 @@ impl GridGeometry {
     fn box_width(&self) -> f64 {
         2.0 * self.half / self.n_boxes as f64
     }
-
-    /// Whether the grid must be rebuilt: the box count for the new extent
-    /// changed, or the embedding came within one box of the edge.
-    ///
-    /// ### Params
-    ///
-    /// * `half_span` - Largest absolute coordinate of the embedding
-    /// * `ni` - Interpolation nodes per box
-    ///
-    /// ### Returns
-    ///
-    /// `true` when the grid must be rebuilt.
-    fn needs_rebuild(&self, half_span: f64, ni: usize) -> bool {
-        Self::for_extent(half_span, ni).n_boxes != self.n_boxes
-            || half_span >= self.half - self.box_width()
-    }
 }
 
 /// Grid-dependent device state: the geometry scalars and the kernel spectra.
 struct Grid {
     /// Geometry the spectra were built for
     geom: GridGeometry,
-    /// `[n, nb, nf, n_groups]`
+    /// `[n, nb, nf, n_groups, n_zp]`
     gu: Array,
     /// `[coord_min, box_width]`
     gp: Array,
-    /// Half spectra of `[q, q^2 dx, q^2 dy]`, complex `[3, nf, nf / 2 + 1]`
+    /// Half spectra of `[q^2 dx, q^2 dy]`, complex `[2, nf, nf / 2 + 1]`
     kspec: Array,
+    /// Half spectrum of `q` centred on offset zero and scaled by `1 / nf^2`,
+    /// complex `[nf, nf / 2 + 1]` with a zero imaginary part
+    qspec: Array,
+    /// Threadgroups of the `Z` sum over the half spectrum
+    n_zp: usize,
 }
 
 impl Grid {
     /// Build the spatial kernels on the host and transform them on the
-    /// device. Element `(r, c)` of kernel `t` holds the kernel at offset
-    /// `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero elsewhere.
+    /// device. Element `(r, c)` of the two force kernels holds the kernel at
+    /// offset `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero
+    /// elsewhere. `q` is wrapped around offset zero at `(0, 0)` instead, which
+    /// makes its spectrum real.
     ///
     /// ### Params
     ///
@@ -490,29 +496,40 @@ impl Grid {
         let nn = nf * nf;
         let m = geom.n_boxes * ni;
         let h = geom.box_width() / ni as f64;
-        let mut k = vec![0.0f32; 3 * nn];
+        let mut k = vec![0.0f32; 2 * nn];
+        let mut k_q = vec![0.0f32; nn];
         for r in 1..2 * m {
             for c in 1..2 * m {
                 let dx = (c as f64 - m as f64) * h;
                 let dy = (r as f64 - m as f64) * h;
                 let q = 1.0 / (1.0 + dx * dx + dy * dy);
                 let o = r * nf + c;
-                k[o] = q as f32;
-                k[nn + o] = (q * q * dx) as f32;
-                k[2 * nn + o] = (q * q * dy) as f32;
+                k[o] = (q * q * dx) as f32;
+                k[nn + o] = (q * q * dy) as f32;
+                k_q[(r + nf - m) % nf * nf + (c + nf - m) % nf] = (q / nn as f64) as f32;
             }
         }
         let nfi = nf as i32;
-        let kspec = Array::from_f32(&k, &[3, nfi, nfi]).rfft2([nfi, nfi], s)?;
-        eval_all(&[&kspec], false)?;
+        let kspec = Array::from_f32(&k, &[2, nfi, nfi]).rfft2([nfi, nfi], s)?;
+        let qspec = Array::from_f32(&k_q, &[nfi, nfi]).rfft2([nfi, nfi], s)?;
+        eval_all(&[&kspec, &qspec], false)?;
+        let n_zp = n_groups(nf * (nf / 2 + 1));
         Ok(Self {
             geom,
             gu: Array::from_u32(
-                &[n as u32, geom.n_boxes as u32, nf as u32, n_groups(n) as u32],
-                &[4],
+                &[
+                    n as u32,
+                    geom.n_boxes as u32,
+                    nf as u32,
+                    n_groups(n) as u32,
+                    n_zp as u32,
+                ],
+                &[5],
             ),
             gp: Array::from_f32(&[-geom.half as f32, geom.box_width() as f32], &[2]),
             kspec,
+            qspec,
+            n_zp,
         })
     }
 }
@@ -533,6 +550,8 @@ struct Kernels {
     scatter: MetalKernel,
     /// [`SPLAT_SOURCE`]
     splat: MetalKernel,
+    /// [`ENERGY_SOURCE`]
+    energy: MetalKernel,
     /// [`GATHER_SOURCE`]
     gather: MetalKernel,
     /// [`UPDATE_SOURCE`]
@@ -560,6 +579,7 @@ impl Kernels {
                 "manifolds_tsne_count",
                 &["box_id", "gu"],
                 &["box_count", "slot"],
+                "",
                 COUNT_SOURCE,
             ),
             scan: MetalKernel::new(
@@ -583,11 +603,18 @@ impl Kernels {
                 "",
                 SPLAT_SOURCE,
             ),
+            energy: MetalKernel::new(
+                "manifolds_tsne_energy",
+                &["spec", "qspec", "gu"],
+                &["zp"],
+                REDUCE_HEADER,
+                ENERGY_SOURCE,
+            ),
             gather: MetalKernel::new(
                 "manifolds_tsne_gather",
                 &["conv", "box_id", "wx", "wy", "gu"],
-                &["rep", "zp"],
-                REDUCE_HEADER,
+                &["rep"],
+                "",
                 GATHER_SOURCE,
             ),
             update: MetalKernel::new(
@@ -630,7 +657,7 @@ impl Kernels {
 /// ### Returns
 ///
 /// `ceil(n / TSNE_MLX_THREADGROUP)`
-fn n_groups(n: usize) -> usize {
+pub(crate) fn n_groups(n: usize) -> usize {
     n.div_ceil(TSNE_MLX_THREADGROUP)
 }
 
@@ -643,7 +670,7 @@ fn n_groups(n: usize) -> usize {
 /// ### Returns
 ///
 /// `(grid, threadgroup)` for [`MetalKernel::apply`]
-fn launch_1d(total: usize) -> ([i32; 3], [i32; 3]) {
+pub(crate) fn launch_1d(total: usize) -> ([i32; 3], [i32; 3]) {
     ([total as i32, 1, 1], [TSNE_MLX_THREADGROUP as i32, 1, 1])
 }
 
@@ -672,7 +699,7 @@ fn launch_groups(n: usize) -> ([i32; 3], [i32; 3]) {
 /// ### Returns
 ///
 /// The spec
-fn spec(shape: &[i32], dtype: mlx_dtype) -> OutputSpec<'_> {
+pub(crate) fn spec(shape: &[i32], dtype: mlx_dtype) -> OutputSpec<'_> {
     OutputSpec { shape, dtype }
 }
 
@@ -692,6 +719,28 @@ struct Constants {
     reference: Array,
 }
 
+impl Constants {
+    /// Copy the graph and the reference into MLX arrays.
+    ///
+    /// ### Params
+    ///
+    /// * `csr` - Affinity graph
+    /// * `reference` - Interleaved DREAMS reference, or the stub
+    ///
+    /// ### Returns
+    ///
+    /// The arrays.
+    fn new<T: ManifoldsFloat>(csr: &DeviceCsr<T>, reference: &[f32]) -> Self {
+        let values: Vec<f32> = csr.values.iter().map(|w| w.to_f32().unwrap()).collect();
+        Self {
+            indptr: Array::from_u32(&csr.indptr, &[csr.indptr.len() as i32]),
+            indices: Array::from_u32(&csr.indices, &[csr.indices.len() as i32]),
+            values: Array::from_f32(&values, &[values.len() as i32]),
+            reference: Array::from_f32(reference, &[reference.len() as i32]),
+        }
+    }
+}
+
 /// The arrays the step rewrites every epoch.
 struct StepState {
     /// Positions `[n, 2]`, centred
@@ -704,6 +753,41 @@ struct StepState {
     ext: Array,
     /// Per-threadgroup `sum x^2 + y^2` of `pos` `[n_groups]`
     norm: Array,
+}
+
+/// Relabel the points along a Hilbert curve over the current layout.
+///
+/// The extent and norm partials stay valid: only their reduction over all
+/// points is ever read.
+///
+/// ### Params
+///
+/// * `st` - State of the previous epoch
+/// * `c` - Constant arrays, replaced
+/// * `graph` - The affinity graph, in the input labels
+/// * `reference` - Interleaved DREAMS reference in the input labels, or `None`
+///
+/// ### Returns
+///
+/// Permutation `order[new] = old`. Call at most once per run: `old` is the
+/// input label only the first time.
+fn relabel<T: ManifoldsFloat>(
+    st: &mut StepState,
+    c: &mut Constants,
+    graph: &CoordinateList<T>,
+    reference: Option<&[f32]>,
+) -> Result<Vec<usize>, ManifoldsError> {
+    eval_all(&[&st.pos, &st.vel, &st.gains], false)?;
+    let order = layout_order(st.pos.as_f32()?);
+    for a in [&mut st.pos, &mut st.vel, &mut st.gains] {
+        *a = Array::from_f32(
+            &permute_pairs(a.as_f32()?, &order),
+            &[order.len() as i32, 2],
+        );
+    }
+    let reference = reference.map_or_else(|| vec![0.0; 2], |r| permute_pairs(r, &order));
+    *c = Constants::new(&DeviceCsr::from_coo(graph, Some(&order)), &reference);
+    Ok(order)
 }
 
 /// Queue the repulsion for the current positions: bucketing, splat, FFT
@@ -721,7 +805,7 @@ struct StepState {
 /// ### Returns
 ///
 /// The (lazy) raw repulsion `sum_j q^2 (y_i - y_j)` `[n, 2]` and the
-/// per-threadgroup partials of `Z = sum_{i != j} q_ij` `[n_groups]`.
+/// partials of `Z = sum_ij q_ij`, self terms included, `[n_zp]`.
 fn repulsion(
     k: &Kernels,
     grid: &Grid,
@@ -794,11 +878,6 @@ fn repulsion(
         )?
         .pop()
         .expect("scatter has one output");
-    // Submit the bucketing as its own command buffer. Batched with the gather
-    // and update, an epoch at 1m points took 1.8x as long; a split after the
-    // splat or the FFT works too, one after the gather does not.
-    eval_all(&[&order, &box_start, &box_id, &wx, &wy], true)?;
-
     // splat, convolve, gather
     let nfi = nf as i32;
     let (g, tg) = launch_1d(32 * nb2);
@@ -814,28 +893,127 @@ fn repulsion(
         )?
         .pop()
         .expect("splat has one output");
-    let conv = charges
-        .rfft2([nfi, nfi], s)?
+    let charge_spec = charges.rfft2([nfi, nfi], s)?;
+    // Submit everything so far as its own command buffer. Batched with the
+    // gather and update, the bucketing slows an epoch down badly at large n; a
+    // split after the gather is too late.
+    eval_all(&[&charge_spec, &box_id, &wx, &wy], true)?;
+    let (zg, ztg) = launch_1d(grid.n_zp * TSNE_MLX_THREADGROUP);
+    let zp = k
+        .energy
+        .apply(
+            &[&charge_spec, &grid.qspec, &grid.gu],
+            &[spec(&[grid.n_zp as i32], MLX_FLOAT32)],
+            zg,
+            ztg,
+            &[],
+            s,
+        )?
+        .pop()
+        .expect("energy has one output");
+    let conv = charge_spec
         .multiply(&grid.kspec, s)?
         .irfft2([nfi, nfi], s)?;
-    let (g, tg) = launch_groups(n);
-    let mut gathered = k
+    let (g, tg) = launch_1d(n);
+    let rep = k
         .gather
         .apply(
             &[&conv, &box_id, &wx, &wy, &grid.gu],
-            &[
-                spec(&[nn_i, 2], MLX_FLOAT32),
-                spec(&[n_groups(n) as i32], MLX_FLOAT32),
-            ],
+            &[spec(&[nn_i, 2], MLX_FLOAT32)],
             g,
             tg,
             &ni_t,
             s,
         )?
-        .into_iter();
-    let rep = gathered.next().expect("gather has two outputs");
-    let zp = gathered.next().expect("gather has two outputs");
+        .pop()
+        .expect("gather has one output");
     Ok((rep, zp))
+}
+
+/// Repulsion variant with its grid-dependent state.
+enum Repulsion {
+    /// Three kernels, box-wise Lagrange interpolation
+    ThreeKernel(Grid),
+    /// One potential on a spline mesh
+    Spline(SplineKernels, SplineGrid),
+}
+
+impl Repulsion {
+    /// Boxes per dimension and half-width of the current grid.
+    ///
+    /// ### Returns
+    ///
+    /// `(n_boxes, half)` as [`fft_grid_is_stale`] takes them.
+    fn geometry(&self) -> (usize, f64) {
+        match self {
+            Self::ThreeKernel(grid) => (grid.geom.n_boxes, grid.geom.half),
+            Self::Spline(_, grid) => (grid.n_boxes, grid.half),
+        }
+    }
+
+    /// Replace the grid by one for a new extent.
+    ///
+    /// ### Params
+    ///
+    /// * `half_span` - Largest absolute coordinate to cover
+    /// * `n` - Number of points
+    /// * `ni` - Interpolation nodes per box of the three-kernel variant
+    /// * `s` - Stream to run on
+    fn rebuild(
+        &mut self,
+        half_span: f64,
+        n: usize,
+        ni: usize,
+        s: &Stream,
+    ) -> Result<(), ManifoldsError> {
+        match self {
+            Self::ThreeKernel(grid) => {
+                *grid = Grid::new(GridGeometry::for_extent(half_span, ni), n, ni, s)?
+            }
+            Self::Spline(_, grid) => *grid = SplineGrid::new(half_span, n, s)?,
+        }
+        Ok(())
+    }
+
+    /// Queue the repulsion for the current positions.
+    ///
+    /// ### Params
+    ///
+    /// * `k` - Shared kernel set
+    /// * `pos` - Positions `[n, 2]`
+    /// * `n` - Number of points
+    /// * `ni` - Interpolation nodes per box of the three-kernel variant
+    /// * `s` - Stream to run on
+    ///
+    /// ### Returns
+    ///
+    /// The (lazy) raw repulsion `[n, 2]` and the partials of `Z`, self terms
+    /// included.
+    fn queue(
+        &self,
+        k: &Kernels,
+        pos: &Array,
+        n: usize,
+        ni: usize,
+        s: &Stream,
+    ) -> Result<(Array, Array), ManifoldsError> {
+        match self {
+            Self::ThreeKernel(grid) => repulsion(k, grid, pos, n, ni, s),
+            Self::Spline(kernels, grid) => spline_repulsion(kernels, &k.energy, grid, pos, n, s),
+        }
+    }
+
+    /// Integer parameters of the update and recentre kernels.
+    ///
+    /// ### Returns
+    ///
+    /// `[n, _, nf, n_groups, n_zp]`
+    fn gu(&self) -> &Array {
+        match self {
+            Self::ThreeKernel(grid) => &grid.gu,
+            Self::Spline(_, grid) => &grid.gu,
+        }
+    }
 }
 
 /// Queue one full epoch: repulsion, the fused step and the recentring.
@@ -843,7 +1021,7 @@ fn repulsion(
 /// ### Params
 ///
 /// * `k` - Kernel set
-/// * `grid` - Grid state
+/// * `rep` - Repulsion variant and its grid
 /// * `c` - Constant arrays
 /// * `st` - State of the previous epoch
 /// * `n` - Number of points
@@ -858,7 +1036,7 @@ fn repulsion(
 #[allow(clippy::too_many_arguments)]
 fn epoch(
     k: &Kernels,
-    grid: &Grid,
+    rep: &Repulsion,
     c: &Constants,
     st: &StepState,
     n: usize,
@@ -867,7 +1045,8 @@ fn epoch(
     fp: &Array,
     s: &Stream,
 ) -> Result<StepState, ManifoldsError> {
-    let (rep, zp) = repulsion(k, grid, &st.pos, n, ni, s)?;
+    let gu = rep.gu();
+    let (rep, zp) = rep.queue(k, &st.pos, n, ni, s)?;
 
     let nn_i = n as i32;
     let ng_i = n_groups(n) as i32;
@@ -886,7 +1065,7 @@ fn epoch(
                 &c.values,
                 &c.reference,
                 &st.norm,
-                &grid.gu,
+                gu,
                 fp,
             ],
             &[
@@ -908,7 +1087,7 @@ fn epoch(
     let mut out = k
         .recentre
         .apply(
-            &[&pos, &mp, &grid.gu],
+            &[&pos, &mp, gu],
             &[
                 spec(&[nn_i, 2], MLX_FLOAT32),
                 spec(&[ng_i], MLX_FLOAT32),
@@ -968,6 +1147,68 @@ pub fn optimise_fft3k_tsne_mlx<T>(
 where
     T: ManifoldsFloat,
 {
+    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, verbose, false)
+}
+
+/// Optimise a 2D embedding with spline FFT t-SNE on MLX.
+///
+/// Same loop as [`optimise_fft3k_tsne_mlx`] with the repulsion of
+/// `optimise_fft_spline_tsne`.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters. `n_interp_points` is not used
+/// * `graph` - Symmetric t-SNE affinities
+/// * `dreams` - DREAMS regulariser state, or `None` for plain t-SNE
+/// * `verbose` - `0` silent, `1` normal, `2` detailed
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_fft3k_tsne_mlx`].
+///
+/// ### References
+///
+/// Essmann et al., Journal of Chemical Physics, 1995 (smooth particle mesh
+/// Ewald).
+pub fn optimise_fft_spline_tsne_mlx<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    dreams: Option<&DreamsState<T>>,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    optimise_fft_tsne_mlx_impl(embd, params, graph, dreams, verbose, true)
+}
+
+/// Shared MLX FFT t-SNE loop.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters
+/// * `graph` - Symmetric t-SNE affinities
+/// * `dreams` - DREAMS regulariser state, or `None`
+/// * `verbose` - Verbosity level
+/// * `spline` - Spline mesh instead of three kernels
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_fft3k_tsne_mlx`].
+fn optimise_fft_tsne_mlx_impl<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    dreams: Option<&DreamsState<T>>,
+    verbose: usize,
+    spline: bool,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
     let verbosity = parse_verbosity_level(verbose);
     let n = embd.len();
     if n == 0 {
@@ -986,24 +1227,6 @@ where
     let ni = params.n_interp_points;
     let f = |x: T| x.to_f32().unwrap();
 
-    // CSR, with a dummy entry so an edgeless graph still binds
-    let adj = coo_to_adjacency_list(graph);
-    let mut indptr = Vec::with_capacity(n + 1);
-    indptr.push(0u32);
-    let mut indices = Vec::new();
-    let mut values = Vec::new();
-    for row in &adj {
-        for &(j, w) in row {
-            indices.push(j as u32);
-            values.push(f(w));
-        }
-        indptr.push(indices.len() as u32);
-    }
-    if indices.is_empty() {
-        indices.push(0);
-        values.push(0.0);
-    }
-
     let pos: Vec<f32> = embd.iter().flat_map(|p| [f(p[0]), f(p[1])]).collect();
     let half_span = pos.iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
     let reference: Vec<f32> = match dreams {
@@ -1015,12 +1238,7 @@ where
     let s = Stream::default_gpu();
     let k = Kernels::new();
     let nn_i = n as i32;
-    let c = Constants {
-        indptr: Array::from_u32(&indptr, &[nn_i + 1]),
-        indices: Array::from_u32(&indices, &[indices.len() as i32]),
-        values: Array::from_f32(&values, &[values.len() as i32]),
-        reference: Array::from_f32(&reference, &[reference.len() as i32]),
-    };
+    let mut c = Constants::new(&DeviceCsr::from_coo(graph, None), &reference);
     // the first epoch reads the norm partials of the initial positions; one
     // full partial plus zeros sums to the same
     let ng = n_groups(n);
@@ -1033,7 +1251,16 @@ where
         ext: Array::from_f32(&vec![half_span as f32; ng], &[ng as i32]),
         norm: Array::from_f32(&norm, &[ng as i32]),
     };
-    let mut grid = Grid::new(GridGeometry::for_extent(half_span, ni), n, ni, &s)?;
+    let mut repulsion = if spline {
+        Repulsion::Spline(SplineKernels::new(), SplineGrid::new(half_span, n, &s)?)
+    } else {
+        Repulsion::ThreeKernel(Grid::new(
+            GridGeometry::for_extent(half_span, ni),
+            n,
+            ni,
+            &s,
+        )?)
+    };
 
     let lr = params.get_lr(n);
     let mut fp = [0.0f32; N_STEP_PARAMS];
@@ -1045,6 +1272,8 @@ where
     fp[7] = dreams.map_or(1.0, |d| f(d.keep()));
 
     let mut last_span = half_span;
+    let relabel_at = relabel_epoch(n, params);
+    let mut order = None;
     for ep in 0..params.n_epochs {
         if ep > 0 && ep % GRID_CHECK_INTERVAL == 0 {
             eval_all(&[&st.ext], false)?;
@@ -1055,15 +1284,28 @@ where
                 .fold(0.0f64, |a, &v| a.max(v as f64));
             let ahead = span + GRID_GROWTH_SAFETY * (span - last_span).max(0.0);
             last_span = span;
-            if grid.geom.needs_rebuild(ahead, ni) {
-                grid = Grid::new(GridGeometry::for_extent(ahead, ni), n, ni, &s)?;
+            let (n_boxes, half) = repulsion.geometry();
+            if fft_grid_is_stale(ahead, n_boxes, half) {
+                repulsion.rebuild(ahead, n, ni, &s)?;
             }
             if verbosity.normal_verbosity() && ep % 50 == 0 {
                 println!(
                     "  Epoch {}/{} | extent = {:.1} | n_boxes = {}",
-                    ep, params.n_epochs, span, grid.geom.n_boxes
+                    ep,
+                    params.n_epochs,
+                    span,
+                    repulsion.geometry().0
                 );
             }
+        }
+
+        if relabel_at == Some(ep) {
+            order = Some(relabel(
+                &mut st,
+                &mut c,
+                graph,
+                dreams.map(|_| &reference[..]),
+            )?);
         }
 
         let exag = if ep < params.early_exag_iter {
@@ -1080,7 +1322,17 @@ where
         fp[8] = dreams.map_or(0.0, |d| f(d.step_coef(exag)));
         let fp_arr = Array::from_f32(&fp, &[N_STEP_PARAMS as i32]);
 
-        let next = epoch(&k, &grid, &c, &st, n, ni, dreams.is_some(), &fp_arr, &s)?;
+        let next = epoch(
+            &k,
+            &repulsion,
+            &c,
+            &st,
+            n,
+            ni,
+            dreams.is_some(),
+            &fp_arr,
+            &s,
+        )?;
         // stay at most one epoch ahead of the device
         eval_all(
             &[&next.pos, &next.vel, &next.gains, &next.ext, &next.norm],
@@ -1092,12 +1344,13 @@ where
 
     eval_all(&[&st.pos], false)?;
     let out = st.pos.as_f32()?;
-    for (i, p) in embd.iter_mut().enumerate() {
+    for i in 0..n {
+        let p = &mut embd[order.as_ref().map_or(i, |o: &Vec<usize>| o[i])];
         p[0] = T::from(out[2 * i]).unwrap();
         p[1] = T::from(out[2 * i + 1]).unwrap();
     }
     drop(st);
-    drop(grid);
+    drop(repulsion);
     clear_cache()
 }
 
@@ -1148,19 +1401,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_mlx_repulsion_matches_direct() {
+    /// Every point linked to the ones 7 and 611 labels on, both ways, with
+    /// weights that differ per edge.
+    fn ring_graph(n: usize) -> CoordinateList<f32> {
+        let mut graph = empty_graph(n);
+        for i in 0..n {
+            for d in [7, 611] {
+                let j = (i + d) % n;
+                let w = (1 + i % 5) as f32 / (10 * n) as f32;
+                graph.row_indices.extend([i, j]);
+                graph.col_indices.extend([j, i]);
+                graph.values.extend([w, w]);
+            }
+        }
+        graph
+    }
+
+    /// Relative errors of `Z` and of the forces against direct sums.
+    fn repulsion_errors(spline: bool) -> (f64, f64) {
         let n = 2_000;
         let pos = clustered(n, 30.0);
         let half_span = pos.iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
         let s = Stream::default_gpu();
         let k = Kernels::new();
-        let grid = Grid::new(GridGeometry::for_extent(half_span, 3), n, 3, &s).unwrap();
-        let (rep, zp) =
-            repulsion(&k, &grid, &Array::from_f32(&pos, &[n as i32, 2]), n, 3, &s).unwrap();
+        let repulsion = if spline {
+            Repulsion::Spline(
+                SplineKernels::new(),
+                SplineGrid::new(half_span, n, &s).unwrap(),
+            )
+        } else {
+            let geom = GridGeometry::for_extent(half_span, 3);
+            Repulsion::ThreeKernel(Grid::new(geom, n, 3, &s).unwrap())
+        };
+        let (rep, zp) = repulsion
+            .queue(&k, &Array::from_f32(&pos, &[n as i32, 2]), n, 3, &s)
+            .unwrap();
         eval_all(&[&rep, &zp], false).unwrap();
         let rep = rep.as_f32().unwrap();
-        let z: f64 = zp.as_f32().unwrap().iter().map(|&v| v as f64).sum();
+        let z: f64 = zp.as_f32().unwrap().iter().map(|&v| v as f64).sum::<f64>() - n as f64;
 
         let (mut z_ex, mut num, mut den) = (0.0f64, 0.0f64, 0.0f64);
         let mut f_ex = vec![(0.0f64, 0.0f64); n];
@@ -1182,10 +1460,69 @@ mod tests {
             num += (gx - rx).powi(2) + (gy - ry).powi(2);
             den += rx * rx + ry * ry;
         }
-        let z_err = (z - z_ex).abs() / z_ex;
-        let f_err = (num / den).sqrt();
-        assert!(z_err < 1e-2, "Z relative error {z_err:.3e}");
-        assert!(f_err < 0.05, "force relative RMS {f_err:.3e}");
+        ((z - z_ex).abs() / z_ex, (num / den).sqrt())
+    }
+
+    #[test]
+    fn test_mlx_repulsion_matches_direct() {
+        for (spline, z_tol, f_tol) in [(false, 1e-2, 0.05), (true, 1e-3, 1e-2)] {
+            let (z_err, f_err) = repulsion_errors(spline);
+            assert!(z_err < z_tol, "spline {spline}: Z error {z_err:.3e}");
+            assert!(f_err < f_tol, "spline {spline}: force error {f_err:.3e}");
+        }
+    }
+
+    #[test]
+    fn test_mlx_relabelled_step_matches_plain() {
+        let n = 2_000;
+        let pos = clustered(n, 30.0);
+        let graph = ring_graph(n);
+        let reference: Vec<f32> = pos.iter().rev().map(|v| 0.5 * v).collect();
+        let s = Stream::default_gpu();
+        let k = Kernels::new();
+        let half_span = pos.iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
+        let rep = Repulsion::Spline(
+            SplineKernels::new(),
+            SplineGrid::new(half_span, n, &s).unwrap(),
+        );
+        let fp = [4.0, 50.0, 0.5, 0.01, 5.0, 1e-12, 0.01, 0.8, 0.1];
+        let fp = Array::from_f32(&fp, &[N_STEP_PARAMS as i32]);
+        let step = |moved: bool| {
+            let mut c = Constants::new(&DeviceCsr::from_coo(&graph, None), &reference);
+            let mut norm = vec![0.0f32; n_groups(n)];
+            norm[0] = pos.iter().map(|v| v * v).sum();
+            // distinct per point, so a mixed-up label shows
+            let vel: Vec<f32> = (0..2 * n).map(|i| 1e-4 * i as f32).collect();
+            let gains: Vec<f32> = (0..2 * n).map(|i| 1.0 + 1e-3 * i as f32).collect();
+            let shape = [n as i32, 2];
+            let mut st = StepState {
+                pos: Array::from_f32(&pos, &shape),
+                vel: Array::from_f32(&vel, &shape),
+                gains: Array::from_f32(&gains, &shape),
+                ext: Array::from_f32(&vec![0.0; n_groups(n)], &[n_groups(n) as i32]),
+                norm: Array::from_f32(&norm, &[n_groups(n) as i32]),
+            };
+            let order = if moved {
+                relabel(&mut st, &mut c, &graph, Some(&reference)).unwrap()
+            } else {
+                (0..n).collect()
+            };
+            let next = epoch(&k, &rep, &c, &st, n, 3, true, &fp, &s).unwrap();
+            eval_all(&[&next.pos], false).unwrap();
+            let out = next.pos.as_f32().unwrap();
+            let mut back = vec![0.0f32; 2 * n];
+            for (i, &old) in order.iter().enumerate() {
+                back[2 * old] = out[2 * i];
+                back[2 * old + 1] = out[2 * i + 1];
+            }
+            back
+        };
+        let (plain, moved) = (step(false), step(true));
+        let largest_step = plain.iter().zip(&pos).map(|(a, b)| (a - b).abs());
+        assert!(largest_step.fold(0.0, f32::max) > 0.1);
+        for (a, b) in plain.iter().zip(&moved) {
+            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        }
     }
 
     #[test]

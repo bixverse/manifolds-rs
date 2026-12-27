@@ -1,18 +1,22 @@
-//! Device-resident three-kernel FFT t-SNE optimiser.
+//! Device-resident FFT t-SNE optimiser, three-kernel and spline.
 //!
 //! The GPU twin of `optimise_fft3k_tsne`. Positions, momentum, gains and the
 //! affinity graph live on the device; each epoch is a chain of launches with
-//! no readback:
+//! no readback. The three-kernel variant runs the steps below; the spline one
+//! replaces steps 1 to 4, see [`super::tsne_spline_gpu`]:
 //!
 //! 1. bucket points by grid box (`u32` atomics, then a scan and a scatter)
 //! 2. splat a unit charge onto the zero-padded grid, one plane per box with
 //!    `plane_sum` where the device has a fixed plane size, else one unit per
 //!    node
-//! 3. forward 2D FFT, multiply by the three kernel spectra (`q`, `q^2 dx`,
-//!    `q^2 dy`), inverse 2D FFT with two real outputs packed per complex grid
-//! 4. gather `Z_i` and the repulsive force per point
+//! 3. forward 2D FFT, multiply by the spectra of `q^2 dx` and `q^2 dy`,
+//!    inverse 2D FFT with the two real outputs packed in one complex grid;
+//!    `Z` is a sum over the charge spectrum, taken in the same launch
+//! 4. gather the repulsive force per point
 //! 5. attraction over the CSR graph fused with the gains / momentum update
 //! 6. recentre
+//!
+//! Large runs relabel the points once, see [`super::tsne_relabel`].
 //!
 //! The grid geometry is the CPU path's (`fft_grid_geometry`), zero-padded to
 //! the next power of two, so both backends give comparable embeddings. The
@@ -29,10 +33,11 @@ use cubecl::prelude::*;
 use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
 
-use crate::data::graph::coo_to_adjacency_list;
 use crate::data::structures::*;
 use crate::prelude::*;
 use crate::training::tsne_optimiser::*;
+use crate::training::tsne_relabel::{layout_order, permute_pairs, relabel_epoch, DeviceCsr};
+use crate::training::tsne_spline_gpu::SplineGrid;
 use crate::utils::dreams::DreamsState;
 use crate::utils::fft2d_gpu::{Fft2dPlan, FFT2D_MIN_N};
 
@@ -95,7 +100,11 @@ fn lagrange_basis<F: Float + CubeElement>(t: F, k: u32, #[comptime] ni: u32) -> 
 /// * `u` - Unit index
 /// * `log2_wg` - `log2(wg)`; comptime, `wg` a power of two
 #[cube]
-fn workgroup_sum<F: Float + CubeElement>(sh: &mut Shared<[F]>, u: u32, #[comptime] log2_wg: u32) {
+pub(crate) fn workgroup_sum<F: Float + CubeElement>(
+    sh: &mut Shared<[F]>,
+    u: u32,
+    #[comptime] log2_wg: u32,
+) {
     sync_cube();
     #[unroll]
     for k in 0..log2_wg {
@@ -425,23 +434,27 @@ pub fn tsne3k_splat_plane<F: Float + CubeElement>(
     }
 }
 
-/// Multiply the charge spectrum by the three kernel spectra, packing the two
-/// x-convolution outputs into one complex grid.
+/// Multiply the charge spectrum by the two force kernels, packed into one
+/// complex grid, and sum `Z` over the spectrum.
 ///
-/// Every product has a real inverse, so `W K_1 + i W K_x` inverts to
-/// `Z + i F_x` and `W K_y` to `F_y`. Elementwise, so it works the same on
-/// the transposed spectra the FFT plan hands over.
+/// Both products have a real inverse, so `W K_x + i W K_y` inverts to
+/// `F_x + i F_y`. By Parseval, `Z = sum |W|^2 K_q` with `K_q` the real spectrum
+/// of `q` centred on offset zero. Elementwise, so it works the same on the
+/// transposed spectra the FFT plan hands over.
 ///
 /// ### Params
 ///
 /// * `g_re` - Charge spectrum, real `[n_fft^2]`
 /// * `g_im` - Charge spectrum, imaginary
 /// * `k_re` - Kernel spectra, real `[3 * n_fft^2]`
-/// * `k_im` - Kernel spectra, imaginary
-/// * `p_re` - Output products, real `[2 * n_fft^2]`
-/// * `p_im` - Output products, imaginary
+/// * `k_im` - Kernel spectra, imaginary; the part of `q` is zero and not read
+/// * `p_re` - Output product, real `[n_fft^2]`
+/// * `p_im` - Output product, imaginary
+/// * `z_partial` - Output per-cube partial of `Z`, self terms included
+///   `[n_cubes]`
 /// * `nn` - `n_fft^2`; comptime
 /// * `wg` - Workgroup width; comptime
+/// * `log2_wg` - `log2(wg)`; comptime
 #[cube(launch_unchecked)]
 pub fn tsne3k_hadamard<F: Float + CubeElement>(
     g_re: &Tensor<F>,
@@ -450,54 +463,57 @@ pub fn tsne3k_hadamard<F: Float + CubeElement>(
     k_im: &Tensor<F>,
     p_re: &mut Tensor<F>,
     p_im: &mut Tensor<F>,
+    z_partial: &mut Tensor<F>,
     #[comptime] nn: u32,
     #[comptime] wg: u32,
+    #[comptime] log2_wg: u32,
 ) {
-    let idx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg + UNIT_POS_X;
-    if idx >= nn {
-        terminate!();
+    let mut sh = Shared::<[F]>::new_slice(wg as usize);
+    let cube = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
+    let u = UNIT_POS_X;
+    let idx = cube * wg + u;
+
+    let mut z = F::new(0.0_f32);
+    if idx < nn {
+        let wr = g_re[idx as usize];
+        let wi = g_im[idx as usize];
+        let kxr = k_re[(nn + idx) as usize];
+        let kxi = k_im[(nn + idx) as usize];
+        let kyr = k_re[(2u32 * nn + idx) as usize];
+        let kyi = k_im[(2u32 * nn + idx) as usize];
+
+        let ar = wr * kxr - wi * kxi;
+        let ai = wr * kxi + wi * kxr;
+        let br = wr * kyr - wi * kyi;
+        let bi = wr * kyi + wi * kyr;
+
+        // A + i B
+        p_re[idx as usize] = ar - bi;
+        p_im[idx as usize] = ai + br;
+        z = (wr * wr + wi * wi) * k_re[idx as usize];
     }
-    let wr = g_re[idx as usize];
-    let wi = g_im[idx as usize];
-
-    let k1r = k_re[idx as usize];
-    let k1i = k_im[idx as usize];
-    let kxr = k_re[(nn + idx) as usize];
-    let kxi = k_im[(nn + idx) as usize];
-    let kyr = k_re[(2u32 * nn + idx) as usize];
-    let kyi = k_im[(2u32 * nn + idx) as usize];
-
-    let ar = wr * k1r - wi * k1i;
-    let ai = wr * k1i + wi * k1r;
-    let br = wr * kxr - wi * kxi;
-    let bi = wr * kxi + wi * kxr;
-
-    // A + i B
-    p_re[idx as usize] = ar - bi;
-    p_im[idx as usize] = ai + br;
-    p_re[(nn + idx) as usize] = wr * kyr - wi * kyi;
-    p_im[(nn + idx) as usize] = wr * kyi + wi * kyr;
+    sh[u as usize] = z;
+    workgroup_sum::<F>(&mut sh, u, log2_wg);
+    if u == 0u32 {
+        z_partial[cube as usize] = sh[0usize];
+    }
 }
 
-/// Gather `Z_i` and the repulsive force per point from the convolved grids.
-///
-/// Writes the raw force and a per-workgroup partial of `sum_i (Z_i - 1)`.
+/// Gather the raw repulsive force per point from the convolved grid.
 ///
 /// ### Params
 ///
-/// * `p_re` - Inverse products, real `[2 * n_fft^2]`
-/// * `p_im` - Inverse products, imaginary
+/// * `p_re` - Convolution with `q^2 dx` `[n_fft^2]`
+/// * `p_im` - Convolution with `q^2 dy` `[n_fft^2]`
 /// * `box_id` - Box per point `[n]`
 /// * `wx` - X weights `[n * ni]`
 /// * `wy` - Y weights `[n * ni]`
 /// * `rep` - Output raw repulsion `sum_j q^2 (y_i - y_j)` `[2n]`
-/// * `z_partial` - Output per-cube partial of `Z` `[n_cubes]`
 /// * `n` - Number of points
 /// * `nb` - Boxes per dimension
 /// * `n_fft` - Grid side; comptime
 /// * `ni` - Interpolation nodes per box; comptime
 /// * `wg` - Workgroup width; comptime
-/// * `log2_wg` - `log2(wg)`; comptime
 #[cube(launch_unchecked)]
 pub fn tsne3k_gather<F: Float + CubeElement>(
     p_re: &Tensor<F>,
@@ -506,51 +522,36 @@ pub fn tsne3k_gather<F: Float + CubeElement>(
     wx: &Tensor<F>,
     wy: &Tensor<F>,
     rep: &mut Tensor<F>,
-    z_partial: &mut Tensor<F>,
     n: u32,
     nb: u32,
     #[comptime] n_fft: u32,
     #[comptime] ni: u32,
     #[comptime] wg: u32,
-    #[comptime] log2_wg: u32,
 ) {
-    let mut sh = Shared::<[F]>::new_slice(wg as usize);
-    let cube = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
-    let u = UNIT_POS_X;
-    let i = cube * wg + u;
-
-    let mut z_contrib = F::new(0.0_f32);
-    if i < n {
-        let nn = n_fft * n_fft;
-        let m = nb * ni;
-        let b = box_id[i as usize];
-        let by = b / nb;
-        let bx = b % nb;
-        let mut z = F::new(0.0_f32);
-        let mut fx = F::new(0.0_f32);
-        let mut fy = F::new(0.0_f32);
+    let i = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg + UNIT_POS_X;
+    if i >= n {
+        terminate!();
+    }
+    let m = nb * ni;
+    let b = box_id[i as usize];
+    let by = b / nb;
+    let bx = b % nb;
+    let mut fx = F::new(0.0_f32);
+    let mut fy = F::new(0.0_f32);
+    #[unroll]
+    for iy in 0..ni {
+        let w_y = wy[(i * ni + iy) as usize];
+        let row = (m + by * ni + iy) * n_fft + m + bx * ni;
         #[unroll]
-        for iy in 0..ni {
-            let w_y = wy[(i * ni + iy) as usize];
-            let row = (m + by * ni + iy) * n_fft + m + bx * ni;
-            #[unroll]
-            for ix in 0..ni {
-                let w = w_y * wx[(i * ni + ix) as usize];
-                let o = row + ix;
-                z += w * p_re[o as usize];
-                fx += w * p_im[o as usize];
-                fy += w * p_re[(nn + o) as usize];
-            }
+        for ix in 0..ni {
+            let w = w_y * wx[(i * ni + ix) as usize];
+            let o = row + ix;
+            fx += w * p_re[o as usize];
+            fy += w * p_im[o as usize];
         }
-        rep[(2u32 * i) as usize] = fx;
-        rep[(2u32 * i + 1u32) as usize] = fy;
-        z_contrib = z - F::new(1.0_f32);
     }
-    sh[u as usize] = z_contrib;
-    workgroup_sum::<F>(&mut sh, u, log2_wg);
-    if u == 0u32 {
-        z_partial[cube as usize] = sh[0usize];
-    }
+    rep[(2u32 * i) as usize] = fx;
+    rep[(2u32 * i + 1u32) as usize] = fy;
 }
 
 /// Attraction over the CSR graph fused with the gains / momentum step.
@@ -569,16 +570,17 @@ pub fn tsne3k_gather<F: Float + CubeElement>(
 /// * `vel` - Momentum buffer `[2n]`, updated
 /// * `gains` - Adaptive gains `[2n]`, updated
 /// * `rep` - Raw repulsion `[2n]`
-/// * `z_partial` - Partials of `Z` `[n_zp]`
+/// * `z_partial` - Partials of `Z`, self terms included `[n_zp]`
 /// * `indptr` - CSR row pointers `[n + 1]`
 /// * `indices` - CSR neighbours `[nnz]`
 /// * `values` - CSR affinities `[nnz]`
 /// * `mean_partial` - Output per-cube position sums `[2 * n_cubes]`
 /// * `reference` - Centred DREAMS reference `[2n]`; read only with `dreams`
-/// * `norm_partial` - Partials of `||Y||^2` for `pos_in` `[n_zp]`; read only
+/// * `norm_partial` - Partials of `||Y||^2` for `pos_in` `[n_np]`; read only
 ///   with `dreams`
 /// * `n` - Number of points
-/// * `n_zp` - Number of `Z` partials, also the number of norm partials
+/// * `n_zp` - Number of `Z` partials
+/// * `n_np` - Number of norm partials
 /// * `exag` - Exaggeration factor
 /// * `lr` - Learning rate
 /// * `momentum` - Momentum
@@ -609,6 +611,7 @@ pub fn tsne3k_update<F: Float + CubeElement + LaunchArg>(
     norm_partial: &Tensor<F>,
     n: u32,
     n_zp: u32,
+    n_np: u32,
     exag: F,
     lr: F,
     momentum: F,
@@ -639,7 +642,8 @@ pub fn tsne3k_update<F: Float + CubeElement + LaunchArg>(
     }
     sh[u as usize] = zacc;
     workgroup_sum::<F>(&mut sh, u, log2_wg);
-    let z_raw = sh[0usize];
+    // drop the self terms q_ii = 1
+    let z_raw = sh[0usize] - F::cast_from(n);
     let z = if z_raw > z_floor { z_raw } else { one };
     sync_cube();
 
@@ -647,7 +651,7 @@ pub fn tsne3k_update<F: Float + CubeElement + LaunchArg>(
     if dreams {
         let mut nacc = zero;
         let mut k = u;
-        while k < n_zp {
+        while k < n_np {
             nacc += norm_partial[k as usize];
             k += wg;
         }
@@ -873,8 +877,10 @@ pub fn tsne3k_recentre<F: Float + CubeElement + LaunchArg>(
 /// Spatial three-kernel grid for the spectrum rebuild, pre-scaled by
 /// `1 / n_fft^2`.
 ///
-/// Element `(r, c)` of kernel `t` holds the kernel at offset
-/// `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero elsewhere.
+/// Element `(r, c)` of the two force kernels holds the kernel at offset
+/// `((c - m) h, (r - m) h)` for `1 <= r, c <= 2m - 1`, zero elsewhere. `q` is
+/// wrapped around offset zero at `(0, 0)` instead, which makes its spectrum
+/// real.
 ///
 /// ### Params
 ///
@@ -902,8 +908,12 @@ pub fn tsne3k_kernel_fill<F: Float + CubeElement + LaunchArg>(
     }
     let t = idx / nn;
     let rem = idx % nn;
-    let r = rem / n_fft;
-    let c = rem % n_fft;
+    let mut r = rem / n_fft;
+    let mut c = rem % n_fft;
+    if t == 0u32 {
+        r = (r + m) % n_fft;
+        c = (c + m) % n_fft;
+    }
 
     let mut v = F::new(0.0_f32);
     if r >= 1u32 && r < 2u32 * m && c >= 1u32 && c < 2u32 * m {
@@ -952,7 +962,7 @@ impl GridGeometry {
     ///
     /// The geometry.
     fn for_extent(half_span: f64, ni: usize) -> Self {
-        let (n_boxes, _, half) = fft_grid_geometry(half_span, TSNE_FFT_MIN_INTERVALS);
+        let (n_boxes, half) = fft_grid_geometry(half_span);
         Self {
             n_fft: (2 * ni * n_boxes).next_power_of_two().max(FFT2D_MIN_N),
             n_boxes,
@@ -964,23 +974,6 @@ impl GridGeometry {
     fn box_width(&self) -> f64 {
         2.0 * self.half / self.n_boxes as f64
     }
-
-    /// Whether the grid must be rebuilt, by the CPU path's rule: the box
-    /// count for the new extent changed, or the embedding came within one
-    /// box of the edge.
-    ///
-    /// ### Params
-    ///
-    /// * `half_span` - Largest absolute coordinate of the embedding
-    /// * `ni` - Interpolation nodes per box
-    ///
-    /// ### Returns
-    ///
-    /// `true` when the grid must be rebuilt.
-    fn needs_rebuild(&self, half_span: f64, ni: usize) -> bool {
-        Self::for_extent(half_span, ni).n_boxes != self.n_boxes
-            || half_span >= self.half - self.box_width()
-    }
 }
 
 //////////////////
@@ -991,10 +984,10 @@ impl GridGeometry {
 struct GridBuffers<T: ManifoldsFloatGpu> {
     /// Geometry the buffers were built for
     geom: GridGeometry,
-    /// Batched FFT plan for the forward charge transform
+    /// Interpolation nodes per box
+    ni: usize,
+    /// FFT plan for the charges and the packed inverse transform
     plan_1: Fft2dPlan,
-    /// Batched FFT plan for the two packed inverse transforms
-    plan_2: Fft2dPlan,
     /// Batched FFT plan for the three kernel spectra
     plan_3: Fft2dPlan,
     /// Per-box counters `[nb^2]`
@@ -1005,21 +998,25 @@ struct GridBuffers<T: ManifoldsFloatGpu> {
     g_re: GpuTensor<T>,
     /// Charge grid, imaginary
     g_im: GpuTensor<T>,
-    /// Spectrum products, transposed, real `[2 * n_fft^2]`; clobbered by
+    /// Packed spectrum product, transposed, real `[n_fft^2]`; clobbered by
     /// the inverse transform
     p_re: GpuTensor<T>,
-    /// Spectrum products, imaginary
+    /// Packed spectrum product, imaginary
     p_im: GpuTensor<T>,
     /// Kernel spectra, transposed, real `[3 * n_fft^2]`
     k_re: GpuTensor<T>,
     /// Kernel spectra, imaginary
     k_im: GpuTensor<T>,
     /// Transform output, real `[3 * n_fft^2]`: the transposed charge
-    /// spectrum, then the convolved grids, and the spatial kernels during a
+    /// spectrum, then the convolved grid, and the spatial kernels during a
     /// rebuild
     tmp_re: GpuTensor<T>,
     /// Transform output, imaginary
     tmp_im: GpuTensor<T>,
+    /// Partials of `Z` `[n_zp]`
+    z_partial: GpuTensor<T>,
+    /// Number of cubes in `cubes_grid`, one `Z` partial each
+    n_zp: usize,
     /// One cube per `wg` grid elements
     cubes_grid: CubeCount,
     /// One plane-wide cube per box and the plane width, when the device has
@@ -1042,7 +1039,7 @@ struct GridBuffers<T: ManifoldsFloatGpu> {
 /// ### Returns
 ///
 /// The cube count and the number of cubes in it.
-fn plan_cubes(
+pub(crate) fn plan_cubes(
     kernel: &'static str,
     total: usize,
     wg: u32,
@@ -1079,7 +1076,7 @@ impl<T: ManifoldsFloatGpu> GridBuffers<T> {
         let nf = geom.n_fft;
         let nn = nf * nf;
         let nb2 = geom.n_boxes * geom.n_boxes;
-        let (cubes_grid, _) = plan_cubes("tsne3k_splat", nn, wg, limits)?;
+        let (cubes_grid, n_zp) = plan_cubes("tsne3k_splat", nn, wg, limits)?;
         let (cubes_kernel, _) = plan_cubes("tsne3k_kernel_fill", 3 * nn, wg, limits)?;
         let plane = limits.plane_size_max;
         let splat_plane = if plane_uniform(plane, limits) {
@@ -1091,19 +1088,21 @@ impl<T: ManifoldsFloatGpu> GridBuffers<T> {
 
         let bufs = Self {
             geom,
+            ni,
             plan_1: Fft2dPlan::new(nf, 1, limits)?,
-            plan_2: Fft2dPlan::new(nf, 2, limits)?,
             plan_3: Fft2dPlan::new(nf, 3, limits)?,
             box_count: GpuTensor::from_slice(&vec![0u32; nb2], vec![nb2], client)?,
             box_start: GpuTensor::empty(vec![nb2 + 1], client)?,
             g_re: GpuTensor::empty(vec![nn], client)?,
             g_im: GpuTensor::empty(vec![nn], client)?,
-            p_re: GpuTensor::empty(vec![2 * nn], client)?,
-            p_im: GpuTensor::empty(vec![2 * nn], client)?,
+            p_re: GpuTensor::empty(vec![nn], client)?,
+            p_im: GpuTensor::empty(vec![nn], client)?,
             k_re: GpuTensor::empty(vec![3 * nn], client)?,
             k_im: GpuTensor::empty(vec![3 * nn], client)?,
             tmp_re: GpuTensor::empty(vec![3 * nn], client)?,
             tmp_im: GpuTensor::empty(vec![3 * nn], client)?,
+            z_partial: GpuTensor::empty(vec![n_zp], client)?,
+            n_zp,
             cubes_grid,
             cubes_kernel,
             splat_plane,
@@ -1136,12 +1135,325 @@ impl<T: ManifoldsFloatGpu> GridBuffers<T> {
 
         Ok(bufs)
     }
+
+    /// Enqueue the repulsion for the positions in `pos_a`: bucketing, splat,
+    /// convolution and gather. Leaves the raw forces in `rep` and the `Z`
+    /// partials in `z_partial`.
+    ///
+    /// ### Params
+    ///
+    /// * `client` - CubeCL compute client
+    /// * `st` - Per-point device state
+    /// * `bins` - Per-point bucketing buffers
+    fn enqueue_repulsion(&self, client: &Client, st: &TsneGpuState<T>, bins: &PointBins<T>) {
+        let g = &self.geom;
+        let nb = g.n_boxes as u32;
+        let nf = g.n_fft as u32;
+        let ni = self.ni as u32;
+        let wg = st.wg;
+        let dim = CubeDim::new_1d(wg);
+
+        unsafe {
+            tsne3k_prep::launch_unchecked::<T>(
+                client,
+                st.cubes_pts.clone(),
+                dim,
+                st.pos_a.into_tensor_arg(),
+                bins.box_id.into_tensor_arg(),
+                bins.slot.into_tensor_arg(),
+                bins.wx.into_tensor_arg(),
+                bins.wy.into_tensor_arg(),
+                self.box_count.into_tensor_arg(),
+                st.n as u32,
+                nb,
+                T::from_f64(-g.half).unwrap(),
+                T::from_f64(g.box_width()).unwrap(),
+                ni,
+                wg,
+            );
+            tsne3k_scan::launch_unchecked(
+                client,
+                CubeCount::Static(1, 1, 1),
+                dim,
+                self.box_count.into_tensor_arg(),
+                self.box_start.into_tensor_arg(),
+                nb * nb,
+                wg,
+            );
+            tsne3k_scatter::launch_unchecked(
+                client,
+                st.cubes_pts.clone(),
+                dim,
+                bins.box_id.into_tensor_arg(),
+                bins.slot.into_tensor_arg(),
+                self.box_start.into_tensor_arg(),
+                bins.order.into_tensor_arg(),
+                st.n as u32,
+                wg,
+            );
+            match &self.splat_plane {
+                Some((cubes_boxes, plane)) => {
+                    tsne3k_splat_clear::launch_unchecked::<T>(
+                        client,
+                        self.cubes_grid.clone(),
+                        dim,
+                        self.g_re.into_tensor_arg(),
+                        self.g_im.into_tensor_arg(),
+                        nb * ni,
+                        nf,
+                        wg,
+                    );
+                    tsne3k_splat_plane::launch_unchecked::<T>(
+                        client,
+                        cubes_boxes.clone(),
+                        CubeDim::new_1d(*plane),
+                        bins.order.into_tensor_arg(),
+                        self.box_start.into_tensor_arg(),
+                        bins.wx.into_tensor_arg(),
+                        bins.wy.into_tensor_arg(),
+                        self.g_re.into_tensor_arg(),
+                        nb,
+                        nf,
+                        ni,
+                    );
+                }
+                None => {
+                    tsne3k_splat::launch_unchecked::<T>(
+                        client,
+                        self.cubes_grid.clone(),
+                        dim,
+                        bins.order.into_tensor_arg(),
+                        self.box_start.into_tensor_arg(),
+                        bins.wx.into_tensor_arg(),
+                        bins.wy.into_tensor_arg(),
+                        self.g_re.into_tensor_arg(),
+                        self.g_im.into_tensor_arg(),
+                        nb,
+                        nf,
+                        ni,
+                        wg,
+                    );
+                }
+            }
+        }
+
+        // spectra stay transposed between the two transforms; only the
+        // first m rows of charges are nonzero and only rows m..2m of the
+        // convolution are read
+        let m = g.n_boxes * self.ni;
+        self.plan_1.forward_transposed(
+            client,
+            &self.g_re,
+            &self.g_im,
+            &self.tmp_re,
+            &self.tmp_im,
+            m,
+        );
+
+        unsafe {
+            tsne3k_hadamard::launch_unchecked::<T>(
+                client,
+                self.cubes_grid.clone(),
+                dim,
+                self.tmp_re.into_tensor_arg(),
+                self.tmp_im.into_tensor_arg(),
+                self.k_re.into_tensor_arg(),
+                self.k_im.into_tensor_arg(),
+                self.p_re.into_tensor_arg(),
+                self.p_im.into_tensor_arg(),
+                self.z_partial.into_tensor_arg(),
+                nf * nf,
+                wg,
+                st.log2_wg,
+            );
+        }
+
+        self.plan_1.inverse_from_transposed(
+            client,
+            &self.p_re,
+            &self.p_im,
+            &self.tmp_re,
+            &self.tmp_im,
+            m..2 * m,
+        );
+
+        unsafe {
+            tsne3k_gather::launch_unchecked::<T>(
+                client,
+                st.cubes_pts.clone(),
+                dim,
+                self.tmp_re.into_tensor_arg(),
+                self.tmp_im.into_tensor_arg(),
+                bins.box_id.into_tensor_arg(),
+                bins.wx.into_tensor_arg(),
+                bins.wy.into_tensor_arg(),
+                st.rep.into_tensor_arg(),
+                st.n as u32,
+                nb,
+                nf,
+                ni,
+                wg,
+            );
+        }
+    }
+}
+
+/// Box assignment and interpolation weights of the three-kernel variant.
+struct PointBins<T: ManifoldsFloatGpu> {
+    /// Box per point `[n]`
+    box_id: GpuTensor<u32>,
+    /// Rank inside the box `[n]`
+    slot: GpuTensor<u32>,
+    /// Points grouped by box `[n]`
+    order: GpuTensor<u32>,
+    /// X weights `[n * ni]`
+    wx: GpuTensor<T>,
+    /// Y weights `[n * ni]`
+    wy: GpuTensor<T>,
+}
+
+impl<T: ManifoldsFloatGpu> PointBins<T> {
+    /// Allocate the per-point buffers.
+    ///
+    /// ### Params
+    ///
+    /// * `n` - Number of points
+    /// * `ni` - Interpolation nodes per box
+    /// * `client` - CubeCL compute client
+    ///
+    /// ### Returns
+    ///
+    /// The buffers, uninitialised.
+    fn new(n: usize, ni: usize, client: &Client) -> Result<Self, ManifoldsError> {
+        Ok(Self {
+            box_id: GpuTensor::empty(vec![n], client)?,
+            slot: GpuTensor::empty(vec![n], client)?,
+            order: GpuTensor::empty(vec![n], client)?,
+            wx: GpuTensor::empty(vec![n * ni], client)?,
+            wy: GpuTensor::empty(vec![n * ni], client)?,
+        })
+    }
+}
+
+/// Repulsion variant with its grid-dependent device state.
+// one value per run, so the size difference does not matter
+#[allow(clippy::large_enum_variant)]
+enum Repulsion<T: ManifoldsFloatGpu> {
+    /// Three kernels, box-wise Lagrange interpolation
+    ThreeKernel {
+        /// Grid buffers and spectra
+        grid: GridBuffers<T>,
+        /// Per-point buffers, kept across grid rebuilds
+        bins: PointBins<T>,
+    },
+    /// One potential on a spline mesh
+    Spline(SplineGrid<T>),
+}
+
+impl<T: ManifoldsFloatGpu> Repulsion<T> {
+    /// Build the variant for an embedding extent.
+    ///
+    /// ### Params
+    ///
+    /// * `spline` - Spline mesh instead of three kernels
+    /// * `half_span` - Largest absolute coordinate of the embedding
+    /// * `st` - Per-point device state
+    /// * `ni` - Interpolation nodes per box of the three-kernel variant
+    /// * `limits` - Device limits
+    /// * `client` - CubeCL compute client
+    ///
+    /// ### Returns
+    ///
+    /// The variant, kernel spectra ready.
+    fn new(
+        spline: bool,
+        half_span: f64,
+        st: &TsneGpuState<T>,
+        ni: usize,
+        limits: &GpuLimits,
+        client: &Client,
+    ) -> Result<Self, ManifoldsError> {
+        Ok(if spline {
+            Self::Spline(SplineGrid::new(half_span, st.wg, limits, client)?)
+        } else {
+            let geom = GridGeometry::for_extent(half_span, ni);
+            Self::ThreeKernel {
+                grid: GridBuffers::new(geom, ni, st.wg, limits, client)?,
+                bins: PointBins::new(st.n, ni, client)?,
+            }
+        })
+    }
+
+    /// Replace the grid by one for a new extent.
+    ///
+    /// ### Params
+    ///
+    /// * `half_span` - Largest absolute coordinate to cover
+    /// * `st` - Per-point device state
+    /// * `ni` - Interpolation nodes per box of the three-kernel variant
+    /// * `limits` - Device limits
+    /// * `client` - CubeCL compute client
+    fn rebuild(
+        &mut self,
+        half_span: f64,
+        st: &TsneGpuState<T>,
+        ni: usize,
+        limits: &GpuLimits,
+        client: &Client,
+    ) -> Result<(), ManifoldsError> {
+        match self {
+            Self::ThreeKernel { grid, .. } => {
+                let geom = GridGeometry::for_extent(half_span, ni);
+                *grid = GridBuffers::new(geom, ni, st.wg, limits, client)?;
+            }
+            Self::Spline(grid) => *grid = SplineGrid::new(half_span, st.wg, limits, client)?,
+        }
+        Ok(())
+    }
+
+    /// Boxes per dimension and half-width of the current grid.
+    ///
+    /// ### Returns
+    ///
+    /// `(n_boxes, half)` as [`fft_grid_is_stale`] takes them.
+    fn geometry(&self) -> (usize, f64) {
+        match self {
+            Self::ThreeKernel { grid, .. } => (grid.geom.n_boxes, grid.geom.half),
+            Self::Spline(grid) => grid.geometry(),
+        }
+    }
+
+    /// Partials of `Z`, self terms included, and their number.
+    ///
+    /// ### Returns
+    ///
+    /// The buffer and the number of partials in it.
+    fn z_partial(&self) -> (&GpuTensor<T>, usize) {
+        match self {
+            Self::ThreeKernel { grid, .. } => (&grid.z_partial, grid.n_zp),
+            Self::Spline(grid) => (&grid.z_partial, grid.n_zp),
+        }
+    }
+
+    /// Enqueue the repulsion for the positions in `pos_a`. Leaves the raw
+    /// forces in the state's `rep` and the partials in [`Self::z_partial`].
+    ///
+    /// ### Params
+    ///
+    /// * `client` - CubeCL compute client
+    /// * `st` - Per-point device state
+    fn enqueue(&self, client: &Client, st: &TsneGpuState<T>) {
+        match self {
+            Self::ThreeKernel { grid, bins } => grid.enqueue_repulsion(client, st, bins),
+            Self::Spline(grid) => grid.enqueue_repulsion(client, st),
+        }
+    }
 }
 
 /// Grid-independent device state.
-struct TsneGpuState<T: ManifoldsFloatGpu> {
+pub(crate) struct TsneGpuState<T: ManifoldsFloatGpu> {
     /// Positions, current `[2n]`
-    pos_a: GpuTensor<T>,
+    pub(crate) pos_a: GpuTensor<T>,
     /// Positions, next `[2n]`
     pos_b: GpuTensor<T>,
     /// Momentum `[2n]`
@@ -1154,20 +1466,8 @@ struct TsneGpuState<T: ManifoldsFloatGpu> {
     indices: GpuTensor<u32>,
     /// CSR affinities `[nnz]`
     values: GpuTensor<T>,
-    /// Box per point `[n]`
-    box_id: GpuTensor<u32>,
-    /// Rank inside the box `[n]`
-    slot: GpuTensor<u32>,
-    /// Points grouped by box `[n]`
-    order: GpuTensor<u32>,
-    /// X weights `[n * ni]`
-    wx: GpuTensor<T>,
-    /// Y weights `[n * ni]`
-    wy: GpuTensor<T>,
     /// Raw repulsion `[2n]`
-    rep: GpuTensor<T>,
-    /// Partials of `Z` `[n_cubes]`
-    z_partial: GpuTensor<T>,
+    pub(crate) rep: GpuTensor<T>,
     /// Partials of the position sums `[2 * n_cubes]`
     mean_partial: GpuTensor<T>,
     /// Partials of the extent `[n_cubes]`
@@ -1179,17 +1479,15 @@ struct TsneGpuState<T: ManifoldsFloatGpu> {
     /// Whether the DREAMS step is compiled in
     dreams: bool,
     /// Number of points
-    n: usize,
-    /// Interpolation nodes per box
-    ni: usize,
+    pub(crate) n: usize,
     /// Workgroup width, a power of two
-    wg: u32,
+    pub(crate) wg: u32,
     /// `log2(wg)`
-    log2_wg: u32,
+    pub(crate) log2_wg: u32,
     /// Attraction walks the CSR one row per plane, see [`tsne3k_update`]
     plane_rows: bool,
     /// One cube per `wg` points
-    cubes_pts: CubeCount,
+    pub(crate) cubes_pts: CubeCount,
     /// Number of cubes in `cubes_pts`
     n_cubes_pts: usize,
 }
@@ -1203,7 +1501,6 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
     /// * `embd` - Embedding `[n][2]`
     /// * `graph` - Symmetric t-SNE affinities over the same `n` points
     /// * `dreams` - DREAMS regulariser state, or `None`
-    /// * `ni` - Interpolation nodes per box
     /// * `limits` - Device limits
     /// * `client` - CubeCL compute client
     ///
@@ -1214,7 +1511,6 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
         embd: &[Vec<T>],
         graph: &CoordinateList<T>,
         dreams: Option<&DreamsState<T>>,
-        ni: usize,
         limits: &GpuLimits,
         client: &Client,
     ) -> Result<(Self, f64), ManifoldsError> {
@@ -1232,24 +1528,7 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
             1u32 << (31 - w.leading_zeros())
         };
 
-        let adj = coo_to_adjacency_list(graph);
-        let mut indptr = Vec::with_capacity(n + 1);
-        indptr.push(0u32);
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        for row in &adj {
-            for &(j, w) in row {
-                indices.push(j as u32);
-                values.push(w);
-            }
-            indptr.push(indices.len() as u32);
-        }
-        // keep bindings valid on an edgeless graph
-        if indices.is_empty() {
-            indices.push(0);
-            values.push(T::zero());
-        }
-        let nnz = indices.len();
+        let csr = DeviceCsr::from_coo(graph, None);
 
         let mut pos_flat = Vec::with_capacity(2 * n);
         let mut half_span = 0.0f64;
@@ -1285,23 +1564,16 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
             pos_b: GpuTensor::empty(vec![2 * n], client)?,
             vel: GpuTensor::from_slice(&vec![T::zero(); 2 * n], vec![2 * n], client)?,
             gains: GpuTensor::from_slice(&vec![T::one(); 2 * n], vec![2 * n], client)?,
-            indptr: GpuTensor::from_slice(&indptr, vec![n + 1], client)?,
-            indices: GpuTensor::from_slice(&indices, vec![nnz], client)?,
-            values: GpuTensor::from_slice(&values, vec![nnz], client)?,
-            box_id: GpuTensor::empty(vec![n], client)?,
-            slot: GpuTensor::empty(vec![n], client)?,
-            order: GpuTensor::empty(vec![n], client)?,
-            wx: GpuTensor::empty(vec![n * ni], client)?,
-            wy: GpuTensor::empty(vec![n * ni], client)?,
+            indptr: GpuTensor::from_slice(&csr.indptr, vec![n + 1], client)?,
+            indices: GpuTensor::from_slice(&csr.indices, vec![csr.indices.len()], client)?,
+            values: GpuTensor::from_slice(&csr.values, vec![csr.values.len()], client)?,
             rep: GpuTensor::empty(vec![2 * n], client)?,
-            z_partial: GpuTensor::empty(vec![n_cubes_pts], client)?,
             mean_partial: GpuTensor::empty(vec![2 * n_cubes_pts], client)?,
             extent_partial: GpuTensor::empty(vec![n_cubes_pts], client)?,
             norm_partial: GpuTensor::from_slice(&norm0, vec![n_cubes_pts], client)?,
             reference: GpuTensor::from_slice(&reference, vec![reference.len()], client)?,
             dreams: dreams.is_some(),
             n,
-            ni,
             wg,
             log2_wg: wg.trailing_zeros(),
             plane_rows: plane_partitions(wg, limits).is_some(),
@@ -1311,164 +1583,41 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
         Ok((st, half_span))
     }
 
-    /// Enqueue the repulsion for the positions in `pos_a`: bucketing, splat,
-    /// convolution and gather. Leaves the raw forces in `rep` and the `Z`
-    /// partials in `z_partial`.
+    /// Relabel the points along a Hilbert curve over the current layout.
+    ///
+    /// The extent and norm partials stay valid: only their reduction over all
+    /// points is ever read.
     ///
     /// ### Params
     ///
+    /// * `graph` - The affinity graph the state was uploaded with
     /// * `client` - CubeCL compute client
-    /// * `grid` - Grid buffers and spectra
-    fn enqueue_repulsion(&self, client: &Client, grid: &GridBuffers<T>) {
-        let g = &grid.geom;
-        let nb = g.n_boxes as u32;
-        let nf = g.n_fft as u32;
-        let ni = self.ni as u32;
-        let wg = self.wg;
-        let dim = CubeDim::new_1d(wg);
+    ///
+    /// ### Returns
+    ///
+    /// Permutation `order[new] = old`. Call at most once per run: `old` is the
+    /// input label only the first time.
+    fn relabel(
+        &mut self,
+        graph: &CoordinateList<T>,
+        client: &Client,
+    ) -> Result<Vec<usize>, ManifoldsError> {
+        let order = layout_order(&self.pos_a.clone().read(client)?);
+        let csr = DeviceCsr::from_coo(graph, Some(&order));
+        let shape = vec![csr.indices.len()];
+        self.indptr = GpuTensor::from_slice(&csr.indptr, vec![self.n + 1], client)?;
+        self.indices = GpuTensor::from_slice(&csr.indices, shape.clone(), client)?;
+        self.values = GpuTensor::from_slice(&csr.values, shape, client)?;
 
-        unsafe {
-            tsne3k_prep::launch_unchecked::<T>(
-                client,
-                self.cubes_pts.clone(),
-                dim,
-                self.pos_a.into_tensor_arg(),
-                self.box_id.into_tensor_arg(),
-                self.slot.into_tensor_arg(),
-                self.wx.into_tensor_arg(),
-                self.wy.into_tensor_arg(),
-                grid.box_count.into_tensor_arg(),
-                self.n as u32,
-                nb,
-                T::from_f64(-g.half).unwrap(),
-                T::from_f64(g.box_width()).unwrap(),
-                ni,
-                wg,
-            );
-            tsne3k_scan::launch_unchecked(
-                client,
-                CubeCount::Static(1, 1, 1),
-                dim,
-                grid.box_count.into_tensor_arg(),
-                grid.box_start.into_tensor_arg(),
-                nb * nb,
-                wg,
-            );
-            tsne3k_scatter::launch_unchecked(
-                client,
-                self.cubes_pts.clone(),
-                dim,
-                self.box_id.into_tensor_arg(),
-                self.slot.into_tensor_arg(),
-                grid.box_start.into_tensor_arg(),
-                self.order.into_tensor_arg(),
-                self.n as u32,
-                wg,
-            );
-            match &grid.splat_plane {
-                Some((cubes_boxes, plane)) => {
-                    tsne3k_splat_clear::launch_unchecked::<T>(
-                        client,
-                        grid.cubes_grid.clone(),
-                        dim,
-                        grid.g_re.into_tensor_arg(),
-                        grid.g_im.into_tensor_arg(),
-                        nb * ni,
-                        nf,
-                        wg,
-                    );
-                    tsne3k_splat_plane::launch_unchecked::<T>(
-                        client,
-                        cubes_boxes.clone(),
-                        CubeDim::new_1d(*plane),
-                        self.order.into_tensor_arg(),
-                        grid.box_start.into_tensor_arg(),
-                        self.wx.into_tensor_arg(),
-                        self.wy.into_tensor_arg(),
-                        grid.g_re.into_tensor_arg(),
-                        nb,
-                        nf,
-                        ni,
-                    );
-                }
-                None => {
-                    tsne3k_splat::launch_unchecked::<T>(
-                        client,
-                        grid.cubes_grid.clone(),
-                        dim,
-                        self.order.into_tensor_arg(),
-                        grid.box_start.into_tensor_arg(),
-                        self.wx.into_tensor_arg(),
-                        self.wy.into_tensor_arg(),
-                        grid.g_re.into_tensor_arg(),
-                        grid.g_im.into_tensor_arg(),
-                        nb,
-                        nf,
-                        ni,
-                        wg,
-                    );
-                }
-            }
+        let mut pairs = vec![&mut self.pos_a, &mut self.vel, &mut self.gains];
+        if self.dreams {
+            pairs.push(&mut self.reference);
         }
-
-        // spectra stay transposed between the two transforms; only the
-        // first m rows of charges are nonzero and only rows m..2m of the
-        // convolution are read
-        let m = g.n_boxes * self.ni;
-        grid.plan_1.forward_transposed(
-            client,
-            &grid.g_re,
-            &grid.g_im,
-            &grid.tmp_re,
-            &grid.tmp_im,
-            m,
-        );
-
-        unsafe {
-            tsne3k_hadamard::launch_unchecked::<T>(
-                client,
-                grid.cubes_grid.clone(),
-                dim,
-                grid.tmp_re.into_tensor_arg(),
-                grid.tmp_im.into_tensor_arg(),
-                grid.k_re.into_tensor_arg(),
-                grid.k_im.into_tensor_arg(),
-                grid.p_re.into_tensor_arg(),
-                grid.p_im.into_tensor_arg(),
-                nf * nf,
-                wg,
-            );
+        for t in pairs {
+            let moved = permute_pairs(&t.clone().read(client)?, &order);
+            *t = GpuTensor::from_slice(&moved, vec![moved.len()], client)?;
         }
-
-        grid.plan_2.inverse_from_transposed(
-            client,
-            &grid.p_re,
-            &grid.p_im,
-            &grid.tmp_re,
-            &grid.tmp_im,
-            m..2 * m,
-        );
-
-        unsafe {
-            tsne3k_gather::launch_unchecked::<T>(
-                client,
-                self.cubes_pts.clone(),
-                dim,
-                grid.tmp_re.into_tensor_arg(),
-                grid.tmp_im.into_tensor_arg(),
-                self.box_id.into_tensor_arg(),
-                self.wx.into_tensor_arg(),
-                self.wy.into_tensor_arg(),
-                self.rep.into_tensor_arg(),
-                self.z_partial.into_tensor_arg(),
-                self.n as u32,
-                nb,
-                nf,
-                ni,
-                wg,
-                self.log2_wg,
-            );
-        }
+        Ok(order)
     }
 
     /// Enqueue the attraction, the gains / momentum step from `pos_a` into
@@ -1477,10 +1626,12 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
     /// ### Params
     ///
     /// * `client` - CubeCL compute client
+    /// * `repulsion` - Supplies the `Z` partials
     /// * `sched` - Per-epoch scalars
-    fn enqueue_step(&self, client: &Client, sched: &StepScalars<T>) {
+    fn enqueue_step(&self, client: &Client, repulsion: &Repulsion<T>, sched: &StepScalars<T>) {
         let wg = self.wg;
         let dim = CubeDim::new_1d(wg);
+        let (z_partial, n_zp) = repulsion.z_partial();
         unsafe {
             tsne3k_update::launch_unchecked::<T>(
                 client,
@@ -1491,7 +1642,7 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
                 self.vel.into_tensor_arg(),
                 self.gains.into_tensor_arg(),
                 self.rep.into_tensor_arg(),
-                self.z_partial.into_tensor_arg(),
+                z_partial.into_tensor_arg(),
                 self.indptr.into_tensor_arg(),
                 self.indices.into_tensor_arg(),
                 self.values.into_tensor_arg(),
@@ -1499,6 +1650,7 @@ impl<T: ManifoldsFloatGpu> TsneGpuState<T> {
                 self.reference.into_tensor_arg(),
                 self.norm_partial.into_tensor_arg(),
                 self.n as u32,
+                n_zp as u32,
                 self.n_cubes_pts as u32,
                 sched.exag,
                 sched.lr,
@@ -1595,6 +1747,73 @@ pub fn optimise_fft3k_tsne_gpu<T>(
 where
     T: ManifoldsFloatGpu,
 {
+    optimise_fft_tsne_gpu_impl(embd, params, graph, dreams, device, verbose, false)
+}
+
+/// Optimise a 2D embedding with device-resident spline FFT t-SNE.
+///
+/// Same loop as [`optimise_fft3k_tsne_gpu`] with the repulsion of
+/// `optimise_fft_spline_tsne`.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters. `n_interp_points` is not used
+/// * `graph` - Symmetric t-SNE affinities
+/// * `dreams` - DREAMS regulariser state, or `None` for plain t-SNE. When
+///   set, active in every epoch, early exaggeration included
+/// * `device` - CubeCL device
+/// * `verbose` - `0` silent, `1` normal, `2` detailed
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_fft3k_tsne_gpu`].
+///
+/// ### References
+///
+/// Essmann et al., Journal of Chemical Physics, 1995 (smooth particle mesh
+/// Ewald).
+pub fn optimise_fft_spline_tsne_gpu<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    dreams: Option<&DreamsState<T>>,
+    device: Device,
+    verbose: usize,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloatGpu,
+{
+    optimise_fft_tsne_gpu_impl(embd, params, graph, dreams, device, verbose, true)
+}
+
+/// Shared device-resident FFT t-SNE loop.
+///
+/// ### Params
+///
+/// * `embd` - Initial embedding `[n][2]`, overwritten with the result
+/// * `params` - Optimisation hyperparameters
+/// * `graph` - Symmetric t-SNE affinities
+/// * `dreams` - DREAMS regulariser state, or `None`
+/// * `device` - CubeCL device
+/// * `verbose` - Verbosity level
+/// * `spline` - Spline mesh instead of three kernels
+///
+/// ### Returns
+///
+/// `Ok(())` on success; errors as [`optimise_fft3k_tsne_gpu`].
+fn optimise_fft_tsne_gpu_impl<T>(
+    embd: &mut [Vec<T>],
+    params: &TsneOptimParams<T>,
+    graph: &CoordinateList<T>,
+    dreams: Option<&DreamsState<T>>,
+    device: Device,
+    verbose: usize,
+    spline: bool,
+) -> Result<(), ManifoldsError>
+where
+    T: ManifoldsFloatGpu,
+{
     let verbosity = parse_verbosity_level(verbose);
     let n = embd.len();
     if n == 0 {
@@ -1608,14 +1827,8 @@ where
 
     let client = device.client();
     let limits = GpuLimits::from_client(&client);
-    let (mut st, half_span) = TsneGpuState::<T>::upload(embd, graph, dreams, ni, &limits, &client)?;
-    let mut grid = GridBuffers::<T>::new(
-        GridGeometry::for_extent(half_span, ni),
-        ni,
-        st.wg,
-        &limits,
-        &client,
-    )?;
+    let (mut st, half_span) = TsneGpuState::<T>::upload(embd, graph, dreams, &limits, &client)?;
+    let mut repulsion = Repulsion::<T>::new(spline, half_span, &st, ni, &limits, &client)?;
 
     let lr = params.get_lr(n);
     let mut sched = StepScalars {
@@ -1631,6 +1844,8 @@ where
     };
 
     let mut last_span = half_span;
+    let relabel_at = relabel_epoch(n, params);
+    let mut order = None;
 
     for epoch in 0..params.n_epochs {
         if epoch > 0 && epoch % GRID_CHECK_INTERVAL == 0 {
@@ -1638,21 +1853,23 @@ where
             let span = ext.iter().fold(0.0f64, |a, v| a.max(v.to_f64().unwrap()));
             let ahead = span + GRID_GROWTH_SAFETY * (span - last_span).max(0.0);
             last_span = span;
-            if grid.geom.needs_rebuild(ahead, ni) {
-                grid = GridBuffers::new(
-                    GridGeometry::for_extent(ahead, ni),
-                    ni,
-                    st.wg,
-                    &limits,
-                    &client,
-                )?;
+            let (n_boxes, half) = repulsion.geometry();
+            if fft_grid_is_stale(ahead, n_boxes, half) {
+                repulsion.rebuild(ahead, &st, ni, &limits, &client)?;
             }
             if verbosity.normal_verbosity() && epoch % 50 == 0 {
                 println!(
                     "  Epoch {}/{} | extent = {:.1} | n_boxes = {}",
-                    epoch, params.n_epochs, span, grid.geom.n_boxes
+                    epoch,
+                    params.n_epochs,
+                    span,
+                    repulsion.geometry().0
                 );
             }
+        }
+
+        if relabel_at == Some(epoch) {
+            order = Some(st.relabel(graph, &client)?);
         }
 
         sched.momentum = T::from_f64(if epoch < TSNE_MOMENTUM_SWITCH_ITER {
@@ -1670,13 +1887,14 @@ where
             sched.dreams_coef = d.step_coef(sched.exag);
         }
 
-        st.enqueue_repulsion(&client, &grid);
-        st.enqueue_step(&client, &sched);
+        repulsion.enqueue(&client, &st);
+        st.enqueue_step(&client, &repulsion, &sched);
         std::mem::swap(&mut st.pos_a, &mut st.pos_b);
     }
 
     let out = st.pos_a.read(&client)?;
-    for (i, p) in embd.iter_mut().enumerate() {
+    for i in 0..n {
+        let p = &mut embd[order.as_ref().map_or(i, |o| o[i])];
         p[0] = out[2 * i];
         p[1] = out[2 * i + 1];
     }
@@ -1733,48 +1951,52 @@ mod tests {
     fn test_grid_geometry_mirrors_cpu() {
         for half_span in [0.5, 12.0, 40.0, 69.0, 150.0] {
             let g = GridGeometry::for_extent(half_span, 3);
-            let (nb, bw, half) = fft_grid_geometry(half_span, TSNE_FFT_MIN_INTERVALS);
+            let (nb, half) = fft_grid_geometry(half_span);
             assert_eq!(g.n_boxes, nb);
             assert!((g.half - half).abs() < 1e-12);
-            assert!((g.box_width() - bw).abs() < 1e-12);
             assert!(g.n_fft.is_power_of_two() && g.n_fft >= 2 * 3 * nb);
             assert!(
-                !g.needs_rebuild(half_span, 3),
+                !fft_grid_is_stale(half_span, g.n_boxes, g.half),
                 "fresh grid should fit {half_span}"
             );
             assert!(
-                g.needs_rebuild(g.half, 3),
+                fft_grid_is_stale(g.half, g.n_boxes, g.half),
                 "extent at the edge must rebuild"
             );
         }
     }
 
-    #[test]
-    fn test_gpu_repulsion_matches_direct() {
+    /// Every point linked to the ones 7 and 611 labels on, both ways, with
+    /// weights that differ per edge.
+    fn ring_graph(n: usize) -> CoordinateList<f32> {
+        let mut graph = empty_graph(n);
+        for i in 0..n {
+            for d in [7, 611] {
+                let j = (i + d) % n;
+                let w = (1 + i % 5) as f32 / (10 * n) as f32;
+                graph.row_indices.extend([i, j]);
+                graph.col_indices.extend([j, i]);
+                graph.values.extend([w, w]);
+            }
+        }
+        graph
+    }
+
+    /// Relative errors of `Z` and of the forces against direct sums.
+    fn repulsion_errors(spline: bool) -> (f64, f64) {
         let n = 2_000;
         let embd = clustered(n, 30.0);
         let client = <WgpuRuntime>::client(&WgpuDevice::default());
         let limits = GpuLimits::from_client(&client);
         let (st, half_span) =
-            TsneGpuState::<f32>::upload(&embd, &empty_graph(n), None, 3, &limits, &client).unwrap();
-        let grid = GridBuffers::<f32>::new(
-            GridGeometry::for_extent(half_span, 3),
-            3,
-            st.wg,
-            &limits,
-            &client,
-        )
-        .unwrap();
-        st.enqueue_repulsion(&client, &grid);
+            TsneGpuState::<f32>::upload(&embd, &empty_graph(n), None, &limits, &client).unwrap();
+        let repulsion = Repulsion::<f32>::new(spline, half_span, &st, 3, &limits, &client).unwrap();
+        // twice: the spline mesh must come back zeroed
+        repulsion.enqueue(&client, &st);
+        repulsion.enqueue(&client, &st);
         let rep = st.rep.clone().read(&client).unwrap();
-        let z: f64 = st
-            .z_partial
-            .clone()
-            .read(&client)
-            .unwrap()
-            .iter()
-            .map(|&v| v as f64)
-            .sum();
+        let partials = repulsion.z_partial().0.clone().read(&client).unwrap();
+        let z = partials.iter().map(|&v| v as f64).sum::<f64>() - n as f64;
 
         let (mut z_ex, mut num, mut den) = (0.0f64, 0.0f64, 0.0f64);
         let mut f_ex = vec![(0.0f64, 0.0f64); n];
@@ -1796,10 +2018,70 @@ mod tests {
             num += (gx - rx).powi(2) + (gy - ry).powi(2);
             den += rx * rx + ry * ry;
         }
-        let z_err = (z - z_ex).abs() / z_ex;
-        let f_err = (num / den).sqrt();
-        assert!(z_err < 1e-2, "Z relative error {z_err:.3e}");
-        assert!(f_err < 0.05, "force relative RMS {f_err:.3e}");
+        ((z - z_ex).abs() / z_ex, (num / den).sqrt())
+    }
+
+    #[test]
+    fn test_gpu_repulsion_matches_direct() {
+        for (spline, z_tol, f_tol) in [(false, 1e-2, 0.05), (true, 1e-3, 1e-2)] {
+            let (z_err, f_err) = repulsion_errors(spline);
+            assert!(z_err < z_tol, "spline {spline}: Z error {z_err:.3e}");
+            assert!(f_err < f_tol, "spline {spline}: force error {f_err:.3e}");
+        }
+    }
+
+    #[test]
+    fn test_gpu_relabelled_step_matches_plain() {
+        let n = 2_000;
+        let embd = clustered(n, 30.0);
+        let graph = ring_graph(n);
+        let reference: Vec<Vec<f32>> = embd.iter().rev().cloned().collect();
+        let dreams = DreamsState::new(0.2f32, &reference).unwrap();
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let limits = GpuLimits::from_client(&client);
+        let sched = StepScalars {
+            exag: 4.0f32,
+            lr: 50.0,
+            momentum: 0.5,
+            min_gain: 0.01,
+            max_step: 5.0,
+            z_floor: 1e-12,
+            inv_ref_norm: (1.0 / dreams.ref_norm()) as f32,
+            dreams_keep: 0.8,
+            dreams_coef: 0.1,
+        };
+        let step = |moved: bool| {
+            let (mut st, half_span) =
+                TsneGpuState::upload(&embd, &graph, Some(&dreams), &limits, &client).unwrap();
+            // distinct per point, so a mixed-up label shows
+            let vel: Vec<f32> = (0..2 * n).map(|i| 1e-4 * i as f32).collect();
+            let gains: Vec<f32> = (0..2 * n).map(|i| 1.0 + 1e-3 * i as f32).collect();
+            st.vel = GpuTensor::from_slice(&vel, vec![2 * n], &client).unwrap();
+            st.gains = GpuTensor::from_slice(&gains, vec![2 * n], &client).unwrap();
+            let rep = Repulsion::new(true, half_span, &st, 3, &limits, &client).unwrap();
+            let order = if moved {
+                st.relabel(&graph, &client).unwrap()
+            } else {
+                (0..n).collect()
+            };
+            rep.enqueue(&client, &st);
+            st.enqueue_step(&client, &rep, &sched);
+            let out = st.pos_b.clone().read(&client).unwrap();
+            let mut back = vec![[0.0f32; 2]; n];
+            for (i, &old) in order.iter().enumerate() {
+                back[old] = [out[2 * i], out[2 * i + 1]];
+            }
+            back
+        };
+        let (plain, moved) = (step(false), step(true));
+        let mut largest_step = 0.0f32;
+        for ((a, b), p) in plain.iter().zip(&moved).zip(&embd) {
+            for d in 0..2 {
+                largest_step = largest_step.max((a[d] - p[d]).abs());
+                assert!((a[d] - b[d]).abs() < 1e-3, "{a:?} vs {b:?}");
+            }
+        }
+        assert!(largest_step > 0.1);
     }
 
     #[test]

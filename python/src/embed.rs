@@ -98,8 +98,8 @@ pub fn densmap<'py>(
 /// * `params` - Parameters, as built by the Python layer. See
 ///   [`crate::params::tsne`].
 /// * `approx` - Repulsive-force approximation: `"barnes_hut"`, `"qd"`
-///   (quick-and-dirty Barnes-Hut), `"fft"` (FFT interpolation, four terms)
-///   or `"fft_3k"` (three kernels).
+///   (quick-and-dirty Barnes-Hut), `"fft"` (FFT interpolation, four terms),
+///   `"fft_3k"` (three kernels) or `"fft_spline"` (B-spline mesh).
 /// * `knn_indices` - Optional `(n, k)` precomputed neighbour indices.
 /// * `knn_distances` - Optional `(n, k)` distances, same dtype as `x`.
 /// * `seed` - Fixes the initialisation.

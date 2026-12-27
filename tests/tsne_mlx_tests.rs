@@ -118,25 +118,19 @@ fn affine_r2(embd: &[Vec<f32>], reference: &[Vec<f32>]) -> f64 {
 // Tests //
 ///////////
 
-/// Test 1: MLX three-kernel FFT t-SNE separates the diagnostic clusters
+/// Test 1: Both MLX FFT t-SNE variants separate the diagnostic clusters
 #[test]
 fn tsne_mlx_integration_01_quality() {
     let (data, labels) = create_diagnostic_data(100, 10, 123);
     let data = mat_to_f32(data);
 
-    let embd = tsne(
-        data.as_ref(),
-        None,
-        &tsne_params(100.0, 500),
-        "fft_3k_mlx",
-        42,
-        0,
-    )
-    .unwrap();
-    assert!(embd.iter().flatten().all(|x| x.is_finite()));
-    let sep = separation(&embd, &labels);
-    println!("MLX three-kernel FFT separation ratio: {sep:.2}");
-    assert!(sep > 1.0);
+    for approx in ["fft_3k_mlx", "fft_spline_mlx"] {
+        let embd = tsne(data.as_ref(), None, &tsne_params(100.0, 500), approx, 42, 0).unwrap();
+        assert!(embd.iter().flatten().all(|x| x.is_finite()));
+        let sep = separation(&embd, &labels);
+        println!("{approx} separation ratio: {sep:.2}");
+        assert!(sep > 1.0, "{approx}");
+    }
 }
 
 /// Test 2: Same seed, structurally the same embedding. Not bit-exact: the

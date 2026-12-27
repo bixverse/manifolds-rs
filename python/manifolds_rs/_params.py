@@ -173,7 +173,7 @@ SYMMETRIES: frozenset[str] = frozenset(
 )
 
 #: t-SNE repulsion approximations, from `parse_tsne_optimiser`. The MLX
-#: three-kernel FFT is accepted by both entry points.
+#: FFT optimisers are accepted by both entry points.
 TSNE_APPROX: frozenset[str] = frozenset(
     {
         "barnes_hut",
@@ -184,13 +184,17 @@ TSNE_APPROX: frozenset[str] = frozenset(
         "qd",
         "fft",
         "fft_3k",
+        "fft_spline",
         "3-kernel",
     }
-) | (frozenset({"fft_3k_mlx"}) if _MLX else frozenset())
+) | (frozenset({"fft_3k_mlx", "fft_spline_mlx"}) if _MLX else frozenset())
 
-#: As `TSNE_APPROX`, plus the device-resident three-kernel FFT optimiser. Only
-#: `tsne_gpu` accepts it.
-TSNE_APPROX_GPU: frozenset[str] = TSNE_APPROX | {"fft_3k_gpu"}
+#: As `TSNE_APPROX`, plus the device-resident FFT optimisers. Only
+#: `tsne_gpu` accepts them.
+TSNE_APPROX_GPU: frozenset[str] = TSNE_APPROX | {
+    "fft_3k_gpu",
+    "fft_spline_gpu",
+}
 
 #: ForceAtlas2 repulsion approximations, from `parse_fa2_optimiser`.
 FA2_APPROX: frozenset[str] = frozenset({"barnes_hut", "barnes-hut", "barnes hut", "bh"})

@@ -13,6 +13,10 @@ pub mod pacmap_optimiser;
 pub mod tsne_optimiser;
 #[cfg(feature = "gpu")]
 pub mod tsne_optimiser_gpu;
+#[cfg(any(feature = "gpu", mlx_available))]
+pub(crate) mod tsne_relabel;
+#[cfg(feature = "gpu")]
+pub mod tsne_spline_gpu;
 pub mod umap_csr;
 pub mod umap_init_balance;
 pub mod umap_optimiser_v06;

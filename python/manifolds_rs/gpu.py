@@ -14,10 +14,10 @@ backend rather than choices:
   ``"pipnn_gpu"`` and ``"exhaustive_gpu"``, with their own knobs. See
   `NeighbourParamsGpu`.
 - **Only the search and the optimiser run on the device.** The UMAP Adam update,
-  the t-SNE optimiser with ``approx="fft_3k_gpu"``, and the SVD and k-means of
-  PHATE's spectral landmark selection. Graph construction and the initialisation
-  stay on the CPU, so a small dataset can easily come out slower than the CPU
-  path once the transfers are paid for. Measure.
+  the t-SNE optimiser with ``approx="fft_3k_gpu"`` or ``"fft_spline_gpu"``, and
+  the SVD and k-means of PHATE's spectral landmark selection. Graph construction
+  and the initialisation stay on the CPU, so a small dataset can easily come out
+  slower than the CPU path once the transfers are paid for. Measure.
 - **Reproducible in structure, not in coordinates.** The device searches are not
   always bit-stable at scale, and the optimiser amplifies a small difference in
   the graph into visibly different positions. Cluster structure is preserved
@@ -258,7 +258,8 @@ class TSNEGpu(BaseEmbedding):
     With ``approx="barnes_hut"`` only the search moves to the device and the
     repulsion stays on the CPU. ``approx="fft_3k_gpu"`` runs the whole
     optimisation on the device as well: FFT-interpolated repulsion with three
-    kernels, the embedding resident on the GPU throughout.
+    kernels, the embedding resident on the GPU throughout. ``"fft_spline_gpu"``
+    does the same on a smooth B-spline mesh, which is more accurate.
 
     The search defaults to ``"ivf_gpu"`` rather than ``"nndescent_gpu"``: t-SNE
     asks for ``3 * perplexity`` neighbours, and IVF holds up better at that `k`.
@@ -272,8 +273,9 @@ class TSNEGpu(BaseEmbedding):
         init: ``"pca"``, ``"spectral"`` or ``"random"``.
         ann: ``"nndescent_gpu"``, ``"ivf_gpu"``, ``"pipnn_gpu"`` or
             ``"exhaustive_gpu"``.
-        approx: ``"barnes_hut"``, ``"qd"``, ``"fft"`` or ``"fft_3k"`` (CPU
-            optimisers, see `TSNE`), or ``"fft_3k_gpu"`` (GPU optimiser).
+        approx: ``"barnes_hut"``, ``"qd"``, ``"fft"``, ``"fft_3k"`` or
+            ``"fft_spline"`` (CPU optimisers, see `TSNE`), or ``"fft_3k_gpu"``
+            or ``"fft_spline_gpu"`` (GPU optimisers).
         randomised: Use randomised SVD for the PCA initialisation.
         init_range: Scale of the initial coordinates.
         seed: Fixes the initialisation.
@@ -342,8 +344,8 @@ class DREAMSGpu(ReferenceEmbedding):
     """DREAMS with a GPU neighbour search and, optionally, a GPU optimiser.
 
     t-SNE regularised towards a global reference embedding, as `DREAMS`, with
-    the device split of `TSNEGpu`. ``approx="fft_3k_gpu"`` runs the whole
-    optimisation on the device.
+    the device split of `TSNEGpu`. ``approx="fft_3k_gpu"`` and
+    ``"fft_spline_gpu"`` run the whole optimisation on the device.
 
     Args:
         lambda_: Regularisation strength, in ``[0, 1]``.
