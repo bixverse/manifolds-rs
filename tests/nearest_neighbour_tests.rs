@@ -88,9 +88,7 @@ fn knn_returns_true_euclidean_not_squared() {
 #[test]
 fn euclidean_and_l2_are_the_same_metric() {
     // `parse_ann_dist` maps both onto `SquaredEuclidean`, so the searches are
-    // identical. Downstream used to decide whether to square again by comparing
-    // the metric name against `"euclidean"`, which made `"l2"` a different
-    // algorithm with the same neighbours.
+    // identical and both names must be treated as squared downstream
     assert!(metric_returns_squared("euclidean"));
     assert!(metric_returns_squared("l2"));
     assert!(!metric_returns_squared("cosine"));

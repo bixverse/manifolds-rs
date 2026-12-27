@@ -555,9 +555,8 @@ mod tests {
 
         let d_sq = edge_distances_from_knn(&graph, &knn_indices, &knn_dists);
 
-        // kNN distances are true distances now, so squaring happens here and
-        // only here. There is no longer a mode where the input is passed
-        // through untouched.
+        // kNN distances are true distances, so squaring happens here and only
+        // here
         assert_relative_eq!(d_sq[0], 81.0);
         assert_relative_eq!(d_sq[1], 81.0);
     }

@@ -1560,14 +1560,12 @@ mod test_data_gen {
         // For 0->1: 0.5 * 0.92 + 0.5 * 0.8 = 0.86
         // For 1->0: 0.5 * 0.92 + 0.5 * 0.6 = 0.76
 
-        let edges = sym_graph.to_edge_list();
-        assert_eq!(edges.len(), 2);
-
-        let edge_01 = edges.iter().find(|&&(i, j, _)| i == 0 && j == 1).unwrap();
-        let edge_10 = edges.iter().find(|&&(i, j, _)| i == 1 && j == 0).unwrap();
-
-        assert_relative_eq!(edge_01.2, 0.86, epsilon = 1e-6);
-        assert_relative_eq!(edge_10.2, 0.76, epsilon = 1e-6);
+        assert_eq!(sym_graph.values.len(), 2);
+        for (k, &w) in sym_graph.values.iter().enumerate() {
+            let edge = (sym_graph.row_indices[k], sym_graph.col_indices[k]);
+            let expected = if edge == (0, 1) { 0.86 } else { 0.76 };
+            assert_relative_eq!(w, expected, epsilon = 1e-6);
+        }
     }
 
     #[test]
@@ -1584,12 +1582,11 @@ mod test_data_gen {
         // w_sym = 1.0 * union + 0.0 * w_ij = 0.92 for both edges
         let sym_graph = symmetrise_graph(graph.clone(), 1.0);
 
-        let edges = sym_graph.to_edge_list();
-        assert_eq!(edges.len(), 2);
+        assert_eq!(sym_graph.values.len(), 2);
 
         let union = 0.8 + 0.6 - 0.8 * 0.6;
 
-        for (_, _, w) in edges {
+        for w in sym_graph.values {
             assert_relative_eq!(w, union, epsilon = 1e-6);
         }
     }

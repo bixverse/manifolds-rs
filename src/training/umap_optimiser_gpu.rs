@@ -246,9 +246,6 @@ where
     pub n: usize,
     /// Embedding dimensionality.
     pub n_dim: usize,
-    /// Number of edges `mu` holds: undirected edges for a CSR from
-    /// `UmapCsrGraph::from_graph`, CSR entries for one from `from_entry_rows`.
-    pub n_edges: usize,
     /// Total number of optimisation epochs.
     pub n_epochs: usize,
     /// Workgroup size for every launch, resolved once from the device by
@@ -263,11 +260,8 @@ where
     /// `umap_grad_norm_sq` and reduced on the host for progress logging.
     pub grad_norm_partial: GpuTensor<T>,
 
-    /// Whether the densMAP buffers below are real (`[n]`) or `[1]` dummies.
-    /// The gradient kernel takes this as a comptime flag, so plain UMAP is
-    /// compiled without any density code at all.
-    pub dens_enabled: bool,
-    /// Z-scored original log local radii `[n]`, uploaded once.
+    /// Z-scored original log local radii `[n]`, uploaded once. This and the
+    /// densMAP buffers below are `[1]` dummies for plain UMAP.
     pub dens_r: GpuTensor<T>,
     /// Embedding log local radii `[n]`, rewritten by `umap_dens_radii` every
     /// density epoch.
@@ -367,7 +361,6 @@ where
 
             grad_norm_partial: GpuTensor::from_slice(&vec![T::zero(); n], vec![n], client)?,
 
-            dens_enabled,
             dens_r: GpuTensor::from_slice(&dens_r, vec![dens_len], client)?,
             dens_re: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
             dens_phi_sum: GpuTensor::from_slice(&dens_zeros, vec![dens_len], client)?,
@@ -379,7 +372,6 @@ where
 
             n,
             n_dim,
-            n_edges,
             n_epochs,
             wg_size,
             cubes_node,
@@ -2162,7 +2154,6 @@ mod tests {
 
             grad_norm_partial: placeholder_f.clone(),
 
-            dens_enabled: false,
             dens_r: placeholder_f.clone(),
             dens_re: placeholder_f.clone(),
             dens_phi_sum: placeholder_f.clone(),
@@ -2175,7 +2166,6 @@ mod tests {
 
             n,
             n_dim,
-            n_edges: 0,
             n_epochs: params.epochs(n),
         };
 

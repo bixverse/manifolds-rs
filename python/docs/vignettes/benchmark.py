@@ -251,8 +251,8 @@ resources = pl.DataFrame(rows)
 # every pair.
 #
 # Memory is a mixed bag. `UMAP` needs a good deal less than umap-learn. `PaCMAP`
-# and `LocalMAP` need about a quarter more than pacmap, and the GPU versions need more than the
-# CPU ones, `TSNEGpu` most of all. Short on memory? Stay on the CPU.
+# and `LocalMAP` need about a quarter more than pacmap, and the GPU versions need
+# more than the CPU ones, `TSNEGpu` most of all. Short on memory? Stay on the CPU.
 #
 # ## Other data sets
 #
@@ -278,6 +278,7 @@ def against_reference(column: str, *, speed_up: bool) -> pl.DataFrame:
         for title, (dataset, size) in OTHERS.items():
             theirs = value(dataset, size, reference, column)
             mine = value(dataset, size, own, column)
+            assert theirs is not None and mine is not None
             row[title] = theirs / mine if speed_up else mine / theirs
         rows.append(row)
     return pl.DataFrame(rows)
@@ -307,10 +308,10 @@ table(
 #   one forgives picking the 20th neighbour over the 15th.
 # - **Global**: the Spearman correlation of a million pairwise distances before
 #   and after.
-
 #
 # Up is better in both panels. On the left so is right, on the right so is left.
-# A line joins the versions of one method. Neighbours kept and seconds are on log axes.
+# A line joins the versions of one method. Neighbours kept and seconds are on log
+# axes.
 
 # %%
 # Reference, ours on the CPU, ours on the GPU, then the label offsets in points: on
@@ -415,8 +416,8 @@ quality = pl.DataFrame(
 #
 # - Every run gets its own process, one at a time on an idle machine. An untimed
 #   run on 5,000 rows goes first, except for the fresh sessions.
-# - Three seeds, we report the median. The fresh sessions at 500k are one run. umap-learn and pacmap ran unseeded, a seed
-#   would force them onto one thread.
+# - Three seeds, we report the median. The fresh sessions at 500k are one run.
+#   umap-learn and pacmap ran unseeded, a seed would force them onto one thread.
 # - 15 neighbours and `min_dist=0.1` for the UMAPs; perplexity 30 and 750
 #   iterations for the t-SNEs, 250 of them early exaggeration. Everything else is
 #   each library's default, the neighbour search included.

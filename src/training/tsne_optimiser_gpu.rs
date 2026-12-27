@@ -17,7 +17,7 @@
 //! 6. in anchor t-SNE, the distance-correlation step, see [`super::lmc_gpu`]
 //! 7. recentre
 //!
-//! Large runs relabel the points once, see [`super::tsne_relabel`].
+//! Large runs relabel the points once, see `training::tsne_relabel`.
 //!
 //! The grid geometry is the CPU path's (`fft_grid_geometry`), zero-padded to
 //! the next power of two, so both backends give comparable embeddings. The
@@ -56,9 +56,9 @@ const TSNE_GPU_WORKGROUP_SIZE: u32 = 256;
 const GRID_CHECK_INTERVAL: usize = 10;
 
 /// Multiple of the extent growth over the last check interval that the grid
-/// is sized ahead for. Sizing only for the current extent (the CPU rule, which
-/// checks every epoch) let points outrun the grid between checks and
-/// measurably shrank the final embedding.
+/// is sized ahead for. The CPU checks every epoch and sizes for the current
+/// extent; here points could outrun such a grid between checks, which shrinks
+/// the final embedding.
 const GRID_GROWTH_SAFETY: f64 = 1.5;
 
 /////////////
@@ -128,7 +128,11 @@ pub(crate) fn workgroup_sum<F: Float + CubeElement>(
 /// * `u` - Unit index
 /// * `log2_wg` - `log2(wg)`; comptime, `wg` a power of two
 #[cube]
-fn workgroup_max<F: Float + CubeElement>(sh: &mut Shared<[F]>, u: u32, #[comptime] log2_wg: u32) {
+pub(crate) fn workgroup_max<F: Float + CubeElement>(
+    sh: &mut Shared<[F]>,
+    u: u32,
+    #[comptime] log2_wg: u32,
+) {
     sync_cube();
     #[unroll]
     for k in 0..log2_wg {
@@ -2057,6 +2061,7 @@ mod tests {
         pts.iter().map(|&(x, y)| vec![x as f32, y as f32]).collect()
     }
 
+    /// Graph without edges.
     fn empty_graph(n: usize) -> CoordinateList<f32> {
         CoordinateList {
             row_indices: vec![],

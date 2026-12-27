@@ -21,7 +21,7 @@ use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
 
 use crate::prelude::*;
-use crate::training::tsne_optimiser_gpu::{plan_cubes, workgroup_sum};
+use crate::training::tsne_optimiser_gpu::{plan_cubes, workgroup_max, workgroup_sum};
 use crate::utils::lmc::{DeviceLabels, LmcState, LMC_SOFTENING, LMC_STEP_CAP};
 
 ////////////
@@ -29,15 +29,15 @@ use crate::utils::lmc::{DeviceLabels, LmcState, LMC_SOFTENING, LMC_STEP_CAP};
 ////////////
 
 /// Position moments per cube: the sums of `x`, `y` and `x^2 + y^2`.
-const N_MOMENTS: usize = 3;
+const N_MOMENTS: u32 = 3;
 
 /// Correlation sums per cube: `A`, `B`, `A^2`, `B^2` and `AB`.
-const N_SUMS: usize = 5;
+const N_SUMS: u32 = 5;
 
-/// Length of the buffer of epoch constants, see [`lmc_consts`].
-const N_CONSTS: usize = 8;
+/// Length of the buffer of epoch constants, see [`lmc_consts()`].
+const N_CONSTS: u32 = 8;
 
-/// Landmarks [`lmc_rank`] accumulates per pass over a row's data. Limited by
+/// Landmarks [`lmc_rank()`] accumulates per pass over a row's data. Limited by
 /// the registers; not tuned.
 const LANDMARK_BLOCK: u32 = 8;
 
@@ -136,7 +136,7 @@ pub fn lmc_rank<F: Float + CubeElement + LaunchArg>(
 ///
 /// ### Params
 ///
-/// * `target` - Ranks of the chunk in tiles, see [`lmc_rank`]
+/// * `target` - Ranks of the chunk in tiles, see [`lmc_rank()`]
 /// * `stat_rows` - Sampled rows `[n_stat]`
 /// * `stat_target` - Output ranks in tiles, `[tile][landmark][unit]`
 /// * `n_stat` - Number of sampled rows
@@ -224,9 +224,9 @@ pub fn lmc_moments<F: Float + CubeElement>(
     workgroup_sum::<F>(&mut sh_y, u, log2_wg);
     workgroup_sum::<F>(&mut sh_sq, u, log2_wg);
     if u == 0u32 {
-        moments[(3u32 * cube) as usize] = sh_x[0usize];
-        moments[(3u32 * cube + 1u32) as usize] = sh_y[0usize];
-        moments[(3u32 * cube + 2u32) as usize] = sh_sq[0usize];
+        moments[(N_MOMENTS * cube) as usize] = sh_x[0usize];
+        moments[(N_MOMENTS * cube + 1u32) as usize] = sh_y[0usize];
+        moments[(N_MOMENTS * cube + 2u32) as usize] = sh_sq[0usize];
     }
 }
 
@@ -253,9 +253,9 @@ fn radius_sq<F: Float + CubeElement>(
     #[comptime] wg: u32,
     #[comptime] log2_wg: u32,
 ) -> F {
-    let mx = reduce_partials::<F>(moments, sh, 3u32, 0u32, n_parts, wg, log2_wg) * inv_n;
-    let my = reduce_partials::<F>(moments, sh, 3u32, 1u32, n_parts, wg, log2_wg) * inv_n;
-    let sq = reduce_partials::<F>(moments, sh, 3u32, 2u32, n_parts, wg, log2_wg) * inv_n;
+    let mx = reduce_partials::<F>(moments, sh, N_MOMENTS, 0u32, n_parts, wg, log2_wg) * inv_n;
+    let my = reduce_partials::<F>(moments, sh, N_MOMENTS, 1u32, n_parts, wg, log2_wg) * inv_n;
+    let sq = reduce_partials::<F>(moments, sh, N_MOMENTS, 2u32, n_parts, wg, log2_wg) * inv_n;
     sq - mx * mx - my * my
 }
 
@@ -306,9 +306,9 @@ fn reduce_partials<F: Float + CubeElement>(
 ///
 /// * `pos` - Interleaved positions `[2n]`
 /// * `stat_rows` - Sampled rows `[n_stat]`
-/// * `target` - Ranks of the sampled rows in tiles, see [`lmc_rank`]
+/// * `target` - Ranks of the sampled rows in tiles, see [`lmc_rank()`]
 /// * `lm_pos` - Landmark positions `[2l]`
-/// * `moments` - Partials of [`lmc_moments`]
+/// * `moments` - Partials of [`lmc_moments()`]
 /// * `sums` - Output per-cube sums `[N_SUMS * n_cubes]`
 /// * `n_stat` - Number of sampled rows
 /// * `l` - Number of landmarks
@@ -367,7 +367,7 @@ pub fn lmc_sums<F: Float + CubeElement + LaunchArg>(
         }
     }
 
-    let base = 5u32 * cube;
+    let base = N_SUMS * cube;
     let ta = unit_sum::<F>(&mut sh, sa, log2_wg);
     let tb = unit_sum::<F>(&mut sh, sb, log2_wg);
     let taa = unit_sum::<F>(&mut sh, saa, log2_wg);
@@ -418,16 +418,7 @@ fn unit_sum<F: Float + CubeElement>(sh: &mut Shared<[F]>, v: F, #[comptime] log2
 fn unit_max<F: Float + CubeElement>(sh: &mut Shared<[F]>, v: F, #[comptime] log2_wg: u32) -> F {
     let u = UNIT_POS_X;
     sh[u as usize] = v;
-    sync_cube();
-    #[unroll]
-    for k in 0..log2_wg {
-        let s = (1u32 << log2_wg) >> (k + 1);
-        if u < s {
-            let other = sh[(u + s) as usize];
-            sh[u as usize] = F::max(sh[u as usize], other);
-        }
-        sync_cube();
-    }
+    workgroup_max::<F>(sh, u, log2_wg);
     let top = sh[0usize];
     sync_cube();
     top
@@ -442,8 +433,8 @@ fn unit_max<F: Float + CubeElement>(sh: &mut Shared<[F]>, v: F, #[comptime] log2
 ///
 /// ### Params
 ///
-/// * `moments` - Partials of [`lmc_moments`]
-/// * `sums` - Partials of [`lmc_sums`]
+/// * `moments` - Partials of [`lmc_moments()`]
+/// * `sums` - Partials of [`lmc_sums()`]
 /// * `consts` - Output `[N_CONSTS]`
 /// * `n_parts` - Number of partials in `moments` and in `sums`
 /// * `inv_n` - `1 / n_stat`
@@ -470,11 +461,11 @@ pub fn lmc_consts<F: Float + CubeElement + LaunchArg>(
     let one = F::new(1.0_f32);
 
     let r_sq = radius_sq::<F>(moments, &mut sh, n_parts, inv_n, wg, log2_wg);
-    let ma = reduce_partials::<F>(sums, &mut sh, 5u32, 0u32, n_parts, wg, log2_wg) * inv_pairs;
-    let mb = reduce_partials::<F>(sums, &mut sh, 5u32, 1u32, n_parts, wg, log2_wg) * inv_pairs;
-    let maa = reduce_partials::<F>(sums, &mut sh, 5u32, 2u32, n_parts, wg, log2_wg) * inv_pairs;
-    let mbb = reduce_partials::<F>(sums, &mut sh, 5u32, 3u32, n_parts, wg, log2_wg) * inv_pairs;
-    let mab = reduce_partials::<F>(sums, &mut sh, 5u32, 4u32, n_parts, wg, log2_wg) * inv_pairs;
+    let ma = reduce_partials::<F>(sums, &mut sh, N_SUMS, 0u32, n_parts, wg, log2_wg) * inv_pairs;
+    let mb = reduce_partials::<F>(sums, &mut sh, N_SUMS, 1u32, n_parts, wg, log2_wg) * inv_pairs;
+    let maa = reduce_partials::<F>(sums, &mut sh, N_SUMS, 2u32, n_parts, wg, log2_wg) * inv_pairs;
+    let mbb = reduce_partials::<F>(sums, &mut sh, N_SUMS, 3u32, n_parts, wg, log2_wg) * inv_pairs;
+    let mab = reduce_partials::<F>(sums, &mut sh, N_SUMS, 4u32, n_parts, wg, log2_wg) * inv_pairs;
 
     if UNIT_POS_X == 0u32 {
         let var_a = maa - ma * ma;
@@ -494,7 +485,7 @@ pub fn lmc_consts<F: Float + CubeElement + LaunchArg>(
             consts[6usize] = cap * radius;
             consts[7usize] = corr;
         } else {
-            for c in 0..8u32 {
+            for c in 0..N_CONSTS {
                 consts[c as usize] = zero;
             }
             consts[4usize] = one;
@@ -513,9 +504,9 @@ pub fn lmc_consts<F: Float + CubeElement + LaunchArg>(
 ///
 /// * `pos` - Positions before the update `[2n]`
 /// * `pos_out` - Positions after the update `[2n]`, moved
-/// * `target` - Ranks of this chunk in tiles, see [`lmc_rank`]
+/// * `target` - Ranks of this chunk in tiles, see [`lmc_rank()`]
 /// * `lm_pos` - Landmark positions `[2l]`
-/// * `consts` - Epoch constants, see [`lmc_consts`]
+/// * `consts` - Epoch constants, see [`lmc_consts()`]
 /// * `partial` - Per `wg` points of `pos_out`, the sums of `x` and `y`, or the
 ///   smallest and largest coordinate `[2 * n_cubes]`
 /// * `first_cube` - First row of the chunk, over `wg`
@@ -655,7 +646,7 @@ pub(crate) struct LmcGpu<T: ManifoldsFloatGpu> {
     moments: GpuTensor<T>,
     /// Partials of the correlation sums
     sums: GpuTensor<T>,
-    /// Epoch constants, see [`lmc_consts`]
+    /// Epoch constants, see [`lmc_consts()`]
     consts: GpuTensor<T>,
     /// Cubes over the sampled rows, or the landmarks if there are more
     cubes_stat: CubeCount,
@@ -760,9 +751,9 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
             lm_data: GpuTensor::empty(vec![l * d], client)?,
             lm_pos: GpuTensor::empty(vec![2 * l], client)?,
             ranks: GpuTensor::from_slice(&ranks, vec![ranks.len()], client)?,
-            moments: GpuTensor::empty(vec![N_MOMENTS * n_parts], client)?,
-            sums: GpuTensor::empty(vec![N_SUMS * n_parts], client)?,
-            consts: GpuTensor::empty(vec![N_CONSTS], client)?,
+            moments: GpuTensor::empty(vec![N_MOMENTS as usize * n_parts], client)?,
+            sums: GpuTensor::empty(vec![N_SUMS as usize * n_parts], client)?,
+            consts: GpuTensor::empty(vec![N_CONSTS as usize], client)?,
             cubes_stat,
             n_parts,
             labels,
@@ -843,7 +834,7 @@ impl<T: ManifoldsFloatGpu> LmcGpu<T> {
     /// * `pos_out` - Positions after it `[2n]`, moved
     /// * `partial` - Partials of `pos_out` per `wg` points, brought up to date
     /// * `extent` - `partial` holds extents rather than sums, see
-    ///   [`lmc_displace`]
+    ///   [`lmc_displace()`]
     /// * `weight` - Weight of the term this epoch
     pub(crate) fn enqueue(
         &self,

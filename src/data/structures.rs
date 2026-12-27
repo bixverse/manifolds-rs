@@ -3,7 +3,7 @@
 
 use faer::Mat;
 use faer_traits::ComplexField;
-use num_traits::{Float, Zero};
+use num_traits::Float;
 use rayon::prelude::*;
 use std::ops::{Add, Mul};
 
@@ -34,20 +34,6 @@ impl<T> CoordinateList<T>
 where
     T: Float,
 {
-    /// Generate an edge list from the COO
-    ///
-    /// ### Returns
-    ///
-    /// A vector of tuples representing the edges and their weights
-    pub fn to_edge_list(&self) -> Vec<(usize, usize, T)> {
-        self.row_indices
-            .iter()
-            .zip(&self.col_indices)
-            .zip(&self.values)
-            .map(|((&r, &c), &v)| (r, c, v))
-            .collect()
-    }
-
     /// Returns the size of the graph
     ///
     /// ### Returns
@@ -392,50 +378,6 @@ where
     }
 }
 
-/// Turn a sparse matrix into a dense one.
-///
-/// ### Params
-///
-/// * `sparse` - The sparse matrix, CSR or CSC
-///
-/// ### Returns
-///
-/// The dense matrix.
-pub fn to_dense<T>(sparse: &CompressedSparseData<T>) -> Mat<T>
-where
-    T: Clone + Float + Zero + ComplexField,
-{
-    let (nrows, ncols) = sparse.shape;
-    let mut dense = Mat::zeros(nrows, ncols);
-
-    match sparse.cs_type {
-        CompressedSparseFormat::Csr => {
-            for i in 0..nrows {
-                let start = sparse.indptr[i];
-                let end = sparse.indptr[i + 1];
-                for idx in start..end {
-                    let j = sparse.indices[idx];
-                    let val = sparse.data[idx];
-                    dense[(i, j)] = val;
-                }
-            }
-        }
-        CompressedSparseFormat::Csc => {
-            for j in 0..ncols {
-                let start = sparse.indptr[j];
-                let end = sparse.indptr[j + 1];
-                for idx in start..end {
-                    let i = sparse.indices[idx];
-                    let val = sparse.data[idx];
-                    dense[(i, j)] = val;
-                }
-            }
-        }
-    }
-
-    dense
-}
-
 ////////////////
 // SparseRows //
 ////////////////
@@ -561,23 +503,6 @@ where
 #[cfg(test)]
 mod test_data_struct {
     use super::*;
-
-    #[test]
-    fn test_sparse_graph_to_edge_list() {
-        let graph = CoordinateList {
-            row_indices: vec![0, 0, 1, 2],
-            col_indices: vec![1, 2, 2, 0],
-            values: vec![1.0, 2.0, 3.0, 4.0],
-            n_samples: 3,
-        };
-
-        let edges = graph.to_edge_list();
-        assert_eq!(edges.len(), 4);
-        assert_eq!(edges[0], (0, 1, 1.0));
-        assert_eq!(edges[1], (0, 2, 2.0));
-        assert_eq!(edges[2], (1, 2, 3.0));
-        assert_eq!(edges[3], (2, 0, 4.0));
-    }
 
     #[test]
     fn test_compressed_sparse_format() {

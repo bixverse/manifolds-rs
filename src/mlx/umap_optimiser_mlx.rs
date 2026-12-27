@@ -741,7 +741,7 @@ fn dens_update(
 /// radii kernel and a host round trip on its active epochs, as on the cubecl
 /// path. Computes in `f32` whatever `T` is.
 ///
-/// Without densMAP and from [`HILBERT_MIN_N`] nodes, the nodes are relabelled
+/// Without densMAP and from `HILBERT_MIN_N` nodes, the nodes are relabelled
 /// along a Hilbert curve over the initial layout before upload and mapped back
 /// on readback. Same result in distribution, but the negative-sampling stream
 /// differs from an unordered run at the same seed.

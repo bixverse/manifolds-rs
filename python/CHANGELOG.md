@@ -23,6 +23,8 @@ Requires `manifolds-rs` 0.14.0.
 - `PaCMAP` and `LocalMAP` are faster and need less memory. With
   `optimiser="adam_parallel"` (the default), results at the same seed differ by
   rounding.
+- ann-search-rs 0.15.1, which fixes a slowdown after matrix products on x86-64.
+  Results unchanged at the same seed.
 
 ## 0.10.0
 

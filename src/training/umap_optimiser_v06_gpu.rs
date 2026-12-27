@@ -399,7 +399,7 @@ fn v06_rank_gather<F: Float + CubeElement + LaunchArg>(
 /// the fractional part of `epoch * rate` drops below `rate`, firing `k` draws
 /// `floor(k num / den) - floor((k - 1) num / den)` negatives (one fewer at
 /// the first), and the negatives are a Weyl sequence from
-/// [`weyl_start`], each the `x / 2^32` quantile of the node's window.
+/// `weyl_start`, each the `x / 2^32` quantile of the node's window.
 /// Writes the new position to `embd_next`, since other threads still read
 /// the old one.
 ///

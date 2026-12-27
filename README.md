@@ -49,27 +49,23 @@ Optimisers and approximations are picked by string:
 | kNN, MLX | `"nndescent_mlx"`, `"ivf_mlx"`, `"pipnn_mlx"`, `"exhaustive_mlx"` |
 | k-means (IVF, KmKNN, spectral landmarks, device NN-Descent partition) | `"emeans"` (default), `"lloyd"` |
 
-`"nndescent_gpu"` and `"nndescent_mlx"` split a dataset that outgrows the
-device's buffers into overlapping k-means clusters, build them one at a time
-and merge the subgraphs. `n_clusters` on `NearestNeighbourParamsGpu`
-(`nnd_n_clusters` on `NearestNeighbourParams`) forces the split to save device
-memory; `Some(1)` turns it off.
+Which t-SNE repulsion? `"fft_spline"` on the CPU: from 10k to 200k points it is
+the fastest of the lot, with a KL divergence level with Barnes-Hut or better. On
+the device take `"fft_spline_gpu"` or `"fft_spline_mlx"` up to about 200k points
+and the `"fft_3k"` versions beyond.
 
-Which t-SNE repulsion? On the CPU take `"fft_spline"`: from 10k to 200k points it
-is the fastest of the lot and its KL divergence is level with Barnes-Hut or
-better. On the device `"fft_spline_gpu"` and `"fft_spline_mlx"` are the pick up to
-about 200k points. Beyond that the `"fft_3k"` versions are faster.
+Clusters in the wrong places? Anchor t-SNE and anchor UMAP keep the order of
+large distances. They run with the FFT repulsions for t-SNE, and with
+`"adam_parallel"` and the `"ibumap"` optimisers for UMAP.
 
-Clusters in the wrong places? Anchor t-SNE and anchor UMAP add a term that keeps
-the order of large distances. It runs with the FFT t-SNE repulsions, and with
-`"ibumap"`, `"ibumap_moments"`, `"adam_parallel"`, `"ibumap_gpu"` and
-`"ibumap_mlx"` for UMAP. The other names return an error.
+Data too big for the device? `"nndescent_gpu"` and `"nndescent_mlx"` split it into
+clusters on their own. `n_clusters` (`nnd_n_clusters` on the CPU params) forces
+the split.
 
-Distances: Euclidean and cosine. The `"nndescent"`, `"hnsw"` and `"exhaustive"` CPU
-searches also take Manhattan, which PHATE and landmark diffusion maps do not
-support. Initialisations: spectral, PCA,
-random (NCVis takes PCA, random or the original NCVis start), and for UMAP and densMAP the umap-learn 0.6 recursive one. Synthetic datasets (swiss roll, clusters, branching trajectories) ship
-with the crate for testing.
+Distances are Euclidean and cosine, plus Manhattan for the `"nndescent"`, `"hnsw"`
+and `"exhaustive"` CPU searches (not in PHATE or landmark diffusion maps).
+Initialisations are spectral, PCA and random, the umap-learn 0.6 recursive one
+for UMAP and densMAP, and the original NCVis start for NCVis.
 
 ## Installation
 
@@ -126,35 +122,25 @@ Worked examples for every method, including GPU and parametric UMAP, are in
 
 ## GPU
 
-The `gpu` feature runs on CubeCL with the wgpu backend by default, so the same
-kernels run on Metal, Vulkan and DX12; pass a `cubecl::Device::Cuda` for CUDA. The
-`*_gpu` entry points move the kNN search to the device, and UMAP's
-`"adam_gpu"` (default), `"adam_v06_gpu"` and `"ibumap_gpu"`, and t-SNE's
-`"fft_spline_gpu"` and `"fft_3k_gpu"`, move the optimiser too. `anchor_tsne_gpu`
-and `anchor_umap_gpu` run their extra term there as well, on the t-SNE keys and
-`"ibumap_gpu"`.
-`phate_gpu` also moves the randomised SVD and the k-means of spectral landmark
-selection; the diffusion time, the powering and the MDS stay on the CPU. Device
-limits are queried at runtime, never assumed.
+The `gpu` feature runs on Metal, Vulkan and DX12 through wgpu; pass a
+`cubecl::Device::Cuda` for CUDA. The `*_gpu` entry points move the kNN search to
+the device, and the `"_gpu"` optimisers and repulsions move the layout too.
+`phate_gpu` also runs the spectral landmark selection there; the rest of PHATE
+stays on the CPU.
 
 Everything on the device is `f32`: WGSL has no `f64`, and consumer GPUs run it
-at a crawl anyway. Results are reproducible in structure, not bit for bit,
-since parallel reductions have no fixed order. Need `f64`? Stay on the CPU, though
-the kNN search there runs in `f32` too, on every backend bar `"exhaustive"`.
+at a crawl anyway. Results are reproducible in structure, not bit for bit. Need
+`f64`? Stay on the CPU, though the kNN search there runs in `f32` too, on every
+backend bar `"exhaustive"`.
 
 ## MLX (experimental)
 
-Apple Silicon only. The `mlx` feature drives Metal through
-[mlx-c](https://github.com/ml-explore/mlx-c) instead of wgpu: MLX ops plus
-hand-written Metal kernels for the UMAP/densMAP Adam update, ibUMAP and the
-FFT t-SNE, and the MLX kNN indices from ann-search-rs.
-
-On an M1 Max the MLX kNN search beats wgpu at equal recall: 1.2x to 3.4x for
-exhaustive and IVF, up to 1.5x for NN-Descent, which is level at 32 dimensions.
-The optimisers tie: UMAP's Adam and the three-kernel FFT t-SNE run level with
-wgpu from 100k to 1m points. The
+Apple Silicon only, `f32` only. The `mlx` feature drives Metal through
+[mlx-c](https://github.com/ml-explore/mlx-c) instead of wgpu. On an M1 Max the
+kNN search beats wgpu at equal recall, by up to 3.4x for exhaustive and IVF and
+1.5x for NN-Descent. The optimisers tie. The
 [benchmarks](https://github.com/bixverse/manifolds-rs/blob/main/docs/benchmarks_mlx.md)
-have the numbers. `f32` only.
+have the numbers.
 
 ```bash
 brew install mlx-c
@@ -176,17 +162,13 @@ let params = UmapParams {
 let embedding = umap(data.as_ref(), None, &params, 42, 0)?;
 ```
 
-`umap` and `umap_gpu` also take `"adam_v06_mlx"`, the umap-learn 0.6 Adam on
-MLX, and `"ibumap_mlx"`, ibUMAP on MLX. `tsne` and `dreams` take
-`"fft_spline_mlx"` and `"fft_3k_mlx"`, as do `tsne_gpu` and `dreams_gpu`
-(search on wgpu, optimiser on MLX). The anchor entry points take the same t-SNE
-names and `"ibumap_mlx"`. `phate` takes `landmark_method =
-"spectral_mlx"` for the SVD and k-means of the landmark selection, and so does
-`phate_gpu` (search on wgpu, landmark selection on MLX). den-SNE has no MLX path,
-and diffusion maps keep their landmark selection on the CPU. If mlx-c lives
-somewhere other than `/opt/homebrew`, set `MLX_C_PREFIX`. If it is not found,
-the build warns and leaves MLX out; `manifolds_rs::MLX_AVAILABLE` tells you
-which one you got.
+The `*_gpu` entry points take the MLX optimisers as well, with the search on
+wgpu. `phate` and `phate_gpu` take `landmark_method = "spectral_mlx"`. den-SNE has
+no MLX optimiser, and diffusion maps keep their landmark selection on the CPU.
+
+mlx-c not in `/opt/homebrew`? Set `MLX_C_PREFIX`. If the build can't find it, it
+warns and leaves MLX out; `manifolds_rs::MLX_AVAILABLE` tells you which one you
+got.
 
 ## Benchmarks
 

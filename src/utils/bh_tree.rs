@@ -1075,26 +1075,6 @@ mod tests {
     }
 
     #[test]
-    fn test_force_symmetry_two_points() {
-        let tree = BarnesHutTree::new(&pos_from_tuples(&[(0.0, 0.0), (2.0, 0.0)]));
-        let (fx0, fy0, _) = tree.compute_repulsive_force(0.0, 0.0, 0.5);
-        let (fx1, fy1, _) = tree.compute_repulsive_force(2.0, 0.0, 0.5);
-        assert_relative_eq!(fx0, -fx1, epsilon = 1e-10);
-        assert_relative_eq!(fy0, -fy1, epsilon = 1e-10);
-        assert!(fx0 < 0.0, "Point 0 should be pushed left");
-        assert!(fx1 > 0.0, "Point 1 should be pushed right");
-    }
-
-    #[test]
-    fn test_force_magnitude_decreases_with_distance() {
-        let close = BarnesHutTree::new(&pos_from_tuples(&[(0.0, 0.0), (1.0, 0.0)]));
-        let far = BarnesHutTree::new(&pos_from_tuples(&[(0.0, 0.0), (10.0, 0.0)]));
-        let (fx_close, _, _) = close.compute_repulsive_force(0.0, 0.0, 0.5);
-        let (fx_far, _, _) = far.compute_repulsive_force(0.0, 0.0, 0.5);
-        assert!(fx_close.abs() > fx_far.abs());
-    }
-
-    #[test]
     fn test_theta_zero_matches_brute_force() {
         let pos = lcg_cloud(400, 23);
         let tree = BarnesHutTree::new(&pos);

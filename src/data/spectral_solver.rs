@@ -20,7 +20,7 @@
 //! seed gives the same result on any thread count.
 
 use ann_search_rs::prelude::SimdDistance;
-use faer::linalg::matmul::matmul;
+use ann_search_rs::utils::gemm::gemm;
 use faer::{Accum, Mat, MatRef, Par};
 use rand::{rngs::StdRng, seq::index::sample, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -656,7 +656,7 @@ struct Ritz {
 /// `a b`
 fn mul(a: MatRef<f64>, b: MatRef<f64>) -> Mat<f64> {
     let mut out = Mat::zeros(a.nrows(), b.ncols());
-    matmul(out.as_mut(), Accum::Replace, a, b, 1.0, Par::Seq);
+    gemm(out.as_mut(), Accum::Replace, a, b, 1.0, Par::Seq);
     out
 }
 

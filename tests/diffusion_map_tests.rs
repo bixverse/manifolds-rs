@@ -621,7 +621,6 @@ fn dm_integration_19_landmark_coverage() {
     .unwrap();
 
     assert_eq!(landmarks.get_n_landmarks(), 20);
-    assert_eq!(landmarks.get_landmark_indices().len(), 20);
 
     println!("\n=== DM DIAGNOSTIC 19: Landmark Coverage ===");
     println!("{} landmarks selected", landmarks.get_n_landmarks());

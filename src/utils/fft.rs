@@ -12,7 +12,6 @@ use rustfft::{Fft, FftNum, FftPlanner};
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub use crate::utils::math::choose_grid_size;
 use crate::utils::prefetch::prefetch_read;
 
 /// How many points ahead the charge-spreading loop prefetches.
@@ -577,88 +576,6 @@ impl<T: FftFloat> FftGrid<T> {
     pub fn position_in_box(&self, coord: T, box_idx: usize) -> T {
         let box_min = self.coord_min + T::from_usize(box_idx).unwrap() * self.box_width;
         (coord - box_min) / self.box_width
-    }
-
-    /// Check if all points lie within grid interior.
-    ///
-    /// ### Params
-    ///
-    /// * `xs` - X coordinates of points
-    /// * `ys` - Y coordinates of points
-    /// * `margin` - Inset distance from grid boundaries
-    ///
-    /// ### Returns
-    ///
-    /// `true` if all points satisfy
-    /// `coord_min + margin <= {x,y} <= coord_max - margin`
-    pub fn contains_points(&self, xs: &[T], ys: &[T], margin: T) -> bool {
-        let coord_max =
-            self.coord_min + self.box_width * T::from_usize(self.n_boxes_per_dim).unwrap();
-        let inner_min = self.coord_min + margin;
-        let inner_max = coord_max - margin;
-
-        for (&x, &y) in xs.iter().zip(ys) {
-            if x < inner_min || x > inner_max || y < inner_min || y > inner_max {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Compute axis-aligned bounding box of embedding with padding.
-    ///
-    /// ### Params
-    ///
-    /// * `embd` - Point coordinates, shape `[n_points][2]`
-    /// * `padding_fraction` - Fractional padding relative to data spread
-    ///
-    /// ### Returns
-    ///
-    /// Tuple `(min_coord, max_coord)` defining square bounding box
-    pub fn compute_bounds(embd: &[Vec<T>], padding_fraction: T) -> (T, T) {
-        let mut min_val = embd[0][0];
-        let mut max_val = embd[0][0];
-
-        for p in embd {
-            min_val = min_val.min(p[0]).min(p[1]);
-            max_val = max_val.max(p[0]).max(p[1]);
-        }
-
-        let spread = max_val - min_val;
-        let padding = spread * padding_fraction;
-        (min_val - padding, max_val + padding)
-    }
-
-    /// Create grid from embedding data with automatic size selection.
-    ///
-    /// Computes bounding box with 10% padding, determines grid size via
-    /// `choose_grid_size` heuristic, then initialises grid structure.
-    ///
-    /// ### Params
-    ///
-    /// * `embd` - Point coordinates, shape `[n_points][2]`
-    /// * `n_interp_points` - Interpolation nodes per box per dimension
-    /// * `intervals_per_integer` - Target box width (typically 1.0)
-    /// * `min_intervals` - Minimum number of boxes per dimension (typically 50)
-    ///
-    /// ### Returns
-    ///
-    /// Initialised grid structure sized appropriately for data
-    pub fn from_embedding(
-        embd: &[Vec<T>],
-        n_interp_points: usize,
-        intervals_per_integer: f64,
-        min_intervals: usize,
-    ) -> Self {
-        let padding = T::from_f64(0.1).unwrap();
-        let (coord_min, coord_max) = Self::compute_bounds(embd, padding);
-        let n_boxes = choose_grid_size(
-            coord_min.to_f64().unwrap(),
-            coord_max.to_f64().unwrap(),
-            intervals_per_integer,
-            min_intervals,
-        );
-        Self::new(coord_min, coord_max, n_boxes, n_interp_points)
     }
 }
 

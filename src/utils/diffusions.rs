@@ -1070,55 +1070,9 @@ impl<T> PhateLandmarks<T>
 where
     T: ManifoldsFloat,
 {
-    /// Build landmarks from an existing diffusion operator
+    /// Build landmarks from an existing diffusion operator.
     ///
-    /// ### Params
-    ///
-    /// * `data` - Original data (N × features)
-    /// * `affinity` - Original affinity matrix (N x N) - not yet normalised.
-    /// * `diffusion_op` - The P matrix (N × N) already built and normalised.
-    /// * `n_landmarks` - Number of landmarks to use
-    /// * `method` - Random or Spectral
-    /// * `distance` - Distance metric used
-    /// * `seed` - Seed for random number generator
-    /// * `n_svd` - Number of SVD components to use
-    /// * `k_means` - k-means of the spectral selection, `"emeans"` or `"lloyd"`
-    /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for
-    ///   detailed verbosity.
-    ///
-    /// ### Returns
-    ///
-    /// PhateLandmarks structure ready for powering
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(
-        data: MatRef<T>,
-        affinity: &CompressedSparseData<T>,
-        diffusion_op: &CompressedSparseData<T>,
-        n_landmarks: usize,
-        method: &str,
-        distance: &str,
-        seed: usize,
-        n_svd: Option<usize>,
-        k_means: &str,
-        verbose: usize,
-    ) -> Result<Self, ManifoldsError> {
-        Self::build_with_backend(
-            data,
-            affinity,
-            diffusion_op,
-            n_landmarks,
-            method,
-            distance,
-            seed,
-            n_svd,
-            k_means,
-            &SpectralBackend::Cpu,
-            verbose,
-        )
-    }
-
-    /// [`PhateLandmarks::build`] with a choice of where the spectral landmark
-    /// selection runs. Other landmark methods ignore `backend`.
+    /// Only the spectral landmark selection reads `backend`.
     ///
     /// ### Params
     ///
@@ -1369,22 +1323,6 @@ where
         })
     }
 
-    /// Power the landmark operator t times
-    ///
-    /// ### Params
-    ///
-    /// * `t` - Number of diffusion steps
-    ///
-    /// ### Returns
-    ///
-    /// L^t (n_landmarks × n_landmarks matrix)
-    pub fn power(&self, t: usize) -> Result<CompressedSparseData<T>, ManifoldsError>
-    where
-        T: AddAssign,
-    {
-        matrix_power(&self.landmark_op, t)
-    }
-
     /// Power the landmark operator t times, as a dense matrix
     ///
     /// ### Params
@@ -1396,47 +1334,6 @@ where
     /// L^t (n_landmarks × n_landmarks matrix)
     pub fn power_dense(&self, t: usize) -> Result<Mat<T>, ManifoldsError> {
         dense_matrix_power(&self.landmark_op, t)
-    }
-
-    /// Compute diffusion at optimal time
-    ///
-    /// ### Params
-    ///
-    /// * `t_max` - Maximum time to search for knee point
-    ///
-    /// ### Returns
-    ///
-    /// P^t at optimal t
-    pub fn power_optimal(&self, t_max: usize) -> Result<CompressedSparseData<T>, ManifoldsError>
-    where
-        T: AddAssign,
-    {
-        let t_opt = self.find_optimal_t(t_max)?;
-        let res = matrix_power(&self.landmark_op, t_opt)?;
-        Ok(res)
-    }
-
-    /// Interpolate landmark diffusion back to full data space
-    ///
-    /// Computes P^t ≈ P_nm × L^t
-    ///
-    /// ### Params
-    ///
-    /// * `landmark_diffusion` - L^t (n_landmarks × n_landmarks)
-    ///
-    /// ### Returns
-    ///
-    /// Full diffusion operator P^t (N × n_landmarks)
-    pub fn interpolate(
-        &self,
-        landmark_diffusion: &CompressedSparseData<T>,
-    ) -> Result<CompressedSparseData<T>, ManifoldsError>
-    where
-        T: AddAssign,
-    {
-        // P^t ≈ P_nm × L^t
-        // (N × n_landmarks) × (n_landmarks × n_landmarks) = (N × n_landmarks)
-        csr_matmul_csr(&self.transitions, landmark_diffusion)
     }
 
     /// Determine optimal diffusion time using Von Neumann entropy
@@ -1799,8 +1696,6 @@ where
     n_landmarks: usize,
     /// Landmark selection method used
     method: LandmarkMethod,
-    /// Indices into the original N data points identifying each landmark
-    landmark_indices: Vec<usize>,
     /// Symmetric L×L diffusion operator on landmarks: D^{-1/2} K D^{-1/2}
     p_sym_ll: CompressedSparseData<T>,
     /// Square-root of landmark node degrees; used to recover right eigenvectors
@@ -2059,7 +1954,6 @@ where
         Ok(Self {
             n_landmarks,
             method: landmark_method,
-            landmark_indices,
             p_sym_ll,
             sqrt_degrees_l,
             p_nl,
@@ -2217,15 +2111,6 @@ where
     /// Number of landmarks
     pub fn get_n_landmarks(&self) -> usize {
         self.n_landmarks
-    }
-
-    /// Get the landmark indices
-    ///
-    /// ### Return
-    ///
-    /// The indices of the landmarks
-    pub fn get_landmark_indices(&self) -> &[usize] {
-        &self.landmark_indices
     }
 }
 

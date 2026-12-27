@@ -3,9 +3,9 @@
 //! neural network encoder with the `parametric` feature.
 //!
 //! The `gpu` feature adds `*_gpu` entry points: kNN search on the device for all
-//! of them, with the UMAP Adam update, the three-kernel FFT t-SNE and PHATE's
-//! spectral landmark selection there as well. The `mlx` feature adds the same
-//! stages on MLX through string keys on the existing entry points.
+//! of them, with the UMAP optimisers, the FFT t-SNE and PHATE's spectral
+//! landmark selection there as well. The `mlx` feature adds the same stages on
+//! MLX through string keys on the existing entry points.
 
 #![allow(clippy::needless_range_loop)] // I like loops ... !
 #![warn(missing_docs)]
@@ -1071,9 +1071,10 @@ where
 /// ### Errors
 ///
 /// [`ManifoldsError::IncorrectDim`] if `n_dim` is not 2 and
-/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for the `_gpu` optimisers, which only
-/// `tsne_gpu` can run. Without the `fft_tsne` feature, `"fft"` and `"fft_3k"`
-/// return [`ManifoldsError::TsneOptimiserNeedsFft`].
+/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for the `_gpu` optimisers, which
+/// only `tsne_gpu` can run. Without the `fft_tsne` feature, `"fft"`,
+/// `"fft_3k"` and `"fft_spline"` return
+/// [`ManifoldsError::TsneOptimiserNeedsFft`].
 ///
 /// ### References
 ///
@@ -1110,6 +1111,54 @@ where
         seed,
         verbose,
     )
+}
+
+/// Set up the distance-correlation term of anchor t-SNE.
+///
+/// Meant to run before the kNN search, so a request that cannot be served
+/// fails before the expensive part.
+///
+/// ### Params
+///
+/// * `lmc_params` - Knobs of the term, or `None` for plain t-SNE
+/// * `opt` - Parsed t-SNE optimiser
+/// * `approx_type` - The optimiser as the caller spelt it, for the error
+/// * `data` - Input data matrix (samples × features)
+/// * `metric` - Distance metric of the kNN search
+/// * `seed` - Random seed
+///
+/// ### Returns
+///
+/// The state, or `None` for plain t-SNE. `UnsupportedCombination` for the
+/// Barnes-Hut optimisers, `TsneOptimiserNeedsFft` for the CPU FFT ones without
+/// the `fft_tsne` feature, further errors as [`LmcState::new`].
+#[cfg(any(feature = "fft_tsne", feature = "gpu"))]
+fn anchor_tsne_state<'a, T>(
+    lmc_params: Option<LmcParams<T>>,
+    opt: &TsneOpt,
+    approx_type: &str,
+    data: MatRef<'a, T>,
+    metric: &str,
+    seed: usize,
+) -> Result<Option<LmcState<'a, T>>, ManifoldsError>
+where
+    T: ManifoldsFloat,
+{
+    let Some(lmc_params) = lmc_params else {
+        return Ok(None);
+    };
+    match opt {
+        TsneOpt::BarnesHut | TsneOpt::BarnesHutQd => Err(ManifoldsError::UnsupportedCombination {
+            feature: "anchor t-SNE",
+            context: "the Barnes-Hut t-SNE optimisers",
+        }),
+        TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline if !cfg!(feature = "fft_tsne") => {
+            Err(ManifoldsError::TsneOptimiserNeedsFft {
+                name: approx_type.to_string(),
+            })
+        }
+        _ => LmcState::new(lmc_params, data, metric, seed as u64).map(Some),
+    }
 }
 
 /// Shared body of [`tsne`] and [`densne`].
@@ -1166,11 +1215,28 @@ where
         });
     }
 
+    let tsne_approx = parse_tsne_optimiser(approx_type).unwrap_or_else(|| {
+        eprintln!(
+            "Warning: unrecognised tSNE approximation provided: {:?}. Default to Barnes-Hut.",
+            approx_type
+        );
+        TsneOpt::default()
+    });
+
+    let mut lmc = anchor_tsne_state(
+        lmc_params,
+        &tsne_approx,
+        approx_type,
+        data,
+        &params.nn_params.dist_metric,
+        seed,
+    )?;
+
     let verbosity = parse_verbosity_level(verbose);
     let name = match (
         dens_params.is_some(),
         dreams_lambda.is_some(),
-        lmc_params.is_some(),
+        lmc.is_some(),
     ) {
         (true, _, _) => "densNE",
         (_, true, _) => "DREAMS",
@@ -1264,31 +1330,16 @@ where
         println!(" ... initialised in {:.2?}", start_init.elapsed());
     }
 
-    // parse the optimisation type
-    let tsne_approx = parse_tsne_optimiser(approx_type).unwrap_or_else(|| {
-        eprintln!(
-            "Warning: unrecognised tSNE approximation provided: {:?}. Default to Barnes-Hut.",
-            approx_type
-        );
-        TsneOpt::default()
-    });
-
     // 3. optimise
     let start_optim = Instant::now();
-    match tsne_approx {
-        opt if lmc_params.is_some() => {
+    match (tsne_approx, lmc.as_mut()) {
+        (opt, Some(lmc)) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via FFT t-SNE with distance correlation ({} epochs) ...",
                     params.optim_params.n_epochs
                 );
             }
-            let mut lmc = LmcState::new(
-                lmc_params.expect("checked by the arm's guard"),
-                data,
-                &params.nn_params.dist_metric,
-                seed as u64,
-            )?;
             let optim_params = &params.optim_params;
             match opt {
                 #[cfg(mlx_available)]
@@ -1297,17 +1348,15 @@ where
                         &mut embd,
                         optim_params,
                         &graph,
-                        &mut lmc,
+                        lmc,
                         &opt,
                         verbose,
                     )?
                 }
-                _ => {
-                    optimise_anchor_tsne(&mut embd, optim_params, &graph, &mut lmc, &opt, verbose)?
-                }
+                _ => optimise_anchor_tsne(&mut embd, optim_params, &graph, lmc, &opt, verbose)?,
             }
         }
-        TsneOpt::BarnesHut => {
+        (TsneOpt::BarnesHut, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via Barnes-Hut t-SNE ({} epochs) ...",
@@ -1323,7 +1372,7 @@ where
                 verbose,
             );
         }
-        TsneOpt::BarnesHutQd => {
+        (TsneOpt::BarnesHutQd, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via quick-and-dirty Barnes-Hut t-SNE ({} epochs, max depth {}) ...",
@@ -1340,7 +1389,7 @@ where
             );
         }
         #[cfg(feature = "fft_tsne")]
-        TsneOpt::Fft => {
+        (TsneOpt::Fft, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via FFT Interpolation-based t-SNE ({} epochs) ...",
@@ -1357,7 +1406,7 @@ where
             )?;
         }
         #[cfg(feature = "fft_tsne")]
-        TsneOpt::Fft3Kernel => {
+        (TsneOpt::Fft3Kernel, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via three-kernel FFT Interpolation-based t-SNE ({} epochs) ...",
@@ -1374,7 +1423,7 @@ where
             )?;
         }
         #[cfg(feature = "fft_tsne")]
-        TsneOpt::FftSpline => {
+        (TsneOpt::FftSpline, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via spline FFT t-SNE ({} epochs) ...",
@@ -1390,13 +1439,13 @@ where
                 verbose,
             )?;
         }
-        TsneOpt::Fft3KernelGpu | TsneOpt::FftSplineGpu => {
+        (TsneOpt::Fft3KernelGpu | TsneOpt::FftSplineGpu, None) => {
             return Err(ManifoldsError::TsneOptimiserNeedsGpu {
                 name: approx_type.to_string(),
             });
         }
         #[cfg(mlx_available)]
-        TsneOpt::Fft3KernelMlx => {
+        (TsneOpt::Fft3KernelMlx, None) => {
             if dens_state.is_some() {
                 return Err(ManifoldsError::DensityNotSupported {
                     name: approx_type.to_string(),
@@ -1417,7 +1466,7 @@ where
             )?;
         }
         #[cfg(mlx_available)]
-        TsneOpt::FftSplineMlx => {
+        (TsneOpt::FftSplineMlx, None) => {
             if dens_state.is_some() {
                 return Err(ManifoldsError::DensityNotSupported {
                     name: approx_type.to_string(),
@@ -1504,9 +1553,10 @@ where
 /// ### Errors
 ///
 /// [`ManifoldsError::IncorrectDim`] if `n_dim` is not 2 and
-/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for the `_gpu` optimisers, which only
-/// `tsne_gpu` can run. Without the `fft_tsne` feature, `"fft"` and `"fft_3k"`
-/// return [`ManifoldsError::TsneOptimiserNeedsFft`].
+/// [`ManifoldsError::TsneOptimiserNeedsGpu`] for the `_gpu` optimisers, which
+/// only `tsne_gpu` can run. Without the `fft_tsne` feature, `"fft"`,
+/// `"fft_3k"` and `"fft_spline"` return
+/// [`ManifoldsError::TsneOptimiserNeedsFft`].
 ///
 /// ### References
 ///
@@ -1555,8 +1605,9 @@ where
 /// * `data` - Input data matrix (samples × features)
 /// * `precomputed_knn` - Precomputed k-nearest neighbours and distances
 /// * `params` - t-SNE parameters
-/// * `approx_type` - `"barnes_hut" | "bh"`; `"fft"` and `"fft_3k"` return
-///   [`ManifoldsError::TsneOptimiserNeedsFft`] without the `fft_tsne` feature
+/// * `approx_type` - `"barnes_hut" | "bh"`; `"fft"`, `"fft_3k"` and
+///   `"fft_spline"` return [`ManifoldsError::TsneOptimiserNeedsFft`] without
+///   the `fft_tsne` feature
 /// * `dens_params` - Density knobs for den-SNE, or `None` for plain t-SNE
 /// * `dreams_lambda` - DREAMS regularisation strength, or `None` for no
 ///   regulariser. When set, the embedding is initialised from the reference
@@ -1646,7 +1697,7 @@ where
 
     // 2. initialise embedding
     if verbosity.normal_verbosity() {
-        println!(" Initialising via {} ...", &params.initialisation);
+        println!(" Initialising via {} ...", params.initialisation);
     }
 
     let init_type =
@@ -2298,8 +2349,8 @@ where
 ///   distances excluding self.
 /// * `params` - den-SNE parameters
 /// * `approx_type` - Type of approximation to use for repulsive forces.
-///   Options: `"barnes_hut" | "bh"`, `"bh_qd" | "qd"`. `"fft"` and `"fft_3k"`
-///   require the `fft_tsne` feature
+///   Options: `"barnes_hut" | "bh"`, `"bh_qd" | "qd"`. `"fft"`,
+///   `"fft_3k"` and `"fft_spline"` require the `fft_tsne` feature
 /// * `seed` - Random seed for reproducibility
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
@@ -7355,8 +7406,25 @@ where
         });
     }
 
+    let tsne_approx = parse_tsne_optimiser(approx_type).unwrap_or_else(|| {
+        eprintln!(
+            "Warning: unrecognised tSNE approximation provided: {:?}. Default to Barnes-Hut.",
+            approx_type
+        );
+        TsneOpt::default()
+    });
+
+    let mut lmc = anchor_tsne_state(
+        lmc_params,
+        &tsne_approx,
+        approx_type,
+        data,
+        &params.nn_params.dist_metric,
+        seed,
+    )?;
+
     let verbosity = parse_verbosity_level(verbose);
-    let name = match (dreams_lambda.is_some(), lmc_params.is_some()) {
+    let name = match (dreams_lambda.is_some(), lmc.is_some()) {
         (true, _) => "DREAMS (GPU)",
         (_, true) => "anchor t-SNE (GPU)",
         _ => "t-SNE (GPU)",
@@ -7423,29 +7491,15 @@ where
         println!(" ... initialised in {:.2?}", start_init.elapsed());
     }
 
-    let tsne_approx = parse_tsne_optimiser(approx_type).unwrap_or_else(|| {
-        eprintln!(
-            "Warning: unrecognised tSNE approximation provided: {:?}. Default to Barnes-Hut.",
-            approx_type
-        );
-        TsneOpt::default()
-    });
-
     let start_optim = Instant::now();
-    match tsne_approx {
-        opt if lmc_params.is_some() => {
+    match (tsne_approx, lmc.as_mut()) {
+        (opt, Some(lmc)) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via FFT t-SNE with distance correlation ({} epochs) ...",
                     params.optim_params.n_epochs
                 );
             }
-            let mut lmc = LmcState::new(
-                lmc_params.expect("checked by the arm's guard"),
-                data,
-                &params.nn_params.dist_metric,
-                seed as u64,
-            )?;
             let optim_params = &params.optim_params;
             match opt {
                 #[cfg(mlx_available)]
@@ -7454,7 +7508,7 @@ where
                         &mut embd,
                         optim_params,
                         &graph,
-                        &mut lmc,
+                        lmc,
                         &opt,
                         verbose,
                     )?
@@ -7463,17 +7517,15 @@ where
                     &mut embd,
                     optim_params,
                     &graph,
-                    &mut lmc,
+                    lmc,
                     &opt,
                     device,
                     verbose,
                 )?,
-                _ => {
-                    optimise_anchor_tsne(&mut embd, optim_params, &graph, &mut lmc, &opt, verbose)?
-                }
+                _ => optimise_anchor_tsne(&mut embd, optim_params, &graph, lmc, &opt, verbose)?,
             }
         }
-        TsneOpt::BarnesHut => {
+        (TsneOpt::BarnesHut, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via Barnes-Hut t-SNE ({} epochs) ...",
@@ -7489,7 +7541,7 @@ where
                 verbose,
             );
         }
-        TsneOpt::BarnesHutQd => {
+        (TsneOpt::BarnesHutQd, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via quick-and-dirty Barnes-Hut t-SNE ({} epochs, max depth {}) ...",
@@ -7505,7 +7557,7 @@ where
                 verbose,
             );
         }
-        TsneOpt::Fft => {
+        (TsneOpt::Fft, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via FFT Interpolation-based t-SNE ({} epochs) ...",
@@ -7521,7 +7573,7 @@ where
                 verbose,
             )?;
         }
-        TsneOpt::Fft3Kernel => {
+        (TsneOpt::Fft3Kernel, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via three-kernel FFT Interpolation-based t-SNE ({} epochs) ...",
@@ -7537,7 +7589,7 @@ where
                 verbose,
             )?;
         }
-        TsneOpt::FftSpline => {
+        (TsneOpt::FftSpline, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via spline FFT t-SNE ({} epochs) ...",
@@ -7553,7 +7605,7 @@ where
                 verbose,
             )?;
         }
-        TsneOpt::Fft3KernelGpu => {
+        (TsneOpt::Fft3KernelGpu, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via GPU three-kernel FFT t-SNE ({} epochs) ...",
@@ -7569,7 +7621,7 @@ where
                 verbose,
             )?;
         }
-        TsneOpt::FftSplineGpu => {
+        (TsneOpt::FftSplineGpu, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via GPU spline FFT t-SNE ({} epochs) ...",
@@ -7586,7 +7638,7 @@ where
             )?;
         }
         #[cfg(mlx_available)]
-        TsneOpt::Fft3KernelMlx => {
+        (TsneOpt::Fft3KernelMlx, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via MLX three-kernel FFT t-SNE ({} epochs) ...",
@@ -7602,7 +7654,7 @@ where
             )?;
         }
         #[cfg(mlx_available)]
-        TsneOpt::FftSplineMlx => {
+        (TsneOpt::FftSplineMlx, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via MLX spline FFT t-SNE ({} epochs) ...",
@@ -7639,8 +7691,9 @@ where
 /// Run DREAMS with GPU-accelerated nearest neighbour search
 ///
 /// Same as [`dreams`], with the kNN graph built on the GPU. Pass
-/// `approx_type = "fft_3k_gpu"` or `"fft_spline_gpu"` to run the optimiser, regulariser included,
-/// on the GPU as well; the other approximations optimise on the CPU.
+/// `approx_type = "fft_3k_gpu"` or `"fft_spline_gpu"` to run the optimiser,
+/// regulariser included, on the GPU as well; the other approximations optimise
+/// on the CPU.
 ///
 /// ### Params
 ///
@@ -7773,10 +7826,11 @@ where
 /// Run t-SNE with GPU-accelerated nearest neighbour search (non-FFT build)
 ///
 /// Identical to `tsne` except the kNN graph is constructed on the GPU.
-/// Barnes-Hut optimisation stays on CPU; `"fft_3k_gpu"` runs the optimiser on
-/// the GPU and needs no `fft_tsne`. Calling with `approx_type = "fft"` or
-/// `"fft_3k"` returns [`ManifoldsError::TsneOptimiserNeedsFft`]; recompile with the
-/// `fft_tsne` feature for CPU FFT support.
+/// Barnes-Hut optimisation stays on CPU; `"fft_3k_gpu"` and `"fft_spline_gpu"`
+/// run the optimiser on the GPU and need no `fft_tsne`. Calling with
+/// `approx_type = "fft"`, `"fft_3k"` or `"fft_spline"` returns
+/// [`ManifoldsError::TsneOptimiserNeedsFft`]; recompile with the `fft_tsne`
+/// feature for CPU FFT support.
 ///
 /// ### Params
 ///
@@ -7875,8 +7929,25 @@ where
         });
     }
 
+    let tsne_approx = parse_tsne_optimiser(approx_type).unwrap_or_else(|| {
+        eprintln!(
+            "Warning: unrecognised tSNE approximation provided: {:?}. Default to Barnes-Hut.",
+            approx_type
+        );
+        TsneOpt::default()
+    });
+
+    let mut lmc = anchor_tsne_state(
+        lmc_params,
+        &tsne_approx,
+        approx_type,
+        data,
+        &params.nn_params.dist_metric,
+        seed,
+    )?;
+
     let verbosity = parse_verbosity_level(verbose);
-    let name = match (dreams_lambda.is_some(), lmc_params.is_some()) {
+    let name = match (dreams_lambda.is_some(), lmc.is_some()) {
         (true, _) => "DREAMS (GPU)",
         (_, true) => "anchor t-SNE (GPU)",
         _ => "t-SNE (GPU)",
@@ -7902,7 +7973,7 @@ where
     )?;
 
     if verbosity.normal_verbosity() {
-        println!(" Initialising via {} ...", &params.initialisation);
+        println!(" Initialising via {} ...", params.initialisation);
     }
 
     let init_type =
@@ -7943,29 +8014,15 @@ where
         println!(" ... initialised in {:.2?}", start_init.elapsed());
     }
 
-    let tsne_approx = parse_tsne_optimiser(approx_type).unwrap_or_else(|| {
-        eprintln!(
-            "Warning: unrecognised tSNE approximation provided: {:?}. Default to Barnes-Hut.",
-            approx_type
-        );
-        TsneOpt::default()
-    });
-
     let start_optim = Instant::now();
-    match tsne_approx {
-        opt if lmc_params.is_some() => {
+    match (tsne_approx, lmc.as_mut()) {
+        (opt, Some(lmc)) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via FFT t-SNE with distance correlation ({} epochs) ...",
                     params.optim_params.n_epochs
                 );
             }
-            let mut lmc = LmcState::new(
-                lmc_params.expect("checked by the arm's guard"),
-                data,
-                &params.nn_params.dist_metric,
-                seed as u64,
-            )?;
             let optim_params = &params.optim_params;
             match opt {
                 #[cfg(mlx_available)]
@@ -7974,28 +8031,23 @@ where
                         &mut embd,
                         optim_params,
                         &graph,
-                        &mut lmc,
+                        lmc,
                         &opt,
                         verbose,
                     )?
-                }
-                TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline => {
-                    return Err(ManifoldsError::TsneOptimiserNeedsFft {
-                        name: approx_type.to_string(),
-                    });
                 }
                 _ => optimise_anchor_tsne_gpu(
                     &mut embd,
                     optim_params,
                     &graph,
-                    &mut lmc,
+                    lmc,
                     &opt,
                     device,
                     verbose,
                 )?,
             }
         }
-        TsneOpt::BarnesHut => {
+        (TsneOpt::BarnesHut, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via Barnes-Hut t-SNE ({} epochs) ...",
@@ -8011,7 +8063,7 @@ where
                 verbose,
             );
         }
-        TsneOpt::BarnesHutQd => {
+        (TsneOpt::BarnesHutQd, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via quick-and-dirty Barnes-Hut t-SNE ({} epochs, max depth {}) ...",
@@ -8027,12 +8079,12 @@ where
                 verbose,
             );
         }
-        TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline => {
+        (TsneOpt::Fft | TsneOpt::Fft3Kernel | TsneOpt::FftSpline, None) => {
             return Err(ManifoldsError::TsneOptimiserNeedsFft {
                 name: approx_type.to_string(),
             });
         }
-        TsneOpt::Fft3KernelGpu => {
+        (TsneOpt::Fft3KernelGpu, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via GPU three-kernel FFT t-SNE ({} epochs) ...",
@@ -8048,7 +8100,7 @@ where
                 verbose,
             )?;
         }
-        TsneOpt::FftSplineGpu => {
+        (TsneOpt::FftSplineGpu, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via GPU spline FFT t-SNE ({} epochs) ...",
@@ -8065,7 +8117,7 @@ where
             )?;
         }
         #[cfg(mlx_available)]
-        TsneOpt::Fft3KernelMlx => {
+        (TsneOpt::Fft3KernelMlx, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via MLX three-kernel FFT t-SNE ({} epochs) ...",
@@ -8081,7 +8133,7 @@ where
             )?;
         }
         #[cfg(mlx_available)]
-        TsneOpt::FftSplineMlx => {
+        (TsneOpt::FftSplineMlx, None) => {
             if verbosity.normal_verbosity() {
                 println!(
                     " Optimising via MLX spline FFT t-SNE ({} epochs) ...",
@@ -8118,8 +8170,9 @@ where
 /// Run DREAMS with GPU-accelerated nearest neighbour search
 ///
 /// Same as [`dreams`], with the kNN graph built on the GPU. Pass
-/// `approx_type = "fft_3k_gpu"` or `"fft_spline_gpu"` to run the optimiser, regulariser included,
-/// on the GPU as well; the other approximations optimise on the CPU.
+/// `approx_type = "fft_3k_gpu"` or `"fft_spline_gpu"` to run the optimiser,
+/// regulariser included, on the GPU as well; the other approximations optimise
+/// on the CPU.
 ///
 /// ### Params
 ///

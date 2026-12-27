@@ -482,7 +482,8 @@ where
 ///
 /// ### Returns
 ///
-/// See [`optimise_embedding_ibumap`].
+/// `Ok(())`, `GraphSizeMismatch` if `lmc` covers a different number of points,
+/// otherwise the errors of [`optimise_embedding_ibumap`].
 ///
 /// ### References
 ///
@@ -500,6 +501,7 @@ pub fn optimise_anchor_ibumap<T>(
 where
     T: ManifoldsFloat,
 {
+    lmc.check_size(embd.len())?;
     ibumap_in_f32(embd, graph, params, field, Some(lmc), verbose)
 }
 

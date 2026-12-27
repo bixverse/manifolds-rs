@@ -9,7 +9,7 @@ Dimensionality reduction for single-cell and computational biology. The
 a scikit-learn shaped layer over it.
 
 Thirteen algorithms on the CPU, seven of them with GPU variants where the neighbour
-search and the optimiser (UMAP's Adam and ibUMAP, t-SNE's three-kernel FFT) move to the
+search and the optimiser (UMAP's Adam and ibUMAP, t-SNE's FFT) move to the
 device. Scanpy-style `mf.umap(adata)` and `mf.tsne(adata)` for `AnnData`. No
 CUDA runtime to install: the GPU backend is wgpu, so it runs on Metal, Vulkan or
 DX12 and ships in the ordinary wheel.

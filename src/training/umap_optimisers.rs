@@ -1696,7 +1696,8 @@ where
 ///
 /// ### Returns
 ///
-/// `Ok(())`, `IncorrectDim` unless 2D, otherwise the errors of
+/// `Ok(())`, `IncorrectDim` unless 2D, `GraphSizeMismatch` if `lmc` covers a
+/// different number of points, otherwise the errors of
 /// [`optimise_embedding_adam_parallel`].
 ///
 /// ### References
@@ -1717,6 +1718,7 @@ where
     if n_dim != 2 {
         return Err(ManifoldsError::IncorrectDim { n_dim });
     }
+    lmc.check_size(embd.len())?;
     adam_parallel_impl(embd, graph, params, None, Some(lmc), seed, verbose)
 }
 

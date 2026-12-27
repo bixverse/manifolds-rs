@@ -20,7 +20,7 @@
 //!
 //! Gildenblat & Pahnke, AnchorMap, 2026.
 
-use faer::linalg::matmul::matmul;
+use ann_search_rs::utils::gemm::gemm;
 use faer::{Accum, Mat, MatRef, Par};
 use rand::{rngs::StdRng, seq::index, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -31,6 +31,10 @@ use crate::utils::traits::*;
 /////////////
 // Globals //
 /////////////
+
+/// Default weight for anchor t-SNE. Higher values buy global structure with
+/// local structure.
+pub const ANCHOR_TSNE_WEIGHT: f64 = 0.01;
 
 /// Default fraction of the run over which the weight falls to zero in anchor
 /// t-SNE.
@@ -47,10 +51,6 @@ pub const ANCHOR_UMAP_END: f64 = 0.3;
 /// Default fraction of the run over which the weight falls to zero in anchor
 /// UMAP.
 pub const ANCHOR_UMAP_FADE: f64 = 0.1;
-
-/// Default weight for anchor t-SNE. Higher values buy global structure with
-/// local structure.
-pub const ANCHOR_TSNE_WEIGHT: f64 = 0.01;
 
 /// Default number of landmarks. Fewer are cheaper, but the noise of the draw
 /// costs local structure.
@@ -556,7 +556,6 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
     /// ### Returns
     ///
     /// `Ok(())`, or `GraphSizeMismatch`.
-    #[cfg(any(feature = "gpu", mlx_available))]
     pub(crate) fn check_size(&self, n_embd: usize) -> Result<(), ManifoldsError> {
         if self.data.nrows() != n_embd {
             return Err(ManifoldsError::GraphSizeMismatch {
@@ -585,7 +584,7 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
                 |dots, (c, out)| {
                     let first = c * LMC_CHUNK;
                     let rows = out.len() / l;
-                    matmul(
+                    gemm(
                         dots.as_mut().subrows_mut(0, rows),
                         Accum::Replace,
                         data.subrows(first, rows),
@@ -623,8 +622,8 @@ impl<'a, T: ManifoldsFloat> LmcState<'a, T> {
     ///
     /// ### Returns
     ///
-    /// The constants [`LmcState::step`] reads, or `None`
-    /// if the term is off this epoch or the correlation is undefined.
+    /// The constants [`LmcState::step`] reads, or `None` if the term is off
+    /// this epoch or the correlation is undefined.
     pub(crate) fn begin_epoch<P, F>(
         &mut self,
         pos: F,
@@ -837,6 +836,7 @@ mod tests {
         Mat::from_fn(n, d, |_, k| rng.random_range(-1.0..1.0) / (k + 1) as f64)
     }
 
+    /// Knobs with the term live from the first epoch.
     fn params() -> LmcParams<f64> {
         LmcParams {
             weight: 1.0,
@@ -847,6 +847,7 @@ mod tests {
         }
     }
 
+    /// Random embedding positions.
     fn positions(n: usize) -> Vec<[f64; 2]> {
         let mut rng = StdRng::seed_from_u64(2);
         (0..n)
