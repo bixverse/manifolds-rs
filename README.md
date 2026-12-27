@@ -71,7 +71,7 @@ for UMAP and densMAP, and the original NCVis start for NCVis.
 
 ```toml
 [dependencies]
-manifolds-rs = { version = "0.13", features = ["gpu"] }
+manifolds-rs = { version = "0.14", features = ["gpu"] }
 ```
 
 Optional features:
@@ -147,7 +147,7 @@ brew install mlx-c
 ```
 
 ```toml
-manifolds-rs = { version = "0.13", features = ["mlx"] }
+manifolds-rs = { version = "0.14", features = ["mlx"] }
 ```
 
 MLX is not a separate set of entry points. The CPU ones take the MLX names:
