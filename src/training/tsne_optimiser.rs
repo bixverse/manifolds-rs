@@ -1270,6 +1270,7 @@ where
 /// ### Returns
 ///
 /// `Ok(())` on success, `IncorrectDim` if the embedding is not 2D,
+/// `GraphSizeMismatch` if `lmc` covers a different number of points,
 /// `UnsupportedCombination` for any other optimiser.
 ///
 /// ### References
@@ -1298,6 +1299,7 @@ where
             })
         }
     };
+    lmc.check_size(embd.len())?;
     let params = params.with_anchor_lr(embd.len());
     optimise_fft_tsne_impl(
         embd,

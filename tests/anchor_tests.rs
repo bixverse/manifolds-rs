@@ -9,6 +9,7 @@ use faer::Mat;
 use manifolds_rs::data::graph::coo_to_adjacency_list;
 use manifolds_rs::prelude::*;
 use manifolds_rs::training::ibumap_optimiser::*;
+use manifolds_rs::training::tsne_optimiser::*;
 use manifolds_rs::training::umap_optimisers::*;
 use manifolds_rs::*;
 
@@ -151,6 +152,43 @@ fn anchor_umap_integration_05_rejects_what_it_cannot_run() {
         anchor_umap(data.as_ref(), None, &params, 42, 0),
         Err(ManifoldsError::UnsupportedCombination { .. })
     ));
+}
+
+#[test]
+fn anchor_optimisers_reject_a_state_of_another_size() {
+    let (data, _) = create_diagnostic_data(50, 10, 42);
+    let n = data.nrows() - 1;
+    let mut embd = vec![vec![0.0f64; 2]; n];
+    let mut lmc = LmcState::new(
+        LmcParams::anchor_tsne_default(),
+        data.as_ref(),
+        "euclidean",
+        42,
+    )
+    .unwrap();
+    let mismatch = |res| matches!(res, Err(ManifoldsError::GraphSizeMismatch { .. }));
+
+    let coo = CoordinateList {
+        row_indices: vec![],
+        col_indices: vec![],
+        values: vec![],
+        n_samples: n,
+    };
+    let params = TsneOptimParams::default();
+    let opt = TsneOpt::FftSpline;
+    assert!(mismatch(optimise_anchor_tsne(
+        &mut embd, &params, &coo, &mut lmc, &opt, 0
+    )));
+
+    let graph = vec![vec![]; n];
+    let params = UmapOptimParams::default_2d();
+    let field = IbumapField::Displacement;
+    assert!(mismatch(optimise_anchor_ibumap(
+        &mut embd, &graph, &params, field, &mut lmc, 0
+    )));
+    assert!(mismatch(optimise_anchor_adam_parallel(
+        &mut embd, &graph, &params, &mut lmc, 42, 0
+    )));
 }
 
 #[cfg(feature = "gpu")]
