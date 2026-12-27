@@ -10,39 +10,6 @@ use crate::data::structures::*;
 use crate::errors::ManifoldsError;
 use crate::utils::traits::*;
 
-////////////////////
-// Row extraction //
-////////////////////
-
-/// Extracts a row from a compressed sparse matrix and returns it as a dense
-/// vector.
-///
-/// ### Params
-///
-/// * `matrix` - The compressed sparse matrix to extract the row from
-/// * `row` - The index of the row to extract
-///
-/// ### Returns
-///
-/// A dense vector containing the values of the specified row
-pub fn csr_row_to_dense<T>(matrix: &CompressedSparseData<T>, row: usize) -> Vec<T>
-where
-    T: ManifoldsFloat,
-{
-    let ncols = matrix.shape.1;
-    let mut dense = vec![T::zero(); ncols];
-
-    let start = matrix.indptr[row];
-    let end = matrix.indptr[row + 1];
-
-    for idx in start..end {
-        let col = matrix.indices[idx];
-        dense[col] = matrix.data[idx];
-    }
-
-    dense
-}
-
 /////////////////////
 // Sparse row sums //
 /////////////////////
@@ -303,48 +270,6 @@ where
 // Powering sparse matrices //
 /////////////////////////////
 
-/// Raise a CSR matrix to an integer power (naive repeated multiplication)
-///
-/// Computes P^t by multiplying P by itself t times.
-/// Simple but inefficient for large t. Use for small t or when memory is tight.
-///
-/// ### Params
-///
-/// * `matrix` - CSR matrix to power
-/// * `t` - Exponent (must be > 0)
-///
-/// ### Returns
-///
-/// P^t in CSR format
-pub fn matrix_power_naive<T>(
-    matrix: &CompressedSparseData<T>,
-    t: usize,
-) -> Result<CompressedSparseData<T>, ManifoldsError>
-where
-    T: ManifoldsFloat,
-{
-    if !matrix.cs_type.is_csr() {
-        return Err(ManifoldsError::SparseMatrixIsNotCsr);
-    }
-    if t == 0 {
-        return Err(ManifoldsError::PowerMustBePositive { power: t });
-    }
-
-    if t == 1 {
-        return Ok(matrix.clone());
-    }
-
-    if matrix.shape.0 != matrix.shape.1 {
-        return Err(ManifoldsError::SparseMatrixMustBeSquare);
-    }
-
-    let mut result = matrix.clone();
-    for _ in 1..t {
-        result = csr_matmul_csr(&result, matrix)?;
-    }
-    Ok(result.clone())
-}
-
 /// Raise a CSR matrix to an integer power (binary exponentiation)
 ///
 /// Computes P^t using exponentiation by squaring.
@@ -574,7 +499,10 @@ mod test_matrix_power {
 
         for t in [2, 3, 5, 7, 15] {
             let result_binary = matrix_power(&mat, t).unwrap();
-            let result_naive = matrix_power_naive(&mat, t).unwrap();
+            let mut result_naive = mat.clone();
+            for _ in 1..t {
+                result_naive = csr_matmul_csr(&result_naive, &mat).unwrap();
+            }
 
             // Both should produce identical results
             assert_eq!(result_binary.data.len(), result_naive.data.len());

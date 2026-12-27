@@ -224,29 +224,6 @@ where
     dense
 }
 
-/// Compute pairwise distances between rows of a CSR matrix
-///
-/// Converts sparse rows to dense and uses SIMD-accelerated distance
-/// computations from `ann-search-rs`.
-///
-/// ### Params
-///
-/// * `potential` - Diffusion potential matrix (N × N or N × n_landmarks)
-/// * `metric` - Distance metric
-///
-/// ### Returns
-///
-/// Dense N × N distance matrix (as `Vec<Vec<T>>`)
-pub fn compute_potential_distances<T>(
-    potential: &CompressedSparseData<T>,
-    metric: &Dist,
-) -> Vec<Vec<T>>
-where
-    T: ManifoldsFloat,
-{
-    compute_potential_distances_with_fill(potential, metric, T::zero())
-}
-
 /// Compute pairwise distances between rows of a CSR potential, with a chosen
 /// value for the entries the CSR does not store.
 ///
@@ -589,7 +566,7 @@ mod test_distance_computation {
         let indptr = vec![0, 1, 2, 3];
         let mat = CompressedSparseData::new_csr(&data, &indices, &indptr, (3, 3));
 
-        let distances = compute_potential_distances(&mat, &Dist::SquaredEuclidean);
+        let distances = compute_potential_distances_with_fill(&mat, &Dist::SquaredEuclidean, 0.0);
 
         // Check diagonal is zero
         for i in 0..3 {
@@ -615,7 +592,7 @@ mod test_distance_computation {
         let indptr = vec![0, 1, 2, 4];
         let mat = CompressedSparseData::new_csr(&data, &indices, &indptr, (3, 3));
 
-        let distances = compute_potential_distances(&mat, &Dist::Cosine);
+        let distances = compute_potential_distances_with_fill(&mat, &Dist::Cosine, 0.0);
 
         // Row 0 and Row 1 are orthogonal → cosine = 0, distance = 1
         assert_relative_eq!(distances[0][1], 1.0, epsilon = 1e-10);
@@ -633,7 +610,7 @@ mod test_distance_computation {
         let indptr = vec![0, 2, 4, 6];
         let mat = CompressedSparseData::new_csr(&data, &indices, &indptr, (3, 3));
 
-        let distances = compute_potential_distances(&mat, &Dist::SquaredEuclidean);
+        let distances = compute_potential_distances_with_fill(&mat, &Dist::SquaredEuclidean, 0.0);
 
         // Distance matrix should be symmetric
         for i in 0..3 {

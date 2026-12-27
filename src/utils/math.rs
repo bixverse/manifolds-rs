@@ -1026,23 +1026,21 @@ where
     })
 }
 
-/// Thick-restarted Lanczos on a sparse matrix, optionally negated.
+/// Thick-restarted Lanczos on a sparse matrix.
 ///
 /// ### Params
 ///
 /// * `matrix` - Symmetric sparse matrix. CSC input is transposed once.
 /// * `n_components` - Number of eigenpairs to compute
 /// * `seed` - For reproducibility
-/// * `negate` - Run on `-A`, which turns the largest pairs into the smallest
 ///
 /// ### Returns
 ///
-/// The [`RitzPairs`] of `A` or `-A`
+/// The [`RitzPairs`] of `A`
 fn sparse_lanczos<T>(
     matrix: &CompressedSparseData<T>,
     n_components: usize,
     seed: u64,
-    negate: bool,
 ) -> Result<RitzPairs, ManifoldsError>
 where
     T: ManifoldsFloat,
@@ -1065,7 +1063,6 @@ where
         csr.indices.as_slice(),
         csr.indptr.as_slice(),
     );
-    let sign = if negate { -1.0 } else { 1.0 };
 
     // `T -> f64` at point of use rather than as an up-front widened copy
     let matvec = |x: &[f64], y: &mut [f64]| {
@@ -1076,7 +1073,7 @@ where
                 for idx in indptr[i]..indptr[i + 1] {
                     acc += data[idx].to_f64().unwrap() * x[indices[idx]];
                 }
-                *y_i = sign * acc;
+                *y_i = acc;
             }
         };
 
@@ -1098,51 +1095,18 @@ where
 ///
 /// * `ritz` - Ritz pairs, `n` rows per vector
 /// * `n` - Number of points
-/// * `sign` - Factor applied to the eigenvalues (`-1` undoes a negation)
 ///
 /// ### Returns
 ///
 /// `(eigenvalues, eigenvectors)` where `eigenvectors[i][j]` is element `i` of
 /// eigenvector `j`.
-fn ritz_to_rows(ritz: &RitzPairs, n: usize, sign: f64) -> (Vec<f64>, Vec<Vec<f64>>) {
+fn ritz_to_rows(ritz: &RitzPairs, n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     let n_out = ritz.values.len();
-    let evals = ritz.values.iter().map(|&v| sign * v).collect();
+    let evals = ritz.values.clone();
     let evecs = (0..n)
         .map(|i| (0..n_out).map(|c| ritz.vectors[c * n + i]).collect())
         .collect();
     (evals, evecs)
-}
-
-/// Compute smallest eigenvalues and eigenvectors using Lanczos
-///
-/// Thick-restarted Lanczos on `-A`, see [`lanczos_thick_restart`].
-///
-/// ### Params
-///
-/// * `matrix` - Symmetric sparse matrix
-/// * `n_components` - Number of eigenpairs to compute
-/// * `seed` - For reproducibility
-///
-/// ### Returns
-///
-/// (eigenvalues, eigenvectors) sorted ascending, where `eigenvectors[i][j]` is
-/// element i of eigenvector j.
-///
-/// Both are at most `n_components` wide, and can be SHORTER: an operator with
-/// fewer distinct eigenvalues than requested (a clique, a rank-deficient
-/// kernel) hits an invariant subspace early and yields only as many Ritz pairs
-/// as its Krylov space admits. Callers must check the width rather than assume
-/// `n_components`.
-pub fn compute_smallest_eigenpairs_lanczos<T>(
-    matrix: &CompressedSparseData<T>,
-    n_components: usize,
-    seed: u64,
-) -> Result<(Vec<f64>, Vec<Vec<f64>>), ManifoldsError>
-where
-    T: ManifoldsFloat,
-{
-    let ritz = sparse_lanczos(matrix, n_components, seed, true)?;
-    Ok(ritz_to_rows(&ritz, matrix.shape.0, -1.0))
 }
 
 /// Compute largest eigenvalues and eigenvectors using Lanczos
@@ -1173,8 +1137,8 @@ pub fn compute_largest_eigenpairs_lanczos<T>(
 where
     T: ManifoldsFloat,
 {
-    let ritz = sparse_lanczos(matrix, n_components, seed, false)?;
-    Ok(ritz_to_rows(&ritz, matrix.shape.0, 1.0))
+    let ritz = sparse_lanczos(matrix, n_components, seed)?;
+    Ok(ritz_to_rows(&ritz, matrix.shape.0))
 }
 
 /////////////////////////
@@ -1413,49 +1377,6 @@ where
     Ok(entropy)
 }
 
-///////////////
-// FFT grids //
-///////////////
-
-/// Determine optimal grid size based on data spread.
-///
-/// Follows FIt-SNE's heuristic: number of boxes scales with spread,
-/// then rounds up to FFT-friendly sizes. Allowed sizes match the C++
-/// reference implementation.
-///
-/// ### Params
-///
-/// * `coord_min` - Minimum coordinate
-/// * `coord_max` - Maximum coordinate
-/// * `intervals_per_integer` - Target interval size (typically 1.0)
-/// * `min_intervals` - Minimum number of intervals (typically 50)
-///
-/// ### Returns
-///
-/// Number of boxes per dimension
-pub fn choose_grid_size(
-    coord_min: f64,
-    coord_max: f64,
-    intervals_per_integer: f64,
-    min_intervals: usize,
-) -> usize {
-    let spread = coord_max - coord_min;
-    let n_boxes = ((spread / intervals_per_integer).max(min_intervals as f64)) as usize;
-
-    const ALLOWED_SIZES: [usize; 20] = [
-        25, 36, 50, 55, 60, 65, 70, 75, 80, 85, 90, 96, 100, 110, 120, 130, 140, 150, 175, 200,
-    ];
-
-    if n_boxes < ALLOWED_SIZES[19] {
-        for &size in &ALLOWED_SIZES {
-            if size >= n_boxes {
-                return size;
-            }
-        }
-    }
-    n_boxes
-}
-
 ///////////
 // Tests //
 ///////////
@@ -1548,57 +1469,6 @@ mod test_utils_math {
     }
 
     #[test]
-    fn test_compute_largest_eigenpairs_identity() {
-        // Identity matrix has all eigenvalues = 1
-        // But Lanczos is designed for graph Laplacians
-        // For a proper test, use a small graph Laplacian instead
-
-        // Simple path graph: 0-1-2
-        // Adjacency matrix has 1s on off-diagonals
-        let n = 3;
-        let data = vec![2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0];
-        let indices = vec![0, 1, 0, 1, 2, 1, 2];
-        let indptr = vec![0, 2, 5, 7];
-
-        let matrix = CompressedSparseData::new_csr(&data, &indices, &indptr, (n, n));
-
-        let (evals, evecs) = compute_smallest_eigenpairs_lanczos(&matrix, 2, 42).unwrap();
-
-        assert_eq!(evals.len(), 2);
-        assert_eq!(evecs.len(), n);
-        assert_eq!(evecs[0].len(), 2);
-
-        // For this Laplacian, largest eigenvalues should be positive
-        for eval in evals {
-            assert!(eval > 0.0);
-        }
-    }
-
-    #[test]
-    fn test_compute_smallest_eigenpairs_diagonal() {
-        // Diagonal matrix with values [5, 4, 3, 2, 1]
-        let n = 5;
-        let data = vec![5.0, 4.0, 3.0, 2.0, 1.0];
-        let indices = vec![0, 1, 2, 3, 4];
-        let indptr = vec![0, 1, 2, 3, 4, 5];
-
-        let matrix = CompressedSparseData::new_csr(&data, &indices, &indptr, (n, n));
-
-        let (evals, evecs) = compute_smallest_eigenpairs_lanczos(&matrix, 3, 42).unwrap();
-
-        assert_eq!(evals.len(), 3);
-        assert_eq!(evecs.len(), n);
-
-        // smallest eigenvalues should be approximately 1, 2, 3
-        let mut sorted_evals = evals.clone();
-        sorted_evals.sort_by(|a, b| b.partial_cmp(a).unwrap());
-
-        assert_relative_eq!(sorted_evals[0], 3.0, epsilon = 0.1);
-        assert_relative_eq!(sorted_evals[1], 2.0, epsilon = 0.1);
-        assert_relative_eq!(sorted_evals[2], 1.0, epsilon = 0.1);
-    }
-
-    #[test]
     fn test_lanczos_reproducibility() {
         // n must stay well above SPMV_ROW_CHUNK: a smaller matrix fits in a
         // single parallel chunk and would leave every chunking bug undetected
@@ -1625,8 +1495,8 @@ mod test_utils_math {
 
         let matrix = CompressedSparseData::new_csr(&data, &indices, &indptr, (n, n));
 
-        let (evals1, evecs1) = compute_smallest_eigenpairs_lanczos(&matrix, 3, 42).unwrap();
-        let (evals2, evecs2) = compute_smallest_eigenpairs_lanczos(&matrix, 3, 42).unwrap();
+        let (evals1, evecs1) = compute_largest_eigenpairs_lanczos(&matrix, 3, 42).unwrap();
+        let (evals2, evecs2) = compute_largest_eigenpairs_lanczos(&matrix, 3, 42).unwrap();
 
         assert_eq!(evals1, evals2);
         assert_eq!(evecs1, evecs2);
@@ -1672,8 +1542,8 @@ mod test_utils_math {
         let csr = CompressedSparseData::new_csr(&data, &indices, &indptr, (n, n));
         let csc = CompressedSparseData::new_csc(&data, &indices, &indptr, (n, n));
 
-        let (csr_evals, csr_evecs) = compute_smallest_eigenpairs_lanczos(&csr, 3, 42).unwrap();
-        let (csc_evals, csc_evecs) = compute_smallest_eigenpairs_lanczos(&csc, 3, 42).unwrap();
+        let (csr_evals, csr_evecs) = compute_largest_eigenpairs_lanczos(&csr, 3, 42).unwrap();
+        let (csc_evals, csc_evecs) = compute_largest_eigenpairs_lanczos(&csc, 3, 42).unwrap();
 
         assert_eq!(csr_evals.len(), csc_evals.len());
         assert_eq!(csr_evecs.len(), csc_evecs.len());
@@ -1810,26 +1680,5 @@ mod test_utils_math {
 
         assert_eq!(e1, e2);
         assert_eq!(v1, v2);
-    }
-
-    #[test]
-    fn test_smallest_and_largest_agree_on_diagonal() {
-        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let indices = vec![0, 1, 2, 3, 4];
-        let indptr = vec![0, 1, 2, 3, 4, 5];
-        let matrix = CompressedSparseData::new_csr(&data, &indices, &indptr, (5, 5));
-
-        let (small, _) = compute_smallest_eigenpairs_lanczos(&matrix, 2, 42).unwrap();
-        let (large, _) = compute_largest_eigenpairs_lanczos(&matrix, 2, 42).unwrap();
-
-        let mut s_sorted = small.clone();
-        s_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let mut l_sorted = large.clone();
-        l_sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
-
-        assert_relative_eq!(s_sorted[0], 1.0, epsilon = 0.1);
-        assert_relative_eq!(s_sorted[1], 2.0, epsilon = 0.1);
-        assert_relative_eq!(l_sorted[0], 5.0, epsilon = 0.1);
-        assert_relative_eq!(l_sorted[1], 4.0, epsilon = 0.1);
     }
 }
