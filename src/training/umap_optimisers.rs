@@ -1783,7 +1783,7 @@ where
             return 0.0;
         }
         let power = t.powf(b);
-        -4.0 * a * b * power / (t * (a * power + 1.0))
+        -2.0 * a * b * power / (t * (a * power + 1.0))
     };
     let rep = |t: f64| {
         let t = t + GRAD_REP_EPS;
@@ -1981,12 +1981,9 @@ where
                                 g[d] += coeff * (yi[d] - yo[d]);
                             }
 
-                            // densMAP. The outer factor 2 mirrors the attractive
-                            // term above: the reference visits each undirected edge
-                            // from both COO directions, this CSR walk visits it
-                            // once per endpoint. Signed along (y_i - y_other), i.e.
-                            // opposite to the attractive delta, since this is
-                            // ascent on the correlation.
+                            // densMAP, signed along (y_i - y_other), i.e. opposite to
+                            // the attractive delta, since this is ascent on the
+                            // correlation.
                             if let Some(scratch) = dens_ctx {
                                 let dist_sq_b = if b_is_one { dist_sq } else { lut.get(dist_sq) };
                                 let denom = T::one() + consts.a * dist_sq_b;
@@ -2003,10 +2000,9 @@ where
                                 let two_cor = two * cor;
                                 for d in 0..n_dim {
                                     let delta = yi[d] - yo[d];
-                                    g[d] += two
-                                        * (two_cor * delta)
-                                            .max(-consts.clip_val)
-                                            .min(consts.clip_val);
+                                    g[d] += (two_cor * delta)
+                                        .max(-consts.clip_val)
+                                        .min(consts.clip_val);
                                 }
                             }
                         }

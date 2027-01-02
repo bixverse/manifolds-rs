@@ -753,8 +753,7 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
                             let grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
                             #[unroll]
                             for d in 0..n_dim_ct {
-                                acc[d as usize] +=
-                                    two * grad_coeff * (po[d as usize] - rs[d as usize]);
+                                acc[d as usize] += grad_coeff * (po[d as usize] - rs[d as usize]);
                             }
                         }
                         cnt += negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
@@ -805,14 +804,11 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
                         for d in 0..n_dim_ct {
                             let delta =
                                 embd[(base_other + d) as usize] - embd[(base_self + d) as usize];
-                            grad[d as usize] += two * grad_coeff * delta;
+                            grad[d as usize] += grad_coeff * delta;
                         }
 
-                        // densMAP. The outer factor 2 mirrors the attractive term:
-                        // this CSR walk visits each undirected edge once per endpoint,
-                        // where the reference visits it from both COO directions.
-                        // Signed along (y_self - y_other), opposite to the attractive
-                        // delta, since this is ascent on the correlation.
+                        // densMAP, signed along (y_self - y_other), opposite to the
+                        // attractive delta, since this is ascent on the correlation.
                         if dens_enabled {
                             let edge_idx = csr_edge_idx[pos as usize];
                             let phi = F::new(1.0_f32) / denom;
@@ -841,7 +837,7 @@ pub fn umap_grad_accum<F: Float + CubeElement + LaunchArg>(
                                 if g < -clip_val {
                                     g = -clip_val;
                                 }
-                                grad[d as usize] += two * g;
+                                grad[d as usize] += g;
                             }
                         }
                     }
@@ -2091,10 +2087,10 @@ mod tests {
         // denom = 1 + 1*9 = 10
         // grad_coeff = 2*1*1 * 9 / (9 * 10) = 0.2
         // For node 0: delta = embd[1] - embd[0] = (3, 0)
-        //   grad[0] = 2 * 0.2 * (3, 0) = (1.2, 0)
+        //   grad[0] = 0.2 * (3, 0) = (0.6, 0)
         // For node 1: delta = embd[0] - embd[1] = (-3, 0)
-        //   grad[1] = 2 * 0.2 * (-3, 0) = (-1.2, 0)
-        assert_close(&got, &[1.2, 0.0, -1.2, 0.0], 1e-5, "hand-computed");
+        //   grad[1] = 0.2 * (-3, 0) = (-0.6, 0)
+        assert_close(&got, &[0.6, 0.0, -0.6, 0.0], 1e-5, "hand-computed");
     }
 
     // Determinism. Same inputs, same seed, same epoch -> bit-exact result on

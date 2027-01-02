@@ -548,7 +548,9 @@ impl RadialTable {
 ///
 /// Both endpoints of an edge draw, each half of `neg_sample_rate`, so an
 /// undirected edge draws `neg_sample_rate` in total and no node's repulsion
-/// depends on its row number.
+/// depends on its row number. The attraction must then be `-2ab` per entry, not
+/// doubled: umap-learn's SGD pulls each endpoint twice per
+/// `neg_sample_rate` negatives.
 ///
 /// ### Params
 ///
@@ -862,7 +864,7 @@ where
 
                 for d in 0..n_dim {
                     let delta = embd_flat[base_other + d] - embd_flat[base_self + d];
-                    grad[base_self + d] += two * grad_coeff * delta;
+                    grad[base_self + d] += grad_coeff * delta;
                 }
 
                 if let Some(dens) = dens {
@@ -883,7 +885,7 @@ where
                     for d in 0..n_dim {
                         let delta = embd_flat[base_self + d] - embd_flat[base_other + d];
                         let g = (two_cor * delta).max(-clip_val).min(clip_val);
-                        grad[base_self + d] += two * g;
+                        grad[base_self + d] += g;
                     }
                 }
             }
