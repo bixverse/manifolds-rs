@@ -317,9 +317,9 @@ table(
 # Reference, ours on the CPU, ours on the GPU, then the label offsets in points: on
 # the left from our CPU version, on the right from the fastest version.
 QUALITY = {
-    "UMAP": ("umap-learn", "UMAP", "UMAP GPU", (0, -17), (-8, -3)),
+    "UMAP": ("umap-learn", "UMAP", "UMAP GPU", (0, -17), (-8, -9)),
     "UMAP, 0.6 Adam": ("umap-learn v06", "UMAP v06", "UMAP v06 GPU", (0, -25), (-8, 0)),
-    "Anchor UMAP": (None, "anchor UMAP", "anchor UMAP GPU", (0, 10), (-8, -6)),
+    "Anchor UMAP": (None, "anchor UMAP", "anchor UMAP GPU", (0, 10), (-8, -4)),
     "t-SNE, FFT": ("openTSNE FFT", "t-SNE", "t-SNE GPU", (0, -17), (-8, 0)),
     "Anchor t-SNE": (None, "anchor t-SNE", "anchor t-SNE GPU", (0, 10), (-8, -6)),
     "DREAMS": (None, "DREAMS", "DREAMS GPU", (0, 10), (-8, -3)),
@@ -421,9 +421,11 @@ quality = pl.DataFrame(
 # - 15 neighbours and `min_dist=0.1` for the UMAPs; perplexity 30 and 750
 #   iterations for the t-SNEs, 250 of them early exaggeration. Everything else is
 #   each library's default, the neighbour search included.
-# - manifolds-rs 0.11.0 shortly before its release, umap-learn 0.6.0, openTSNE 1.0.4 and pacmap 0.9.1. The openTSNE wheel for
-#   macOS comes without OpenMP and runs on one thread, so we built it from source
-#   with OpenMP and FFTW. With the plain `pip install` on a Mac it's slower.
+# - manifolds-rs 0.11.0 shortly before its release, umap-learn 0.6.0, openTSNE
+#   1.0.4 and pacmap 0.9.1. `UMAP` and `UMAPGpu` with the default optimisers were
+#   rerun with 0.11.1, which changes their results. The openTSNE wheel for macOS
+#   comes without OpenMP and runs on one thread, so we built it from source with
+#   OpenMP and FFTW. With the plain `pip install` on a Mac it's slower.
 # - The scores are averages over 10,000 points, compared with the whole data set.
 #
 # The code and the raw numbers, trustworthiness and centroid triplets included,
@@ -468,7 +470,7 @@ quality_elsewhere("distance_score", "others-distance")
 quality_elsewhere("distance_spearman", "others-global")
 
 # %% [markdown]
-# Much the same picture. The default `UMAP` keeps fewer neighbours than umap-learn
-# on every set, with the 0.6 Adam it keeps more on all but DBpedia. The anchor
+# Much the same picture. The default `UMAP` keeps slightly fewer neighbours than
+# umap-learn on every set, with the 0.6 Adam it keeps more on all but DBpedia. The anchor
 # versions beat the plain ones on global everywhere. What doesn't carry over is
 # t-SNE coming last on global: on the MNISTs and DBpedia it's ahead of UMAP.
