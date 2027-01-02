@@ -3,6 +3,15 @@
 Changes to the `manifolds-rs` Python package. The Rust crate it wraps,
 `manifolds-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## 0.11.1
+
+Requires `manifolds-rs` 0.14.1.
+
+- Fixed the force balance of `optimiser="adam_parallel"` (the default),
+  `"adam_gpu"` and, in an mlx build, `"adam_mlx"`: attraction was twice as strong
+  as it should be for the negatives drawn. Affects UMAP and densMAP, and anchor
+  UMAP with these optimisers. Results differ at the same seed.
+
 ## 0.11.0
 
 Requires `manifolds-rs` 0.14.0.
