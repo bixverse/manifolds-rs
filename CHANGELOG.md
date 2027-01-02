@@ -3,6 +3,13 @@
 Changes to the `manifolds-rs` crate. The Python package `manifolds-rs` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.14.1
+
+- Fixed the force balance of `"adam_parallel"` (the default), `"adam_gpu"` and
+  `"adam_mlx"`: attraction was twice as strong as it should be for the negatives
+  drawn. Affects UMAP and densMAP, and anchor UMAP with these optimisers. Results
+  differ at the same seed.
+
 ## 0.14.0
 
 **Breaking changes**

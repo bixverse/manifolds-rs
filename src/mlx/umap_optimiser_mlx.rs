@@ -166,7 +166,7 @@ const GRAD_SOURCE: &str = r#"
                     float denom = 1.0f + a * dist_sq_b;
                     float grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
                     for (int d = 0; d < N_DIM; d++) {
-                        acc[d] += 2.0f * grad_coeff * delta[d];
+                        acc[d] += grad_coeff * delta[d];
                     }
                 }
                 cnt += umap_negatives_at_firing(epoch, rate, lo, neg_num, neg_den);
@@ -207,12 +207,10 @@ const GRAD_SOURCE: &str = r#"
                 float denom = 1.0f + a * dist_sq_b;
                 float grad_coeff = two_a_b * dist_sq_b / (dist_sq * denom);
                 for (int d = 0; d < N_DIM; d++) {
-                    grad[d] += 2.0f * grad_coeff * delta[d];
+                    grad[d] += grad_coeff * delta[d];
                 }
 
                 // densMAP, signed along (self - other): ascent on the correlation.
-                // The factor 2 mirrors the attractive term, as each undirected
-                // edge is visited once per endpoint.
                 if (DENS) {
                     float phi = 1.0f / denom;
                     float dphi_term = a * b * dist_sq_b / dist_sq * phi;
@@ -227,7 +225,7 @@ const GRAD_SOURCE: &str = r#"
                     float two_cor = 2.0f * cor;
                     for (int d = 0; d < N_DIM; d++) {
                         float g = clamp(two_cor * -delta[d], -clip_val, clip_val);
-                        grad[d] += 2.0f * g;
+                        grad[d] += g;
                     }
                 }
             }
